@@ -6624,7 +6624,9 @@ fn required_string_array(
 
 /// Parse and validate `source_author`/`source_refs` with the shared provenance bounds.
 fn parse_source_attribution(arguments: &Value) -> ToolResult<federation::SourceAttribution> {
-    let author = optional_string(arguments, "source_author")?;
+    // Normalize as storage does (`SourceAuthor` trims; `optional_string_array` already trims
+    // each ref), so replay and duplicate-reuse comparisons see the stored form.
+    let author = optional_string(arguments, "source_author")?.map(|author| author.trim().to_owned());
     let refs = optional_string_array(arguments, "source_refs")?;
     if let Some(author) = &author {
         agentpalace_core::SourceAuthor::new(author.as_str())

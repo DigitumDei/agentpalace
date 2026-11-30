@@ -1789,8 +1789,13 @@ where
         return Err(ServerError::Forbidden);
     }
 
-    // Reject out-of-bound source attribution before any receipt or duplicate work.
+    // Reject out-of-bound source attribution before any receipt or duplicate work, then
+    // normalize it exactly as storage does (`SourceAuthor`/`SourceReference` trim), so the
+    // receipt hash, recovery comparison and stored row all see the same values.
     validate_source_fields(body.source_author.as_deref(), &body.source_refs)?;
+    let mut body = body;
+    body.source_author = body.source_author.map(|author| author.trim().to_owned());
+    body.source_refs = body.source_refs.iter().map(|reference| reference.trim().to_owned()).collect();
 
     let identity = auth.0.0.clone();
     // Normalize metadata exactly as the apply path below does. Recovery must verify every
@@ -7712,6 +7717,48 @@ mod tests {
         let different = harness.router.clone().oneshot(add("Someone Else")).await.unwrap();
         assert_eq!(different.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(different).await["code"], "operation_id_conflict");
+    }
+
+    #[tokio::test]
+    async fn keyed_add_source_fields_are_normalized_like_storage() {
+        // Claude review on #211: storage trims source fields, so the mutation identity and
+        // recovery comparison must use the same normalized form, not the raw request.
+        let harness = make_harness().await;
+        let add = |author: &str, reference: &str| {
+            authed_json_request(
+                Method::POST,
+                "/v1/drawers",
+                ALICE_TOKEN,
+                json!({
+                    "wing": "wing_code", "room": "prov", "content": "normalized keyed passage",
+                    "operation_id": "op-source-trim",
+                    "source_author": author, "source_refs": [reference]
+                }),
+            )
+        };
+        let first = harness
+            .router
+            .clone()
+            .oneshot(add("  Ada Author  ", " https://example.org/a "))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let drawer_id = body_json(first).await["drawer_id"].as_str().unwrap().to_owned();
+        let stored = harness
+            .state
+            .storage
+            .drawer_store()
+            .get_drawer(&DrawerId::new(&drawer_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored_source_matches(&stored, Some("Ada Author"), &["https://example.org/a".to_owned()]));
+
+        // The same request without the surrounding whitespace is the same mutation.
+        let retry =
+            harness.router.clone().oneshot(add("Ada Author", "https://example.org/a")).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(body_json(retry).await["drawer_id"], drawer_id.as_str());
     }
 
     #[tokio::test]
