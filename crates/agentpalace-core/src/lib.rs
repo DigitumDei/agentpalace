@@ -9,6 +9,7 @@ pub mod locator;
 pub mod near_duplicate;
 mod profiles;
 pub mod provenance;
+pub mod record_provenance;
 mod search;
 
 pub use diary::{
@@ -29,6 +30,10 @@ pub use provenance::{
     RecordingTime, SourceAuthor, SourceReference, StorageOrigin, Subject, SubjectBinding,
     MAX_PROVENANCE_HISTORY,
     reject_payload_owner_claim,
+};
+pub use record_provenance::{
+    AgentLabel, ContentOrigin, ContentOriginKind, FiledProvenance, HeldBy, MAX_UPSTREAM_DEPTH,
+    RECORD_PROVENANCE_FORMAT, RecordProvenance, RemoteRowFacts, SourceProvenance, remote_origin,
 };
 pub use search::{
     DrawerRecord, Freshness, MINED_INGEST_MODES, RepositoryViewMetadata, SearchQuery,

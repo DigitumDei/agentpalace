@@ -154,7 +154,7 @@ async fn http_mcp_routes_to_remote_and_survives_remote_shutdown() {
     let search = gateway
         .tool(&client, "agentpalace_search", json!({"query":content,"wing":"wing_remote","limit":5}))
         .await;
-    assert!(search["results"].as_array().unwrap().iter().any(|r| r["origin"] == "hub"), "{search}");
+    assert!(search["results"].as_array().unwrap().iter().any(|r| r["origin"] == "remote:hub"), "{search}");
     eprintln!("PASS: HTTP MCP remote write, storage isolation, and search");
 
     let local = gateway.tool(&client, "agentpalace_add_drawer", json!({

@@ -38,6 +38,7 @@ use axum::{Json, Router};
 use blake3::Hasher;
 use agentpalace_config::AgentPalaceConfig;
 use agentpalace_core::{
+    AgentAttribution, AgentName, SourceAuthor, SourceReference,
     BUILD_VERSION, DIARY_ROOM, DIARY_TOPIC_PREFIX, DrawerId, DrawerRecord, PersistedProvenance,
     ProvenanceAction, ProvenanceHistoryEntry, RoomId, RecordingTime, SHARED_AGENT_DIARY_WING,
     Freshness, SearchQuery, SourceLocator, StorageOrigin,
@@ -1619,6 +1620,7 @@ where
     let status = state.maintenance_status.lock().unwrap_or_else(PoisonError::into_inner).clone();
 
     Ok(Json(InfoResponse {
+        palace_id: Some(state.storage.palace_id().to_owned()),
         server_version: BUILD_VERSION.to_owned(),
         federation_api_version: FEDERATION_API_VERSION,
         embedding_profile: state.config.embedding_profile.as_str().to_owned(),
@@ -1635,6 +1637,7 @@ where
             "ingest_preflight".to_owned(),
             agentpalace_federation::SEARCH_FRESHNESS_CAPABILITY.to_owned(),
             agentpalace_federation::DUPLICATE_SERIES_CAPABILITY.to_owned(),
+            agentpalace_federation::PROVENANCE_V1_CAPABILITY.to_owned(),
         ],
         maintenance_enabled: state.config.maintenance.enabled,
         maintenance_background_enabled: state.config.maintenance.background_enabled,
@@ -1736,7 +1739,10 @@ where
                 .filed_at
                 .and_then(|value| value.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()),
             added_by: None,
-            provenance: result.provenance,
+            provenance: result.provenance.map(|mut provenance| {
+                provenance.apply_local_palace_id(state.storage.palace_id());
+                provenance.to_value()
+            }),
             stale: result.stale,
             date: result.date.map(|value| value.to_string()),
             ingest_mode: result.ingest_mode,
@@ -1782,6 +1788,9 @@ where
     if !auth.0.allows_wing(Operation::Write, wing.as_str()) {
         return Err(ServerError::Forbidden);
     }
+
+    // Reject out-of-bound source attribution before any receipt or duplicate work.
+    validate_source_fields(body.source_author.as_deref(), &body.source_refs)?;
 
     let identity = auth.0.0.clone();
     // Normalize metadata exactly as the apply path below does. Recovery must verify every
@@ -1964,7 +1973,13 @@ where
         now,
     )
     .await?;
-    record.provenance = Some(domain_provenance(&auth.0)?);
+    record.provenance = Some(drawer_provenance(
+        state.storage.palace_id(),
+        &auth.0,
+        body.added_by.as_deref(),
+        body.source_author.as_deref(),
+        &body.source_refs,
+    )?);
 
     state
         .storage
@@ -2358,16 +2373,28 @@ fn receipt_provenance(
 /// Build the durable domain attribution for a newly created remote record.
 /// Caller-asserted agent/source fields remain separate and are intentionally not
 /// inferred from the authenticated owner.
-fn domain_provenance(auth: &AuthIdentity) -> Result<PersistedProvenance, ServerError> {
+fn domain_provenance(
+    palace_id: &str,
+    auth: &AuthIdentity,
+) -> Result<PersistedProvenance, ServerError> {
+    // The credential is the token name the transport authenticated. It is kept
+    // apart from any caller-asserted agent (see `drawer_provenance`) and is never
+    // folded into the authenticated owner. The content origin is this palace's ID.
     let owner = auth.owner_identity();
     let now = RecordingTime::now_utc()?;
-    let creator = ProvenanceHistoryEntry::new(ProvenanceAction::Created, owner.clone(), now.clone());
+    let mut creator =
+        ProvenanceHistoryEntry::new(ProvenanceAction::Created, owner.clone(), now.clone());
+    if let Ok(credential) = AgentName::new(auth.0.as_str()) {
+        creator = creator.with_credential(credential);
+    }
+    let origin = StorageOrigin::local(palace_id)
+        .map_err(|error| ServerError::InvalidParams(format!("invalid palace id: {error}")))?;
     PersistedProvenance::new(
         creator,
         owner,
         None,
         Vec::new(),
-        StorageOrigin::local_default(),
+        origin,
         None,
         Vec::new(),
         None,
@@ -2376,10 +2403,67 @@ fn domain_provenance(auth: &AuthIdentity) -> Result<PersistedProvenance, ServerE
     .map_err(|error| ServerError::InvalidParams(format!("invalid provenance: {error}")))
 }
 
+/// Validate caller-supplied source attribution with the shared provenance bounds.
+fn validate_source_fields(author: Option<&str>, refs: &[String]) -> Result<(), ServerError> {
+    let invalid = |field: &str, error: ProvenanceError| {
+        ServerError::InvalidParams(format!("{field}: {error}"))
+    };
+    if let Some(author) = author {
+        SourceAuthor::new(author).map_err(|error| invalid("source_author", error))?;
+    }
+    if refs.len() > agentpalace_core::provenance::MAX_SOURCE_REFS {
+        return Err(ServerError::InvalidParams(format!(
+            "source_refs: at most {} references are allowed, got {}",
+            agentpalace_core::provenance::MAX_SOURCE_REFS,
+            refs.len()
+        )));
+    }
+    for reference in refs {
+        SourceReference::new(reference.as_str()).map_err(|error| invalid("source_refs", error))?;
+    }
+    Ok(())
+}
+
+/// Durable attribution for a drawer filed through `POST /drawers`.
+///
+/// Adds, on top of [`domain_provenance`], the caller-asserted agent (only when the
+/// claimed name differs from the token name, matching the legacy `added_by` rule)
+/// and the caller's source attribution, validated with the shared provenance bounds.
+fn drawer_provenance(
+    palace_id: &str,
+    auth: &AuthIdentity,
+    claimed_agent: Option<&str>,
+    source_author: Option<&str>,
+    source_refs: &[String],
+) -> Result<PersistedProvenance, ServerError> {
+    let invalid =
+        |error: ProvenanceError| ServerError::InvalidParams(format!("invalid provenance: {error}"));
+    let mut provenance = domain_provenance(palace_id, auth)?;
+    // `added_by` has never been length-bounded; a claim that does not fit an
+    // `AgentName` is left out of the structured field (readers then fall back to
+    // the verbatim `added_by` column) rather than rejecting a previously valid write.
+    if let Some(claimed) = claimed_agent.filter(|claimed| *claimed != auth.0.as_str()) {
+        if let Ok(agent) = AgentAttribution::caller_asserted(claimed) {
+            provenance.creator = provenance.creator.clone().with_agent(agent);
+        }
+    }
+    provenance.source_author = source_author.map(SourceAuthor::new).transpose().map_err(invalid)?;
+    provenance.source_refs = source_refs
+        .iter()
+        .map(|reference| SourceReference::new(reference.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    provenance.validate().map_err(invalid)?;
+    Ok(provenance)
+}
+
 /// Build durable provenance for a KG invalidation while retaining the original
 /// creator fields separately from the authenticated actor performing the change.
-fn invalidation_provenance(auth: &AuthIdentity) -> Result<PersistedProvenance, ServerError> {
-    let mut provenance = domain_provenance(auth)?;
+fn invalidation_provenance(
+    palace_id: &str,
+    auth: &AuthIdentity,
+) -> Result<PersistedProvenance, ServerError> {
+    let mut provenance = domain_provenance(palace_id, auth)?;
     let owner = auth.owner_identity();
     let occurred_at = RecordingTime::now_utc()?;
     provenance.invalidated_by = Some(ProvenanceHistoryEntry::new(
@@ -2586,7 +2670,7 @@ where
     let valid_from = body.valid_from.as_deref().map(parse_date).transpose()?;
     let runtime = KnowledgeGraphRuntime::new(state.storage.operational_store());
     let now = OffsetDateTime::now_utc();
-    let provenance = domain_provenance(&auth.0)?;
+    let provenance = domain_provenance(state.storage.palace_id(), &auth.0)?;
 
     let operation = validated_operation(body.operation_id.clone(), &auth.0)?;
     let receipts = state.storage.receipt_store();
@@ -2738,7 +2822,7 @@ where
         .unwrap_or_else(|| OffsetDateTime::now_utc().date());
     let now = OffsetDateTime::now_utc();
     let runtime = KnowledgeGraphRuntime::new(state.storage.operational_store());
-    let provenance = invalidation_provenance(&auth.0)?;
+    let provenance = invalidation_provenance(state.storage.palace_id(), &auth.0)?;
 
     let operation = validated_operation(body.operation_id.clone(), &auth.0)?;
     // A graph invalidation and its post-effect receipt marker cannot share one SQLite
@@ -3349,7 +3433,7 @@ where
         resolve_root_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
 
     let now = OffsetDateTime::now_utc();
-    let provenance = domain_provenance(&auth.0)?;
+    let provenance = domain_provenance(state.storage.palace_id(), &auth.0)?;
 
     // Build repository-view metadata for federated batch.
     let view_metadata = agentpalace_core::RepositoryViewMetadata {
@@ -4419,7 +4503,7 @@ where
         budget: body.budget,
         expires_at,
     };
-    let provenance = domain_provenance(&auth.0)?;
+    let provenance = domain_provenance(state.storage.palace_id(), &auth.0)?;
     let task = state
         .coordination
         .create_task_with_provenance(&input, Some(&provenance))
@@ -4590,7 +4674,7 @@ where
         idempotency_key: body.idempotency_key,
         envelope_version: body.envelope_version,
     };
-    let provenance = domain_provenance(&auth.0)?;
+    let provenance = domain_provenance(state.storage.palace_id(), &auth.0)?;
     let message = state
         .coordination
         .send_message_with_provenance(&input, Some(&provenance))
@@ -4756,7 +4840,7 @@ where
         content: body.content,
         idempotency_key: body.idempotency_key,
     };
-    let provenance = domain_provenance(&auth.0)?;
+    let provenance = domain_provenance(state.storage.palace_id(), &auth.0)?;
     let artifact = state
         .coordination
         .put_artifact_with_provenance(&input, Some(&provenance))
@@ -4813,7 +4897,7 @@ where
         payload: body.payload,
         idempotency_key: body.idempotency_key,
     };
-    let provenance = domain_provenance(&auth.0)?;
+    let provenance = domain_provenance(state.storage.palace_id(), &auth.0)?;
     let result = state
         .coordination
         .put_result_with_provenance(&input, Some(&provenance))
@@ -5207,6 +5291,10 @@ where
             r.filed_at.and_then(|value| value.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok())
         {
             entry["filed_at"] = json!(filed_at);
+        }
+        if let Some(mut provenance) = r.provenance.clone() {
+            provenance.apply_local_palace_id(state.storage.palace_id());
+            entry["provenance"] = provenance.to_value();
         }
         matches.push(entry);
     }
@@ -7493,6 +7581,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drawer_provenance_keeps_credential_agent_and_sources_apart() {
+        let harness = make_harness().await;
+        let add = |content: &str, extra: Value| {
+            let mut body = json!({"wing": "wing_code", "room": "prov", "content": content});
+            if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+                body.extend(extra.clone());
+            }
+            authed_json_request(Method::POST, "/v1/drawers", ALICE_TOKEN, body)
+        };
+        let claimed = harness
+            .router
+            .clone()
+            .oneshot(add(
+                "quoted passage from an external paper about provenance",
+                json!({
+                    "added_by": "claude",
+                    "source_author": "Ada Author",
+                    "source_refs": ["https://example.org/paper"]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(claimed.status(), StatusCode::OK);
+        let unclaimed = harness
+            .router
+            .clone()
+            .oneshot(add(
+                "token-only note about release cadence",
+                json!({"allow_near_duplicate": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unclaimed.status(), StatusCode::OK);
+
+        let search = |query: &str| {
+            authed_json_request(
+                Method::POST,
+                "/v1/drawers/search",
+                ALICE_TOKEN,
+                json!({"query": query, "limit": 5}),
+            )
+        };
+        let info = body_json(
+            harness.router.clone().oneshot(authed_get("/v1/info", ALICE_TOKEN)).await.unwrap(),
+        )
+        .await;
+        let palace_id = info["palace_id"].as_str().expect("palace_id").to_owned();
+        assert_eq!(palace_id, harness.state.storage.palace_id());
+
+        let body = body_json(
+            harness.router.clone().oneshot(search("external paper provenance")).await.unwrap(),
+        )
+        .await;
+        let hit = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["content"].as_str().is_some_and(|c| c.starts_with("quoted passage")))
+            .expect("claimed drawer found");
+        let provenance = &hit["provenance"];
+        assert_eq!(provenance["format"], 1, "{provenance}");
+        assert_eq!(provenance["held_by"]["origin"], "local");
+        assert_eq!(provenance["held_by"]["palace_id"], palace_id.as_str());
+        assert_eq!(provenance["content_origin"]["kind"], "local");
+        assert_eq!(provenance["content_origin"]["palace_id"], palace_id.as_str());
+        assert_eq!(provenance["filed"]["credential"]["name"], "alice");
+        assert_eq!(provenance["filed"]["credential"]["assurance"], "credential_authenticated");
+        assert_eq!(provenance["filed"]["agent"]["name"], "claude");
+        assert_eq!(provenance["filed"]["agent"]["assurance"], "caller_asserted");
+        assert_eq!(provenance["source"]["author"], "Ada Author");
+        assert_eq!(provenance["source"]["refs"], json!(["https://example.org/paper"]));
+
+        let body =
+            body_json(harness.router.clone().oneshot(search("release cadence")).await.unwrap())
+                .await;
+        let hit = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["content"] == "token-only note about release cadence")
+            .expect("unclaimed drawer found");
+        assert_eq!(hit["provenance"]["filed"]["credential"]["name"], "alice");
+        assert_eq!(hit["provenance"]["filed"]["agent"], Value::Null, "{hit}");
+    }
+
+    #[tokio::test]
+    async fn add_rejects_out_of_bound_source_fields_with_400() {
+        let harness = make_harness().await;
+        let too_many: Vec<String> = (0..129).map(|i| format!("ref-{i}")).collect();
+        for extra in [
+            json!({"source_refs": too_many}),
+            json!({"source_author": "a".repeat(257)}),
+            json!({"source_refs": ["x".repeat(2049)]}),
+        ] {
+            let mut body = json!({"wing": "wing_code", "room": "prov", "content": "bounded"});
+            if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+                body.extend(extra.clone());
+            }
+            let response = harness
+                .router
+                .clone()
+                .oneshot(authed_json_request(Method::POST, "/v1/drawers", ALICE_TOKEN, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{extra}");
+        }
+    }
+
+    #[tokio::test]
     async fn info_advertises_search_freshness_and_duplicate_series() {
         let harness = make_harness().await;
         let response = harness.router.oneshot(authed_get("/v1/info", ALICE_TOKEN)).await.unwrap();
@@ -7501,6 +7698,7 @@ mod tests {
             body["capabilities"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(capabilities.contains(&"search_freshness"), "{capabilities:?}");
         assert!(capabilities.contains(&"duplicate_series"), "{capabilities:?}");
+        assert!(capabilities.contains(&"provenance_v1"), "{capabilities:?}");
     }
 
     // ─── 5. Diary rejection ───────────────────────────────────────────────────

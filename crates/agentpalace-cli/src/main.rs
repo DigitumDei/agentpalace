@@ -2380,6 +2380,7 @@ fn execute_status(
             wing_rooms.values().map(|rooms| rooms.values().sum::<usize>()).sum::<usize>()
         ),
         "=".repeat(STATUS_HEADER_WIDTH),
+        format!("  Palace ID: {}", engine.palace_id()),
         String::new(),
     ];
 
@@ -4091,6 +4092,7 @@ mod tests {
         let status = run_cli(["status"], &context, stub_provider).unwrap();
         assert_eq!(status.exit_code, 0);
         assert!(status.stdout.contains("AgentPalace Status"));
+        assert!(status.stdout.contains("Palace ID: "), "{}", status.stdout);
         assert!(status.stdout.contains("WING: wing_project_alpha"));
 
         let wake_up = run_cli(["wake-up"], &context, stub_provider).unwrap();
@@ -5600,6 +5602,7 @@ mod tests {
 
         async fn info() -> impl axum::response::IntoResponse {
             axum::Json(agentpalace_federation::InfoResponse {
+                palace_id: None,
                 server_version: agentpalace_core::BUILD_VERSION.to_owned(),
                 federation_api_version: agentpalace_federation::FEDERATION_API_VERSION,
                 embedding_profile: "balanced".to_owned(),

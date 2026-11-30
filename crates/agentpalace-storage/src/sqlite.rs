@@ -1819,6 +1819,33 @@ impl ToolStateStore for SqliteOperationalStore {
     }
 }
 
+/// `config` key holding the palace's stable identifier.
+pub const PALACE_ID_CONFIG_KEY: &str = "palace_id";
+
+impl SqliteOperationalStore {
+    /// Return this palace's stable ID, creating it on first use.
+    ///
+    /// The ID is a random UUIDv4 stored once in the `config` table. Creation uses
+    /// `INSERT OR IGNORE` followed by a read-back, so concurrent first opens
+    /// converge on one value and an existing ID is never rewritten. A copied
+    /// palace directory keeps its ID.
+    pub fn ensure_palace_id(&self) -> Result<String> {
+        let connection = self.open_connection()?;
+        let candidate = uuid::Uuid::new_v4().hyphenated().to_string();
+        connection.execute(
+            "INSERT OR IGNORE INTO config (config_key, config_value) VALUES (?1, ?2)",
+            params![PALACE_ID_CONFIG_KEY, candidate],
+        )?;
+        connection
+            .query_row(
+                "SELECT config_value FROM config WHERE config_key = ?1",
+                [PALACE_ID_CONFIG_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(StorageError::from)
+    }
+}
+
 impl SelfModelStore for SqliteOperationalStore {
     fn set_lineage(
         &self,

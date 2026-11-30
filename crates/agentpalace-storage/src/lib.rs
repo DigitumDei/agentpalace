@@ -54,7 +54,7 @@ pub use skills::{
 pub use sqlite::{
     ChangeCursor, ChangeEvent, ChangeLogStore, ChangePage, DiaryStore, EntityRegistryStore,
     GraphStore, IngestManifestStore, KnowledgeGraphStore, MaintenanceLeaseStore, SelfModelStore,
-    SqliteOperationalStore, ToolStateStore,
+    PALACE_ID_CONFIG_KEY, SqliteOperationalStore, ToolStateStore,
 };
 pub use types::{
     AgentLineageRecord, ConfigEntry, DrawerFilter, DrawerMatch, DrawerStore, DuplicateStrategy,

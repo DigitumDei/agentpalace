@@ -449,7 +449,10 @@ where
                     stale: entry.stale,
                     content_hash: Some(entry.record.content_hash.clone()),
                     view,
-                    provenance: entry.record.provenance.as_ref().and_then(|value| serde_json::to_value(value.response()).ok()),
+                    provenance: Some(agentpalace_core::RecordProvenance::for_local_record(
+                        &entry.record,
+                        entry.stale,
+                    )),
                     filed_at: Some(entry.record.filed_at),
                     date: entry.record.date,
                     ingest_mode: Some(entry.record.ingest_mode.clone()),
@@ -635,6 +638,9 @@ pub fn render_search_results(
         if let Some(date) = result.date {
             lines.push(format!("      Dated:  {date}"));
         }
+        if let Some(provenance) = &result.provenance {
+            lines.extend(provenance_lines(provenance));
+        }
         lines.push(format!("      Match:  {}", trim_similarity(result.score)));
         lines.push(String::new());
 
@@ -648,6 +654,39 @@ pub fn render_search_results(
 
     lines.push(String::new());
     lines.join("\n")
+}
+
+/// Attribution lines for one human-readable search result (#157): who filed it,
+/// the credential the transport authenticated (when one was recorded), and the
+/// owner status. Each label says how much it can be trusted; none of it is
+/// authorization.
+fn provenance_lines(provenance: &agentpalace_core::RecordProvenance) -> Vec<String> {
+    use agentpalace_core::{AgentAssurance, OwnerSummaryStatus};
+    let assurance = |value: AgentAssurance| match value {
+        AgentAssurance::CallerAsserted => "asserted",
+        AgentAssurance::CredentialAuthenticated => "authenticated",
+    };
+    let mut lines = Vec::new();
+    if let Some(agent) = &provenance.filed.agent {
+        lines.push(format!("      Filed by: {} ({})", agent.name, assurance(agent.assurance)));
+    }
+    if let Some(credential) = &provenance.filed.credential {
+        lines.push(format!(
+            "      Credential: {} ({})",
+            credential.name,
+            assurance(credential.assurance)
+        ));
+    }
+    let owner = match provenance.filed.owner.status {
+        OwnerSummaryStatus::Authenticated => match &provenance.filed.owner.id {
+            Some(id) => format!("{id} (authenticated)"),
+            None => "authenticated".to_owned(),
+        },
+        OwnerSummaryStatus::Local => "local".to_owned(),
+        OwnerSummaryStatus::Unknown => "unknown".to_owned(),
+    };
+    lines.push(format!("      Owner:  {owner}"));
+    lines
 }
 
 pub async fn generate_layer1<S>(
@@ -3474,5 +3513,42 @@ mod tests {
         assert!(rendered.contains("Filed:  2026-10-01 01:30 UTC"), "{rendered}");
         assert!(rendered.contains("Dated:  2026-09-28"), "{rendered}");
         assert!(rendered.contains("Mined:  2026-10-01 01:30 UTC"), "{rendered}");
+    }
+
+    #[test]
+    fn rendered_results_show_attribution_with_its_assurance() {
+        let legacy = record("d1", "wing_ops", "notes", "a.txt", "body", None, datetime!(2026-09-30 10:00 UTC));
+        let mut local = legacy.clone();
+        local.provenance = Some(
+            agentpalace_core::PersistedProvenance::local_write(
+                "palace-a",
+                "claude",
+                None,
+                &[],
+                datetime!(2026-09-30 10:00 UTC),
+            )
+            .unwrap(),
+        );
+        let result = |record: &DrawerRecord| agentpalace_core::SearchResult {
+            drawer_id: Some(record.id.clone()),
+            wing: record.wing.clone(),
+            room: record.room.clone(),
+            score: 0.5,
+            content: "body".to_owned(),
+            source_file: "a.txt".to_owned(),
+            stale: false,
+            content_hash: None,
+            view: None,
+            provenance: Some(agentpalace_core::RecordProvenance::for_local_record(record, false)),
+            filed_at: None,
+            date: None,
+            ingest_mode: None,
+        };
+        let rendered = render_search_results("q", &[result(&legacy), result(&local)], None, None);
+        assert!(rendered.contains("Filed by: tester (asserted)"), "{rendered}");
+        assert!(rendered.contains("Owner:  unknown"), "{rendered}");
+        assert!(rendered.contains("Filed by: claude (asserted)"), "{rendered}");
+        assert!(rendered.contains("Owner:  local"), "{rendered}");
+        assert!(!rendered.contains("Credential:"), "{rendered}");
     }
 }

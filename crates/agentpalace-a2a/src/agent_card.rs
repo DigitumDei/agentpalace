@@ -197,6 +197,7 @@ mod tests {
 
     fn sample_info() -> InfoResponse {
         InfoResponse {
+            palace_id: None,
             server_version: "2.0.0".to_owned(),
             federation_api_version: FEDERATION_API_VERSION,
             embedding_profile: "balanced".to_owned(),

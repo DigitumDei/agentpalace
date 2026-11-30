@@ -1636,6 +1636,8 @@ mod tests {
 
     fn add_request() -> AddDrawerRequest {
         AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "w".to_owned(),
             room: "r".to_owned(),
             content: "c".to_owned(),
@@ -2332,6 +2334,8 @@ mod tests {
 
     fn oauth_add_request() -> AddDrawerRequest {
         AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "wing".to_owned(),
             room: "room".to_owned(),
             content: "content".to_owned(),

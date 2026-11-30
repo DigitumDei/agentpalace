@@ -138,7 +138,26 @@ lift for newer drawers without changing `similarity`. `agentpalace_add_drawer` a
 `agentpalace_check_duplicate` classify each match as `exact`, `series_update` (a new run of a
 recurring snapshot, which is filed rather than refused) or `near_duplicate`;
 `agentpalace_add_drawer` accepts `allow_near_duplicate` and reports series members under
-`similar`. `agentpalace_diary_update` replaces a diary entry's body and/or summary in place,
+`similar`.
+
+Drawer results carry provenance format 1 (issue #157, see [Provenance.md](Provenance.md)).
+Every `agentpalace_search` result, local or remote and legacy rows included, and every
+`agentpalace_check_duplicate` match has a `provenance` object. It records:
+- `held_by`: the palace that answered;
+- `content_origin`: where the content was first filed;
+- `filed`: time, mode, owner status (`authenticated`, `local` or `unknown`), the
+  credential and the caller-asserted agent, kept apart;
+- `source`: file, author, references, date, staleness;
+- `upstream`: a remote's own object, kept verbatim.
+
+`agentpalace_add_drawer` accepts optional `source_author` and `source_refs` (at most 256 bytes;
+128 refs of at most 2048 bytes each). A remote or `write: both` target must advertise
+`provenance_v1`, or the add fails rather than dropping them. Every new local drawer, whether
+written by add, diary write or mining, stores its provenance. `agentpalace_status` reports the
+palace's stable `palace_id`. Provenance describes where material came from; no field grants
+permission.
+
+`agentpalace_diary_update` replaces a diary entry's body and/or summary in place,
 keeping its id; diary reads and wake-up order and window entries by their last update
 (`last_updated_at`). Diary tools remain local-only.
 
@@ -222,6 +241,24 @@ See [Federation](Federation.md) for the full guide.
 
 Changes that alter an already-shipped surface, newest first. A consumer written against the
 previous shape must be updated; nothing here is additive.
+
+### 0.3 — drawer search `origin` spelling and provenance shape (issue #157)
+
+| | Before | After |
+|---|---|---|
+| Remote result `origin` in combined `agentpalace_search` | bare remote name, e.g. `"demo"` | `"remote:demo"`, the spelling the change feed and wake-up already used |
+| Remote result `provenance` | the hub's redacted `ProvenanceResponse`, passed through; absent on legacy rows and on every local result | provenance format 1 on every result; the hub's own object (old or new shape) is kept verbatim under `provenance.upstream` |
+| `POST /v1/drawers/search` `provenance` (HTTP) | redacted `ProvenanceResponse`, when the row had one | provenance format 1 on every result, from the server's point of view |
+
+The `"local"` origin value is unchanged. **Migrating:** compare remote origins against
+`remote:<name>`, or strip the `remote:` prefix. Read attribution from `provenance.filed` and
+`provenance.content_origin` instead of the old top-level fields of the hub's response, which
+now live under `provenance.upstream` when a remote predates 0.3.
+
+**Downgrade:** 0.3 writes stored provenance that older binaries reject: the owner status
+`local`, the `credential` field and the `creator_credential` response field. Opening a palace
+written by 0.3 with an older binary can fail on those rows. Back up before upgrading, and do not
+downgrade a palace that 0.3 has written to.
 
 ### v0.1.26 — coordination task-write responses (issue #102 Stage 4)
 

@@ -1,6 +1,6 @@
 {
   "mempalace_add_drawer": {
-    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`.",
+    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
     "input_schema": {
       "properties": {
         "added_by": {
@@ -23,9 +23,22 @@
           "description": "Room (aspect: backend, decisions, meetings...)",
           "type": "string"
         },
+        "source_author": {
+          "description": "Author of the original source this content quotes or derives from (optional, at most 256 bytes). Recorded as source provenance, separate from added_by: filing a quotation does not make the filer its author.",
+          "maxLength": 256,
+          "type": "string"
+        },
         "source_file": {
           "description": "Where this came from (optional)",
           "type": "string"
+        },
+        "source_refs": {
+          "description": "References to the original source: URLs, file paths, commits, citations (optional, at most 128, each at most 2048 bytes). A remote or write:both target must advertise provenance_v1 or the add fails rather than dropping them.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 128,
+          "type": "array"
         },
         "wing": {
           "description": "Wing (project name)",

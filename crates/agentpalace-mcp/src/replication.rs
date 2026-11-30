@@ -260,6 +260,20 @@ async fn deliver(remote: &dyn RemoteApi, operation: &OutboxOperation) -> Result<
             }
         }
         ReplicationMutation::DrawerAdd { mut request } => {
+            // Older servers silently ignore unknown request fields, so source
+            // attribution is only delivered to a remote that can store it (#157).
+            let carries_source = request.source_author.is_some() || !request.source_refs.is_empty();
+            if carries_source
+                && !info
+                    .capabilities
+                    .iter()
+                    .any(|value| value == agentpalace_federation::PROVENANCE_V1_CAPABILITY)
+            {
+                return Err(RemoteError::CapabilityMissing {
+                    remote: operation.destination_remote.clone(),
+                    capability: agentpalace_federation::PROVENANCE_V1_CAPABILITY.to_owned(),
+                });
+            }
             request.operation_id = Some(operation.operation_id.clone());
             let response = remote.add_drawer(request).await?;
             if response.success {

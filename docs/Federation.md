@@ -44,11 +44,14 @@ it all locally for dev testing.
 - **Rank-merge, not score-merge.** Combined search interleaves results by rank
   across origins (round-robin), because similarity scores are not comparable
   across embedding profiles. Every result is annotated with its `origin`
-  (`local`, or the bare remote name such as `demo`). Remote results also carry
-  the server's redacted `provenance` (creator and authenticated submitter owner
-  ID, email-at-write and status, plus any recorded history; provider issuer and
-  subject are never returned) when the drawer has one; legacy rows omit it.
-  Local results do not include it.
+  (`local`, or `remote:<name>` such as `remote:demo`, the same spelling the change
+  feed and wake-up use; before 0.3 drawer search used the bare remote name). Every
+  result, local or remote, legacy rows included, carries `provenance` format 1
+  (issue #157): who holds the copy, where the content was first filed, who filed
+  it (credential and caller-asserted agent kept apart), and its cited sources. A
+  remote's own provenance object is kept verbatim as `upstream`. Provider issuer
+  and subject are never returned. See [Provenance.md](Provenance.md) for the
+  contract and how the client translates a remote's object.
 - **Reads degrade, writes do not (except `both`).** A remote that is unreachable
   during a read is reported as a warning and skipped — the local side still
   returns. Degradation is reported twice, side by side: the legacy `warnings`
@@ -160,7 +163,9 @@ Authentication is bearer-token based. The token file is a JSON array of entries:
 ```
 
 - `token` — the bearer secret a client must present.
-- `name` — the identity recorded as `added_by` on writes from that token.
+- `name` — the identity recorded as `added_by` on writes from that token. From 0.3 it is
+  also stored in drawer provenance as the **credential** (`credential_authenticated`),
+  apart from any name the caller claims (see [Provenance.md](Provenance.md)).
 - `enabled` — `false` treats the entry as if it did not exist (instant revoke).
 - `scopes` — optional; restricts what the token may do. Absent (like `alice` and `bob` above)
   means unrestricted access, exactly as before this field existed. See
@@ -233,7 +238,7 @@ read-only/write failures and hard-delete refusal.
 | Method & path | Purpose |
 |---|---|
 | `GET /v1/health` | Liveness probe (no auth) |
-| `GET /v1/info` | Server version, `federation_api_version`, embedding profile, capabilities, and maintenance configuration/state |
+| `GET /v1/info` | Server version, `federation_api_version`, embedding profile, capabilities, maintenance configuration/state, and `palace_id` (0.3 and later) |
 | `POST /v1/drawers/search` | Semantic search (server embeds the query text) |
 | `POST /v1/drawers/check_duplicate` | Near-duplicate check |
 | `POST /v1/drawers` | Add a drawer |
@@ -273,6 +278,25 @@ drawer bodies or embeddings and do not truncate counts to a drawer-list limit.
 CLI and MCP status use the same metadata aggregation while retaining their
 existing inclusion of diary drawers. Counts are read from the current table;
 there is no separately maintained count cache.
+
+`GET /v1/info` reports the server's `palace_id` (issue #157, 0.3 and later): a UUIDv4
+created when the palace is first opened and never rewritten. Older servers omit the field.
+It is a label for following provenance across hops, not proof of which palace answered.
+
+The `"provenance_v1"` capability (issue #157) means:
+- `RemoteDrawerResult.provenance` and each `check_duplicate` match's `provenance` are
+  provenance format 1, from the server's own point of view (`held_by.origin: "local"`);
+- `POST /v1/drawers` accepts `source_author` (at most 256 bytes) and `source_refs` (at
+  most 128 entries, each at most 2048 bytes), rejecting out-of-bound values with a 400;
+- the server stores the token's name as the credential and any differing `added_by` as a
+  caller-asserted agent, as separate fields.
+
+Older servers ignore unknown request fields, so the client sends `source_author` and
+`source_refs` only to a remote advertising `provenance_v1`. A remote-only add carrying
+them to any other remote fails with `InvalidParams`. A `write: both` add fails up front
+when the remote is already known to lack the capability. Otherwise the durable
+replication worker re-checks before delivery and records `CapabilityMissing` as a
+terminal failure, rather than storing a replica without its attribution.
 
 `GET /v1/info` advertises a `capabilities` list; the `"ingest"` capability is what
 a client checks before attempting federated mining, and the `"coordination"`

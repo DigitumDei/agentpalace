@@ -271,6 +271,15 @@ Behavior:
   was authored), plus `Dated:  YYYY-MM-DD` when the drawer records an authored date. Age is
   context, not proof that a drawer is current or obsolete; `stale` (source changed since
   mining) is a separate signal.
+- Each result prints its attribution from provenance (issue #157, see
+  [Provenance.md](Provenance.md)), each line saying how far it can be trusted:
+  - `Filed by: <agent> (asserted)`: the caller-asserted `added_by`. Omitted when none was
+    recorded.
+  - `Credential: <name> (authenticated)`: only for rows filed through a hub token from 0.3 on.
+  - `Owner:  local`, `Owner:  unknown`, or `Owner:  <owner_id> (authenticated)`. Rows written
+    before 0.3 print `unknown`.
+
+  None of these lines is authorization.
 - In low-CPU mode, the requested result count is clamped to the effective low-CPU search limit.
 - Search fails with a non-zero result if no palace exists at the resolved palace path.
 - With a branch view selected, each canonical row whose `(wing, source_file)` is also present
@@ -344,6 +353,9 @@ Purpose:
 - Counts stream only wing and room metadata; drawer bodies, embeddings, and mined source files are not loaded.
 
 Behavior:
+- Prints the palace's stable ID as `Palace ID: <uuid>` under the header. The ID is created the
+  first time any binary opens the palace and is never rewritten (see
+  [Provenance.md](Provenance.md#palace-id)).
 - Returns a non-zero result with guidance if no palace exists.
 
 ### `wake-up`
