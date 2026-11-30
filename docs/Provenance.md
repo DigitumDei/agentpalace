@@ -119,7 +119,10 @@ view and keeps the remote's own statement intact:
   - the remote says `federated`: you see `federated` with the **first-filing** palace's ID and
     record ID unchanged, and `via` naming your remote;
   - the remote says `unknown`: you see `unknown` with `via` set.
-- `filed`, `source` and the events are copied from the remote's object.
+- `filed`, `source` and the events are copied from the remote's object. They are the remote's
+  statements, not something your palace checked. A remote's `owner.status: "authenticated"` or
+  `credential_authenticated` means the remote says its transport authenticated that identity.
+  How far to believe it depends on how far you trust that remote.
 - `upstream` holds the remote's object byte for byte, so a hop can add context but cannot remove
   the remote's statement of its sources. Nesting is cut at four levels; the cut level reports
   `truncated: true`.
