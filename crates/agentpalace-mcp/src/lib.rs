@@ -2249,6 +2249,7 @@ where
         content: &str,
         source_file: Option<&str>,
         added_by: Option<&str>,
+        source: &federation::SourceAttribution,
     ) -> Result<Option<DrawerId>> {
         let Some(operation) = self.outbox.find_by_key(OUTBOX_ACTOR, requested_operation_id)? else {
             return Ok(None);
@@ -2275,6 +2276,10 @@ where
             || staged.content != content
             || staged.source_file.as_deref() != source_file
             || staged.added_by.as_deref() != added_by
+            // Source attribution is part of the staged mutation (#157): a retry naming a
+            // different source must not reuse this intent's target or replay its success.
+            || staged.source_author != source.author
+            || staged.source_refs != source.refs
         {
             return Ok(None);
         }
@@ -2299,6 +2304,7 @@ where
         content: &str,
         source_file: Option<&str>,
         added_by: Option<&str>,
+        source: &federation::SourceAttribution,
     ) -> Result<Option<Value>> {
         let Some(operation) = self.outbox.find_by_key(OUTBOX_ACTOR, requested_operation_id)? else {
             return Ok(None);
@@ -2321,6 +2327,10 @@ where
             || staged.content != content
             || staged.source_file.as_deref() != source_file
             || staged.added_by.as_deref() != added_by
+            // Source attribution is part of the staged mutation (#157): a retry naming a
+            // different source must not reuse this intent's target or replay its success.
+            || staged.source_author != source.author
+            || staged.source_refs != source.refs
         {
             return Ok(None);
         }
@@ -3481,6 +3491,7 @@ where
                         &content,
                         (!source_file.is_empty()).then_some(source_file.as_str()),
                         Some(added_by.as_str()),
+                        &source,
                     )
                     .await
                     .map_tool()?
@@ -3625,6 +3636,7 @@ where
                         &content,
                         staged_source_file.as_deref(),
                         Some(added_by.as_str()),
+                        &source,
                     )
                     .await
                     .map_tool()?,
@@ -15335,6 +15347,80 @@ mod tests {
             stored.is_none(),
             "local diary drawer deletion must remove its SQLite summary; got: {stored:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_add_drawer_write_both_keyed_replay_requires_matching_source_attribution() {
+        // Codex review on #211: a completed keyed write:both add whose local drawer was later
+        // removed is replayed from its outbox operation. A retry under the same operation_id
+        // that names a different source must not receive that success replay.
+        let mock = Arc::new(DeleteDrawerMock {
+            delete_succeeds: true,
+            delete_call_count: AtomicU64::new(0),
+            delete_unknown_outcome: false,
+        });
+        let remotes =
+            BTreeMap::from([("alpha".to_owned(), mock as Arc<dyn agentpalace_remote::RemoteApi>)]);
+        let mut ctx = make_delete_drawer_ctx(remotes, WriteTarget::Both).await;
+
+        let pinned_id = DrawerId::new("drawer_wing_code_source-room_0123456789abcdef").unwrap();
+        let staged = ctx
+            .runtime
+            .stage_replication(
+                "op-source-replay".to_owned(),
+                "drawer_added",
+                pinned_id.as_str().to_owned(),
+                "alpha".to_owned(),
+                pinned_id.as_str().to_owned(),
+                ReplicationMutation::DrawerAdd {
+                    request: AddDrawerRequest {
+                        source_author: Some("Ada Author".to_owned()),
+                        source_refs: vec!["https://example.org/a".to_owned()],
+                        wing: "wing_code".to_owned(),
+                        room: "source-room".to_owned(),
+                        content: "quoted content".to_owned(),
+                        source_file: None,
+                        added_by: Some("mcp".to_owned()),
+                        drawer_id: Some(pinned_id.as_str().to_owned()),
+                        operation_id: None,
+                        allow_near_duplicate: false,
+                    },
+                },
+            )
+            .unwrap();
+        ctx.runtime.activate_replication(&staged).unwrap();
+        assert!(ctx.runtime.storage.drawer_store().get_drawer(&pinned_id).await.unwrap().is_none());
+
+        let different = ctx
+            .runtime
+            .tool_add_drawer(&json!({
+                "wing": "wing_code",
+                "room": "source-room",
+                "content": "quoted content",
+                "source_author": "Someone Else",
+                "source_refs": ["https://example.org/b"],
+                "operation_id": "op-source-replay",
+            }))
+            .await;
+        assert!(
+            different.is_err(),
+            "a retry naming a different source must not replay the original success; got: {different:?}"
+        );
+
+        let same = ctx
+            .runtime
+            .tool_add_drawer(&json!({
+                "wing": "wing_code",
+                "room": "source-room",
+                "content": "quoted content",
+                "source_author": "Ada Author",
+                "source_refs": ["https://example.org/a"],
+                "operation_id": "op-source-replay",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(same["success"], true, "{same}");
+        assert_eq!(same["drawer_id"], pinned_id.as_str(), "{same}");
     }
 
     #[tokio::test]

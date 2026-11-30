@@ -123,9 +123,9 @@ view and keeps the remote's own statement intact:
   statements, not something your palace checked. A remote's `owner.status: "authenticated"` or
   `credential_authenticated` means the remote says its transport authenticated that identity.
   How far to believe it depends on how far you trust that remote.
-- `upstream` holds the remote's object byte for byte, so a hop can add context but cannot remove
-  the remote's statement of its sources. Nesting is cut at four levels; the cut level reports
-  `truncated: true`.
+- `upstream` holds the remote's object verbatim, so a hop can add context but cannot remove the
+  remote's statement of its sources. The one exception is a chain deeper than four levels: it is
+  cut there, and the cut level gains `truncated: true`.
 
 For a chain where C files a drawer, B reads it from C and A reads it from B, A sees
 `content_origin.palace_id` = C's ID and `via: "remote:<A's name for B>"`. B's object is in

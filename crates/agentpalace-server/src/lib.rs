@@ -1840,6 +1840,15 @@ where
         if body.allow_near_duplicate {
             hashed.push(("allow_near_duplicate", json!(true)));
         }
+        // Source attribution is persisted with the drawer (#157), so a retry that names a
+        // different source is a different mutation. Hashed only when set, so receipts
+        // written before these fields existed keep their hashes.
+        if let Some(author) = &body.source_author {
+            hashed.push(("source_author", json!(author)));
+        }
+        if !body.source_refs.is_empty() {
+            hashed.push(("source_refs", json!(&body.source_refs)));
+        }
         let request_hash = mutation_request_hash(&hashed);
         let outcome = receipts.begin_receipt(&NewReceipt {
             operation_key: (*operation_key).clone(),
@@ -1876,9 +1885,10 @@ where
                         || existing.room.as_str() != room.as_str()
                         || existing.source_file != effective_source_file
                         || existing.added_by != effective_added_by
+                        || !stored_source_matches(&existing, body.source_author.as_deref(), &body.source_refs)
                     {
                         return Err(ServerError::IdempotencyConflict(format!(
-                            "operation `{op}` recovered drawer `{}` with mismatched content/wing/room/source_file/added_by",
+                            "operation `{op}` recovered drawer `{}` with mismatched content/wing/room/source_file/added_by/source attribution",
                             receipt.target_id
                         )));
                     }
@@ -2401,6 +2411,19 @@ fn domain_provenance(
         None,
     )
     .map_err(|error| ServerError::InvalidParams(format!("invalid provenance: {error}")))
+}
+
+/// Whether a stored drawer carries exactly the requested source attribution
+/// (a row without stored provenance carries none).
+fn stored_source_matches(record: &DrawerRecord, author: Option<&str>, refs: &[String]) -> bool {
+    let (stored_author, stored_refs): (Option<String>, Vec<String>) = match &record.provenance {
+        Some(provenance) => (
+            provenance.source_author.as_ref().map(ToString::to_string),
+            provenance.source_refs.iter().map(ToString::to_string).collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    stored_author.as_deref() == author && stored_refs.as_slice() == refs
 }
 
 /// Validate caller-supplied source attribution with the shared provenance bounds.
@@ -7664,6 +7687,31 @@ mod tests {
             .expect("unclaimed drawer found");
         assert_eq!(hit["provenance"]["filed"]["credential"]["name"], "alice");
         assert_eq!(hit["provenance"]["filed"]["agent"], Value::Null, "{hit}");
+    }
+
+    #[tokio::test]
+    async fn keyed_add_retry_with_different_source_conflicts() {
+        // Codex review on #211: source attribution is part of the mutation identity.
+        let harness = make_harness().await;
+        let add = |author: &str| {
+            authed_json_request(
+                Method::POST,
+                "/v1/drawers",
+                ALICE_TOKEN,
+                json!({
+                    "wing": "wing_code", "room": "prov", "content": "keyed quoted passage",
+                    "operation_id": "op-source-1",
+                    "source_author": author, "source_refs": ["https://example.org/a"]
+                }),
+            )
+        };
+        let first = harness.router.clone().oneshot(add("Ada Author")).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let replay = harness.router.clone().oneshot(add("Ada Author")).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::OK, "an identical retry replays");
+        let different = harness.router.clone().oneshot(add("Someone Else")).await.unwrap();
+        assert_eq!(different.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(different).await["code"], "operation_id_conflict");
     }
 
     #[tokio::test]
