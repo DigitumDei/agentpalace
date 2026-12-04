@@ -470,6 +470,12 @@ before upgrading. See
 [Release Scope → Breaking Changes](Release-Scope.md#03--change-feed-ordered-by-commit-sequence-issue-191)
 for what an older binary does with an upgraded palace.
 
+The first open by a binary that includes migration `0015_change_log_fixed_width_occurred_at`
+applies it. It rewrites each `change_log.occurred_at` that is not yet in the fixed-width UTC
+form (see [Mined Storage → Change log](Mined-Storage.md#change-log)). It is a single `UPDATE`
+over the table, so it also takes time in proportion to the change log's size, and it runs in
+the same transaction, with the same two-minute wait for other openers, as `0013`.
+
 Opening a palace reconciles interrupted ingest runs in `storage.sqlite3`'s `ingest_runs`
 table. Runs untouched for more than one hour are handled as follows:
 
@@ -486,6 +492,25 @@ hour later selects it again as a stale failed diary run, removes any leftovers a
 finalizes it and logs the second warning. Both warnings for the same `run_id` are expected.
 
 Older binaries ignore `finalized` rows, so downgrading does not require any cleanup.
+
+A drawer add that hits a LanceDB error leaves one of these traces (issue #218; details in
+[Mined Storage → Ingest runs and failed writes](Mined-Storage.md#ingest-runs-and-failed-writes)):
+
+- `WARN drawer rows were added but index maintenance failed` — the add succeeded and its run
+  committed; only index maintenance failed. The next write or open retries it. No action is
+  needed unless the warning repeats, which points at the LanceDB indexes themselves.
+- `WARN drawer add reported an error but wrote every row; committing its ingest run` — the
+  LanceDB `add` returned an error but every row is stored and matches the requested drawer,
+  so the run committed and the caller got success (diary writes keep their summary).
+  `WARN drawer add failed after writing some rows; ...` (field `found`) or `WARN drawer add
+  failed and rows under its IDs are not the requested drawers; ...` (field `mismatched`) — the
+  caller got an error, the run is `failed`, and the listed rows stay. Reconcile never removes
+  them for a non-diary run; delete them by ID if they are unwanted. A failed diary run's drawer
+  is pruned by the stale failed diary run step above. No failed write leaves a run `pending`.
+- A non-diary run in `failed` status with the write's error as `failed_reason` — usually the
+  write failed before anything was added (for example a duplicate ID or wrong embedding
+  dimensions); it can also be a failed `add` (see the previous item). Reconcile leaves
+  failed non-diary runs alone, so a pre-existing drawer with the same ID is never deleted.
 
 ## Durable Replication Recovery
 

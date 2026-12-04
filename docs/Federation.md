@@ -49,7 +49,9 @@ it all locally for dev testing.
   result, local or remote, legacy rows included, carries `provenance` format 1
   (issue #157): who holds the copy, where the content was first filed, who filed
   it (credential and caller-asserted agent kept apart), and its cited sources. A
-  remote's own provenance object is kept verbatim as `upstream`. Provider issuer
+  remote's own provenance object is kept verbatim as `upstream`, unless it was
+  translated without loss (one hop, nothing dropped), when `upstream` is `null`
+  (issue #213). Provider issuer
   and subject are never returned. See [Provenance.md](Provenance.md) for the
   contract and how the client translates a remote's object.
 - **Reads degrade, writes do not (except `both`).** A remote that is unreachable
@@ -479,20 +481,19 @@ Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
   *and* have `occurred_at >= since`. (Older servers ignored `since` when a cursor
   was given.) The MCP client sends the caller's `since` on every page, which is
   harmless because it does not change between pages.
-- **Known limitation of `since`.** `occurred_at` is stored as RFC 3339 text with a
-  variable-width fractional second and compared as text, which is not always
-  chronological. For example, an event stored as `2026-06-01T10:00:00.5Z` compares
-  *lower* than `since=2026-06-01T10:00:00Z` (`.` sorts before `Z`), so it is excluded
-  although it happened half a second later. Events within the same second as the
-  `since` bound can therefore be dropped. This applies to every `since` filter on the
-  feed, and so to legacy cursors below. Sequence cursors are not affected.
+- **`since` compares instants.** `since` may carry any offset and precision; it is
+  compared as the same instant against each event's `occurred_at`, so an event later
+  in the same second as a whole-second `since` (for example `10:00:00.5Z` against
+  `since=2026-06-01T10:00:00Z`) is included. Servers before issue #215 compared
+  variable-width RFC 3339 text and could drop such events. See
+  [Mined Storage → Change log](Mined-Storage.md#change-log) for the stored form.
 - **Cursor format.** Cursors are opaque; pass them back unchanged. Current cursors
   look like `cs1:<seq>`. A legacy cursor from an older server
   (`<rfc3339>|<rowid>`) is still accepted, but its rowid is not trusted as a
   sequence position: it is treated as `since = <its timestamp>` (the later of that
   and any explicit `since`) with no sequence cursor. That can re-deliver events at
   or after the timestamp, including the event the cursor pointed at. It does not
-  skip events, apart from the `since` comparison limitation described above. The
+  skip events. The
   response then carries a current `cs1:` `resume_cursor` to switch to.
   Any other cursor string is a **400 `invalid_params`**.
 - **Cursor ahead of the log.** If a cursor's position is past the end of the

@@ -3655,9 +3655,7 @@ where
     // A legacy `<rfc3339>|<rowid>` cursor from an older server carries no
     // commit sequence, so it becomes a `since` bound (combined with any
     // explicit `since`). That can re-deliver events at the boundary. It does
-    // not skip events, apart from the `since` comparison limitation described
-    // in docs/Federation.md §1.4 (`occurred_at` is compared as RFC 3339 text,
-    // which is not chronological within a second).
+    // not skip events.
     let (cursor, since) = match params.cursor.as_deref().map(decode_cursor).transpose()? {
         Some(DecodedChangeCursor::Seq(cursor)) => (Some(cursor), since),
         Some(DecodedChangeCursor::Legacy(at)) => (None, Some(since.map_or(at, |s| s.max(at)))),
@@ -8701,6 +8699,61 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["boundary", "new"]);
         assert!(page["resume_cursor"].as_str().unwrap().starts_with("cs1:"));
+    }
+
+    fn append_change_at(harness: &Harness, entity_id: &str, at: &str) {
+        harness
+            .state
+            .storage
+            .operational_store()
+            .append_event(&ChangeEvent {
+                event_type: "drawer_added".to_owned(),
+                occurred_at: OffsetDateTime::parse(at, &Rfc3339).unwrap(),
+                entity_id: entity_id.to_owned(),
+                actor: None,
+                details_json: Some(json!({"wing": "wing_alpha"}).to_string()),
+            })
+            .unwrap();
+    }
+
+    fn event_ids(page: &Value) -> Vec<&str> {
+        page["events"].as_array().unwrap().iter().filter_map(|e| e["entity_id"].as_str()).collect()
+    }
+
+    /// Issue #215: a whole-second `since` (and a legacy cursor, which becomes a `since` bound)
+    /// must include an event stamped later in that same second with a fractional part.
+    #[tokio::test]
+    async fn changes_since_and_legacy_cursor_include_fractional_events_in_the_same_second() {
+        let harness = make_harness().await;
+        append_change_at(&harness, "before", "2026-06-01T08:59:59.9Z");
+        append_change_at(&harness, "exact", "2026-06-01T09:00:00Z");
+        append_change_at(&harness, "half", "2026-06-01T09:00:00.5Z");
+        append_change_at(&harness, "micro", "2026-06-01T09:00:00.000001Z");
+
+        let since = "2026-06-01T09:00:00Z";
+        let (status, page) =
+            get_changes(&harness, &format!("?limit=50&since={}", urlencoded(since)), ALICE_TOKEN)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(event_ids(&page), vec!["exact", "half", "micro"]);
+
+        // The same instant with another offset is the same bound.
+        let offset_since = "2026-06-01T11:00:00+02:00";
+        let (status, page) = get_changes(
+            &harness,
+            &format!("?limit=50&since={}", urlencoded(offset_since)),
+            ALICE_TOKEN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(event_ids(&page), vec!["exact", "half", "micro"]);
+
+        let legacy = "2026-06-01T09:00:00Z|2";
+        let (status, page) =
+            get_changes(&harness, &format!("?limit=50&cursor={}", urlencoded(legacy)), ALICE_TOKEN)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(event_ids(&page), vec!["exact", "half", "micro"]);
     }
 
     #[tokio::test]
