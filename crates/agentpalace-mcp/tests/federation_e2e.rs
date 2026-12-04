@@ -1620,6 +1620,30 @@ async fn get_changes_since_cursor_continuation_across_two_pages() {
         page2_remotes["hub"]["next_cursor"].is_null(),
         "remotes.hub.next_cursor must be null on the last page; got: {page2_remotes}"
     );
+    // ...but the hub (a `changes_commit_order` server) still hands back a
+    // resume position, and resuming from it once caught up returns no hub
+    // events rather than replaying them.
+    let hub_resume = page2_remotes["hub"]["resume_cursor"]
+        .as_str()
+        .expect("remotes.hub.resume_cursor must be a string on the last page");
+    let page3 = call_tool(
+        &server,
+        12,
+        "agentpalace_get_changes_since",
+        json!({
+            "since": "2000-01-01T00:00:00Z",
+            "limit": 2,
+            "cursors": {"hub": hub_resume}
+        }),
+    )
+    .await;
+    let page3_remote_count = page3["events"]
+        .as_array()
+        .expect("events must be array")
+        .iter()
+        .filter(|e| e["origin"].as_str().is_some_and(|o| o.starts_with("remote:")))
+        .count();
+    assert_eq!(page3_remote_count, 0, "caught-up resume must not replay hub events: {page3}");
 }
 
 // ─── Test 10: diary_events_never_appear_in_remote_changes ────────────────────

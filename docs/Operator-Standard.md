@@ -448,6 +448,27 @@ Operational guidance:
 
 - Back up `storage.sqlite3` and `lancedb/` together.
 - Do not back up only one side of the storage layout and assume point-in-time consistency.
+- Restoring a served palace from an older backup moves its change log backwards. Events
+  written between the backup and the restore are gone from the feed as well as from the
+  palace. **After restoring a served palace, tell every follower of `GET /v1/changes` to
+  discard its cursor and re-read from a full read.** Do not rely on the server to tell them.
+  A follower whose cursor is past the restored log's end gets **400 `invalid_params`**
+  saying the cursor is ahead of the change log, but only until new writes carry the log
+  past that cursor. After that it resumes without any error and silently misses the events
+  between the restore point and its cursor. The server cannot tell the difference, because
+  the restore also brings back every stored sequence marker. See
+  [Federation §1.4](Federation.md#the-change-feed-get-v1changes).
+
+The first open by a 0.3 or later binary applies migration `0013_change_log_commit_sequence`,
+which rebuilds the `change_log` table in `storage.sqlite3` to add a commit sequence. The
+rebuild copies every row and takes time in proportion to the change log's size. It runs in
+the same transaction as any other pending migration, so an interrupted open leaves the old
+table in place and the next open retries it. When several processes open the palace at
+once (for example MCP servers restarted together), the first takes the write lock and the
+others wait for it, up to two minutes, and then find the migration already applied. Back up
+before upgrading. See
+[Release Scope → Breaking Changes](Release-Scope.md#03--change-feed-ordered-by-commit-sequence-issue-191)
+for what an older binary does with an upgraded palace.
 
 Opening a palace reconciles interrupted ingest runs in `storage.sqlite3`'s `ingest_runs`
 table. Runs untouched for more than one hour are handled as follows:

@@ -1638,6 +1638,7 @@ where
             agentpalace_federation::SEARCH_FRESHNESS_CAPABILITY.to_owned(),
             agentpalace_federation::DUPLICATE_SERIES_CAPABILITY.to_owned(),
             agentpalace_federation::PROVENANCE_V1_CAPABILITY.to_owned(),
+            agentpalace_federation::CHANGES_COMMIT_ORDER_CAPABILITY.to_owned(),
         ],
         maintenance_enabled: state.config.maintenance.enabled,
         maintenance_background_enabled: state.config.maintenance.background_enabled,
@@ -3168,11 +3169,35 @@ where
         })
         .transpose()?;
 
-    let cursor = params.cursor.as_deref().map(decode_cursor).transpose()?;
+    // A legacy `<rfc3339>|<rowid>` cursor from an older server carries no
+    // commit sequence, so it becomes a `since` bound (combined with any
+    // explicit `since`). That can re-deliver events at the boundary. It does
+    // not skip events, apart from the `since` comparison limitation described
+    // in docs/Federation.md §1.4 (`occurred_at` is compared as RFC 3339 text,
+    // which is not chronological within a second).
+    let (cursor, since) = match params.cursor.as_deref().map(decode_cursor).transpose()? {
+        Some(DecodedChangeCursor::Seq(cursor)) => (Some(cursor), since),
+        Some(DecodedChangeCursor::Legacy(at)) => (None, Some(since.map_or(at, |s| s.max(at)))),
+        None => (None, since),
+    };
 
     let page = state.storage.operational_store().get_changes_page(since, cursor, limit)?;
 
-    let next_cursor = page.next_cursor.map(|c| encode_cursor(&c));
+    if let Some(cursor) = cursor
+        && cursor.seq > page.head_seq
+    {
+        return Err(ServerError::InvalidParams(format!(
+            "cursor is ahead of this palace's change log (cursor position {}, latest {}); the \
+             log was reset or restored from an older copy. Discard the cursor and start again \
+             from a full read",
+            cursor.seq, page.head_seq
+        )));
+    }
+
+    // Both positions come from the unfiltered scan: events dropped below are
+    // still covered by them, as `next_cursor` always has been.
+    let next_cursor = page.next_cursor.map(encode_cursor);
+    let resume_cursor = Some(encode_cursor(page.resume_cursor));
 
     let events: Vec<ChangeEventDto> = page
         .events
@@ -3182,7 +3207,7 @@ where
         .map(change_event_to_dto)
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(Json(ChangesResponse { events, next_cursor }))
+    Ok(Json(ChangesResponse { events, next_cursor, resume_cursor }))
 }
 
 // ─── Ingest: batch ───────────────────────────────────────────────────────────
@@ -4328,10 +4353,10 @@ fn coordination_revision_conflict(
     }
 }
 
-/// Encodes a `CoordinationCursor` as an opaque wire string. Deliberately not
-/// the `"{rfc3339}|{rowid}"` shape `encode_cursor` uses for `/v1/changes` —
-/// the coordination feed has no `since` parameter, so a cursor here depends on
-/// no clock at all (see the coordination-DTO docs in `agentpalace-federation`).
+/// Encodes a `CoordinationCursor` as an opaque wire string: the bare event
+/// sequence, which depends on no clock at all (see the coordination-DTO docs
+/// in `agentpalace-federation`). `/v1/changes` uses its own `"cs1:{seq}"`
+/// format via `encode_cursor`.
 /// Clients must treat this as opaque and pass it back verbatim.
 fn encode_coordination_cursor(cursor: CoordinationCursor) -> String {
     cursor.0.to_string()
@@ -5193,20 +5218,44 @@ fn change_event_to_dto(event: ChangeEvent) -> Result<ChangeEventDto, ServerError
     })
 }
 
-/// Encodes a `ChangeCursor` as `"{rfc3339}|{rowid}"`.
-fn encode_cursor(cursor: &ChangeCursor) -> String {
-    let ts = cursor
-        .occurred_at
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| cursor.occurred_at.unix_timestamp().to_string());
-    format!("{ts}|{}", cursor.rowid)
+/// Prefix of the commit-sequence change cursor, `"cs1:{seq}"`. It cannot be
+/// mistaken for the legacy `"{rfc3339}|{rowid}"` form: an RFC 3339 timestamp
+/// starts with a digit and the legacy form always contains `|`.
+const CHANGE_CURSOR_PREFIX: &str = "cs1:";
+
+/// A `/v1/changes` cursor as decoded from the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodedChangeCursor {
+    /// Current format: a commit-sequence position.
+    Seq(ChangeCursor),
+    /// Legacy `"{rfc3339}|{rowid}"` cursor from a server that paged by
+    /// `occurred_at`. Only its timestamp is used, as a `since` bound; its rowid
+    /// is not trusted as a sequence position.
+    Legacy(OffsetDateTime),
 }
 
-/// Decodes a cursor encoded by [`encode_cursor`].
-fn decode_cursor(s: &str) -> Result<ChangeCursor, ServerError> {
-    // Split on the LAST '|' so RFC3339 strings (which never contain '|') are safe
+/// Encodes a `ChangeCursor` as `"cs1:{seq}"`.
+fn encode_cursor(cursor: ChangeCursor) -> String {
+    format!("{CHANGE_CURSOR_PREFIX}{}", cursor.seq)
+}
+
+/// Decodes a cursor encoded by [`encode_cursor`], or a legacy
+/// `"{rfc3339}|{rowid}"` cursor.
+fn decode_cursor(s: &str) -> Result<DecodedChangeCursor, ServerError> {
+    if let Some(seq_part) = s.strip_prefix(CHANGE_CURSOR_PREFIX) {
+        let seq = seq_part
+            .parse::<i64>()
+            .ok()
+            .filter(|seq| *seq >= 0)
+            .ok_or_else(|| ServerError::InvalidParams(format!("invalid cursor `{s}`")))?;
+        return Ok(DecodedChangeCursor::Seq(ChangeCursor { seq }));
+    }
+    // Legacy form. Split on the LAST '|' so RFC3339 strings (which never
+    // contain '|') are safe.
     let pos = s.rfind('|').ok_or_else(|| {
-        ServerError::InvalidParams(format!("invalid cursor `{s}`; expected `timestamp|rowid`"))
+        ServerError::InvalidParams(format!(
+            "invalid cursor `{s}`; pass back a `next_cursor` or `resume_cursor` unchanged"
+        ))
     })?;
     let ts_part = &s[..pos];
     let rowid_part = &s[pos + 1..];
@@ -5215,10 +5264,10 @@ fn decode_cursor(s: &str) -> Result<ChangeCursor, ServerError> {
             "invalid cursor timestamp `{ts_part}`; expected RFC 3339"
         ))
     })?;
-    let rowid = rowid_part
+    rowid_part
         .parse::<i64>()
         .map_err(|_| ServerError::InvalidParams(format!("invalid cursor rowid `{rowid_part}`")))?;
-    Ok(ChangeCursor { occurred_at, rowid })
+    Ok(DecodedChangeCursor::Legacy(occurred_at))
 }
 
 /// Serialises `DrawerRecord` to JSON, stripping the embedding vector.
@@ -8008,6 +8057,197 @@ mod tests {
                 "diary event leaked into feed"
             );
         }
+    }
+
+    fn append_raw_change(harness: &Harness, entity_id: &str, wing: Option<&str>) {
+        harness
+            .state
+            .storage
+            .operational_store()
+            .append_event(&ChangeEvent {
+                event_type: "drawer_added".to_owned(),
+                occurred_at: OffsetDateTime::now_utc(),
+                entity_id: entity_id.to_owned(),
+                actor: None,
+                details_json: wing.map(|w| json!({"wing": w, "room": "r"}).to_string()),
+            })
+            .unwrap();
+    }
+
+    async fn get_changes(harness: &Harness, query: &str, token: &str) -> (StatusCode, Value) {
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_get(&format!("/v1/changes{query}"), token))
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    #[tokio::test]
+    async fn changes_resume_cursor_is_always_present_and_resumes_after_caught_up() {
+        let harness = make_harness().await;
+
+        // Empty log: no events, no next page, but a resume position.
+        let (status, empty) = get_changes(&harness, "?limit=2", ALICE_TOKEN).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(empty["events"].as_array().unwrap().is_empty());
+        assert!(empty["next_cursor"].is_null());
+        let empty_resume = empty["resume_cursor"].as_str().expect("resume_cursor on empty log");
+
+        for id in ["evt-1", "evt-2", "evt-3"] {
+            append_raw_change(&harness, id, Some("wing_alpha"));
+        }
+
+        // Resuming from the empty-log position sees everything appended since.
+        let (_, from_empty) = get_changes(
+            &harness,
+            &format!("?limit=50&cursor={}", urlencoded(empty_resume)),
+            ALICE_TOKEN,
+        )
+        .await;
+        assert_eq!(from_empty["events"].as_array().unwrap().len(), 3);
+
+        // Page 1 of 2: next_cursor and resume_cursor both set and equal.
+        let (_, page1) = get_changes(&harness, "?limit=2", ALICE_TOKEN).await;
+        let next = page1["next_cursor"].as_str().expect("next_cursor while more remain");
+        assert_eq!(page1["resume_cursor"].as_str(), Some(next));
+
+        // Last page: next_cursor stays null (old meaning), resume_cursor set.
+        let (_, page2) =
+            get_changes(&harness, &format!("?limit=2&cursor={}", urlencoded(next)), ALICE_TOKEN)
+                .await;
+        assert_eq!(page2["events"].as_array().unwrap().len(), 1);
+        assert!(page2["next_cursor"].is_null(), "next_cursor must stay null on the last page");
+        let resume = page2["resume_cursor"].as_str().expect("resume_cursor on last page");
+
+        // Caught up: empty page, same resume position.
+        let (_, idle) =
+            get_changes(&harness, &format!("?limit=2&cursor={}", urlencoded(resume)), ALICE_TOKEN)
+                .await;
+        assert!(idle["events"].as_array().unwrap().is_empty());
+        assert!(idle["next_cursor"].is_null());
+        assert_eq!(idle["resume_cursor"].as_str(), Some(resume));
+
+        // A later event is delivered exactly once from the resume position.
+        append_raw_change(&harness, "evt-4", Some("wing_alpha"));
+        let (_, later) =
+            get_changes(&harness, &format!("?limit=2&cursor={}", urlencoded(resume)), ALICE_TOKEN)
+                .await;
+        let ids: Vec<&str> = later["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["entity_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["evt-4"]);
+    }
+
+    #[tokio::test]
+    async fn changes_resume_cursor_advances_past_events_filtered_for_the_token() {
+        let harness = make_harness().await;
+        append_raw_change(&harness, "visible-1", Some("wing_alpha"));
+        let (_, start) = get_changes(&harness, "?limit=50", SCOPED_ALPHA_TOKEN).await;
+        let start_resume = start["resume_cursor"].as_str().unwrap().to_owned();
+
+        // Two events the scoped token cannot see.
+        append_raw_change(&harness, "hidden-1", Some("wing_beta"));
+        append_raw_change(&harness, "hidden-2", None);
+
+        let (status, page) = get_changes(
+            &harness,
+            &format!("?limit=50&cursor={}", urlencoded(&start_resume)),
+            SCOPED_ALPHA_TOKEN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page["events"].as_array().unwrap().is_empty(), "all events filtered: {page}");
+        assert!(page["next_cursor"].is_null());
+        let resume = page["resume_cursor"].as_str().expect("resume_cursor on a filtered page");
+        assert_ne!(resume, start_resume, "resume position must cover the filtered events");
+
+        append_raw_change(&harness, "visible-2", Some("wing_alpha"));
+        let (_, after) = get_changes(
+            &harness,
+            &format!("?limit=50&cursor={}", urlencoded(resume)),
+            SCOPED_ALPHA_TOKEN,
+        )
+        .await;
+        let ids: Vec<&str> = after["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["entity_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["visible-2"]);
+    }
+
+    #[tokio::test]
+    async fn changes_accepts_legacy_cursor_as_since_bound() {
+        let harness = make_harness().await;
+        let store = harness.state.storage.operational_store();
+        for (id, at) in [
+            ("old", "2026-06-01T08:00:00Z"),
+            ("boundary", "2026-06-01T09:00:00Z"),
+            ("new", "2026-06-01T10:00:00Z"),
+        ] {
+            store
+                .append_event(&ChangeEvent {
+                    event_type: "drawer_added".to_owned(),
+                    occurred_at: OffsetDateTime::parse(at, &Rfc3339).unwrap(),
+                    entity_id: id.to_owned(),
+                    actor: None,
+                    details_json: Some(json!({"wing": "wing_alpha"}).to_string()),
+                })
+                .unwrap();
+        }
+
+        // A cursor an older server issued for the `boundary` event: the
+        // boundary is re-delivered, older events are not.
+        let legacy = "2026-06-01T09:00:00Z|2";
+        let (status, page) =
+            get_changes(&harness, &format!("?limit=50&cursor={}", urlencoded(legacy)), ALICE_TOKEN)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let ids: Vec<&str> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["entity_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["boundary", "new"]);
+        assert!(page["resume_cursor"].as_str().unwrap().starts_with("cs1:"));
+    }
+
+    #[tokio::test]
+    async fn changes_rejects_cursor_ahead_of_log_and_malformed_cursors() {
+        let harness = make_harness().await;
+        append_raw_change(&harness, "only", Some("wing_alpha"));
+
+        let (status, body) =
+            get_changes(&harness, &format!("?cursor={}", urlencoded("cs1:999")), ALICE_TOKEN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "invalid_params");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("ahead"), "{message}");
+        assert!(message.contains("full read"), "{message}");
+
+        for bad in ["cs1:", "cs1:-1", "cs1:abc", "garbage", "not-a-time|3"] {
+            let (status, body) =
+                get_changes(&harness, &format!("?cursor={}", urlencoded(bad)), ALICE_TOKEN).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "cursor {bad}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn info_advertises_changes_commit_order() {
+        let harness = make_harness().await;
+        let response = harness.router.oneshot(authed_get("/v1/info", ALICE_TOKEN)).await.unwrap();
+        let body = body_json(response).await;
+        let capabilities: Vec<&str> =
+            body["capabilities"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(capabilities.contains(&"changes_commit_order"), "{capabilities:?}");
     }
 
     // ─── 8. Delete ───────────────────────────────────────────────────────────

@@ -223,6 +223,13 @@ Added after the initial v1 freeze; now part of the shipped surface.
 - MCP read fan-out: combined search/taxonomy/status, plus `remote_changes` in
   `agentpalace_wake_up`, remote merge in `agentpalace_get_changes_since`, and (issue #102 Stage 4)
   `remote_messages`/`remote_events` in `agentpalace_inbox_read`/`agentpalace_coordination_events`.
+- Commit-ordered change feed (issue #191, 0.3): `GET /v1/changes` pages by commit sequence and
+  every response carries an always-present `resume_cursor` next to `next_cursor` (capability
+  `changes_commit_order`). `agentpalace_get_changes_since` reports each remote as
+  `{ next_cursor, resume_cursor, count }` (or `{ unreachable: true, error }`); `resume_cursor` is
+  `null` for a remote that predates the capability, and either cursor can be passed back in
+  `cursors`. `agentpalace_wake_up`'s `remote_changes` entries carry the same two fields. See
+  [Federation §1.4](Federation.md#the-change-feed-get-v1changes).
 - Routing discovery (issue #125): when federation has remotes configured, `agentpalace_status`,
   `agentpalace_list_wings`, `agentpalace_list_rooms`, and `agentpalace_get_taxonomy` each include a
   `wing_availability` map (drawer routing *mode*, `federation.wings`, values `"local"` /
@@ -241,6 +248,32 @@ See [Federation](Federation.md) for the full guide.
 
 Changes that alter an already-shipped surface, newest first. A consumer written against the
 previous shape must be updated; nothing here is additive.
+
+### 0.3 — change feed ordered by commit sequence (issue #191)
+
+The response shape is additive (`resume_cursor` is a new field; `next_cursor` keeps its meaning,
+non-null only while more pages exist), but four behaviours of `GET /v1/changes` changed:
+
+| | Before | After |
+|---|---|---|
+| Feed order and cursor position | `(occurred_at, rowid)`; an event that committed late with an earlier timestamp could fall behind a cursor and never be delivered | commit sequence (`change_log.seq`); `occurred_at` is display data and the `since` filter only |
+| `since` together with `cursor` | `since` ignored | both apply |
+| Cursor strings | `<rfc3339>\|<rowid>` | `cs1:<seq>`; a legacy cursor is still accepted and read as `since = <its timestamp>`, which can re-deliver events and does not skip them, apart from the `since` comparison limitation described in [Federation §1.4](Federation.md#the-change-feed-get-v1changes) |
+| Cursor past the end of the log (log reset, or palace restored from an older backup) | empty page, forever | 400 `invalid_params` saying to discard the cursor and start again from a full read. Best-effort only: once new writes carry the restored log past the cursor, the follower resumes silently and misses the events between the restore point and its cursor, so after a restore followers must be told to discard their cursors |
+
+**Migrating:** treat cursors as opaque, as before. A follower that wants to keep its place
+after catching up should store `resume_cursor` instead of falling back to a `since` timestamp.
+
+**Storage and downgrade:** migration `0013_change_log_commit_sequence` rebuilds `change_log`
+with a `seq INTEGER PRIMARY KEY AUTOINCREMENT` column, setting `seq` to each row's old `rowid` so
+existing order is kept. It runs automatically, in the same single transaction as every other
+pending migration, the first time a 0.3 binary opens the palace. The migration runner only
+applies migrations it knows and does not check for unknown ones, so an older binary still opens
+an upgraded palace: its change-log writes leave out `seq` and SQLite assigns it, and its
+`(occurred_at, rowid)` feed reads `seq` as `rowid`. While an older server is running, its feed has
+the old ordering race and issues legacy cursors, and it rejects `cs1:` cursors as invalid (400),
+so followers must restart from a full read or a `since` timestamp. This adds no new downgrade
+hazard beyond the provenance note below.
 
 ### 0.3 — drawer search `origin` spelling and provenance shape (issue #157)
 

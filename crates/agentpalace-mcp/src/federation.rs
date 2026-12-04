@@ -1327,8 +1327,11 @@ impl FederationRouter {
     /// Fan out a changes query to ALL configured remotes concurrently.
     ///
     /// Returns a map of `remote_name → per-remote result`. On success the value
-    /// is `{ "events": [...], "next_cursor": <string|null> }` where each event
-    /// object carries an added `"origin"` field (`"remote:<name>"`). On any
+    /// is `{ "events": [...], "next_cursor": <string|null>, "resume_cursor":
+    /// <string|null> }` where each event object carries an added `"origin"`
+    /// field (`"remote:<name>"`). `next_cursor` is non-null only while more
+    /// pages exist; `resume_cursor` is the remote's always-present resume
+    /// position (null from servers without `changes_commit_order`). On any
     /// transport or application error (including join panics) the value is
     /// `{ "unreachable": true, "error": "<message>" }`.
     ///
@@ -1365,6 +1368,7 @@ impl FederationRouter {
                         let payload = json!({
                             "events": events,
                             "next_cursor": resp.next_cursor,
+                            "resume_cursor": resp.resume_cursor,
                         });
                         (name, Ok(payload))
                     }
@@ -3796,6 +3800,7 @@ mod tests {
         add_drawer_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         changes_events: Vec<agentpalace_federation::ChangeEventDto>,
         changes_next_cursor: Option<String>,
+        changes_resume_cursor: Option<String>,
         /// When set, the `changes` call records the incoming cursor here.
         received_cursor: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         received_search_view: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -3859,6 +3864,7 @@ mod tests {
                 add_drawer_attempts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 changes_events: vec![],
                 changes_next_cursor: None,
+                changes_resume_cursor: None,
                 received_cursor: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 received_search_view: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 coordination_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -4234,6 +4240,7 @@ mod tests {
             Ok(ChangesResponse {
                 events: self.changes_events.clone(),
                 next_cursor: self.changes_next_cursor.clone(),
+                resume_cursor: self.changes_resume_cursor.clone(),
             })
         }
 
@@ -7251,5 +7258,22 @@ mod tests {
         let results = router.changes_fanout(None, None, &cursors).await;
 
         assert_eq!(results["hub"]["next_cursor"], "cursor-next-42");
+        // An older remote sends no resume cursor: surfaced as null.
+        assert_eq!(results["hub"]["resume_cursor"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn changes_fanout_surfaces_resume_cursor_on_last_page() {
+        let mock =
+            MockRemote { changes_resume_cursor: Some("cs1:7".to_owned()), ..MockRemote::default() };
+
+        let mut remotes = BTreeMap::new();
+        remotes.insert("hub".to_owned(), Arc::new(mock) as Arc<dyn RemoteApi>);
+        let router = make_router(remotes);
+
+        let results = router.changes_fanout(None, None, &BTreeMap::new()).await;
+
+        assert_eq!(results["hub"]["next_cursor"], Value::Null);
+        assert_eq!(results["hub"]["resume_cursor"], "cs1:7");
     }
 }

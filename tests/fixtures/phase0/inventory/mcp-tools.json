@@ -196,14 +196,14 @@
     }
   },
   "mempalace_get_changes_since": {
-    "description": "Get all palace changes since a given timestamp. Call this at session start (or when coordinating with teammates) to catch up on what other agents have written. Returns events in chronological order with operation type, affected entity, actor, and timestamp. When federation is active, remote changes are merged in: each event carries an `origin` field (`\"local\"` or `\"remote:<name>\"`), and a top-level `remotes` object reports per-remote `{ next_cursor, count }` or `{ unreachable: true, error }`. CLOCK-SKEW CAVEAT: timestamps across machines are not directly comparable. Persist the per-origin `next_cursor` values from `remotes` and pass them back via `cursors` rather than reusing a single max-timestamp across origins. `limit` applies per origin (local and each remote each receive `limit` events independently).",
+    "description": "Get all palace changes since a given timestamp. Call this at session start (or when coordinating with teammates) to catch up on what other agents have written. Returns events in chronological order with operation type, affected entity, actor, and timestamp. When federation is active, remote changes are merged in: each event carries an `origin` field (`\"local\"` or `\"remote:<name>\"`), and a top-level `remotes` object reports per-remote `{ next_cursor, resume_cursor, count }` or `{ unreachable: true, error }`. `next_cursor` is non-null only while that remote has more pages; `resume_cursor` is the remote's resume position, set on every page including the last (null when the remote does not advertise `changes_commit_order`). CLOCK-SKEW CAVEAT: timestamps across machines are not directly comparable. Persist one cursor per remote from `remotes` (`next_cursor` while it is non-null, otherwise `resume_cursor`) and pass it back via `cursors` rather than reusing a single max-timestamp across origins. `limit` applies per origin (local and each remote each receive `limit` events independently).",
     "input_schema": {
       "properties": {
         "cursors": {
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Per-remote opaque cursor strings from a previous response's `remotes.<name>.next_cursor`. Pass back to continue pagination for specific remotes without re-fetching already-seen events.",
+          "description": "Per-remote opaque cursor strings from a previous response's `remotes.<name>.next_cursor` or `remotes.<name>.resume_cursor`. Pass back to continue from that position for specific remotes without re-fetching already-seen events. The remote applies both the cursor and `since`. A remote whose change log was reset or restored rejects a cursor that is ahead of it (reported as `unreachable` with that error); drop the cursor and read again without it.",
           "type": "object"
         },
         "limit": {
@@ -715,7 +715,7 @@
     }
   },
   "mempalace_wake_up": {
-    "description": "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` is provided per remote for continuation via mempalace_get_changes_since.",
+    "description": "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via mempalace_get_changes_since.",
     "input_schema": {
       "properties": {
         "agent_name": {

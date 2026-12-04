@@ -278,6 +278,47 @@ ALTER TABLE knowledge_graph_facts ADD COLUMN provenance_json TEXT;
 ALTER TABLE diary_summaries ADD COLUMN last_updated_at TEXT;
         "#,
     ),
+    (
+        // Give the change log an explicit commit sequence. `seq` becomes the
+        // feed order and cursor position; `occurred_at` stays display data.
+        //
+        // Existing rows keep their order exactly: `seq` is set to the old
+        // implicit `rowid`. `change_id` keeps the semantics of its old
+        // `TEXT PRIMARY KEY` (unique; SQLite never made a non-integer primary
+        // key NOT NULL), so `INSERT OR IGNORE` on a duplicate id still ignores.
+        //
+        // `ensure_schema_with_migrations` applies every pending migration inside
+        // one transaction, so this rebuild is atomic: a crash part-way leaves
+        // the old `change_log` in place and the migration unrecorded.
+        "0013_change_log_commit_sequence",
+        r#"
+CREATE TABLE change_log_v2 (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    change_id    TEXT UNIQUE,
+    event_type   TEXT NOT NULL,
+    occurred_at  TEXT NOT NULL,
+    entity_id    TEXT NOT NULL,
+    actor        TEXT,
+    details_json TEXT,
+    operation_id TEXT
+);
+
+INSERT INTO change_log_v2
+    (seq, change_id, event_type, occurred_at, entity_id, actor, details_json, operation_id)
+SELECT rowid, change_id, event_type, occurred_at, entity_id, actor, details_json, operation_id
+FROM change_log
+ORDER BY rowid ASC;
+
+DROP TABLE change_log;
+
+ALTER TABLE change_log_v2 RENAME TO change_log;
+
+CREATE INDEX IF NOT EXISTS idx_change_log_occurred_at ON change_log(occurred_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_change_log_operation_event
+ON change_log(operation_id, event_type);
+        "#,
+    ),
 ];
 
 pub trait IngestManifestStore {
@@ -455,25 +496,38 @@ pub trait SelfModelStore {
     ) -> Result<Vec<LineageMigrationRecord>>;
 }
 
-/// An opaque cursor that identifies a position in the change log for stable
-/// forward pagination.
-#[derive(Debug, Clone, PartialEq)]
+/// A position in the change log for stable forward pagination.
+///
+/// The position is the change log's commit sequence (`change_log.seq`), which
+/// SQLite assigns in commit order because it has a single writer. Resuming from
+/// a cursor returns exactly the events committed after it, whatever their
+/// `occurred_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeCursor {
-    /// RFC 3339 `occurred_at` value of the last row on the previous page.
-    pub occurred_at: OffsetDateTime,
-    /// SQLite rowid of the last row on the previous page, used as a tiebreaker
-    /// when multiple events share the same `occurred_at`.
-    pub rowid: i64,
+    /// `seq` of the last event covered by this position; `0` for "before the
+    /// first event".
+    pub seq: i64,
 }
 
 /// A page of change events returned by [`ChangeLogStore::get_changes_page`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChangePage {
-    /// Change events for this page, ordered `(occurred_at ASC, rowid ASC)`.
+    /// Change events for this page, ordered by commit sequence (`seq ASC`).
     pub events: Vec<ChangeEvent>,
     /// Cursor to pass on the next call to continue pagination; `None` when the
     /// last page has been reached.
     pub next_cursor: Option<ChangeCursor>,
+    /// Position to resume from later, always present. It equals `next_cursor`
+    /// when another page exists. On the last page it is the highest `seq` in
+    /// the log as this page saw it (every event up to it has been considered),
+    /// so resuming from it returns only events committed afterwards. It is
+    /// computed from the unfiltered scan: callers that drop events after paging
+    /// must still hand this position on.
+    pub resume_cursor: ChangeCursor,
+    /// `MAX(seq)` in the same read snapshot as `events` (`0` for an empty log).
+    /// A caller-supplied cursor above this value means the log was reset or
+    /// restored from an older copy.
+    pub head_seq: i64,
 }
 
 /// A single write event recorded in the change log.
@@ -516,14 +570,19 @@ pub trait ChangeLogStore {
     ) -> Result<bool>;
     fn get_changes_since(&self, since: OffsetDateTime, limit: usize) -> Result<Vec<ChangeEvent>>;
     fn get_recent_changes(&self, limit: usize) -> Result<Vec<ChangeEvent>>;
-    /// Cursor-paginated forward scan of the change log.
+    /// Cursor-paginated forward scan of the change log in commit order.
     ///
     /// - `since`: if provided, only return events with `occurred_at >= since`.
-    ///   Ignored when a `cursor` is provided (the cursor already encodes the
-    ///   position).
-    /// - `cursor`: opaque cursor from the previous [`ChangePage::next_cursor`].
+    ///   Applies together with `cursor` when both are given.
+    /// - `cursor`: a previous [`ChangePage::next_cursor`] or
+    ///   [`ChangePage::resume_cursor`]; only events with a higher `seq` are
+    ///   returned.
     /// - `limit`: maximum events per page (exclusive; the implementation fetches
     ///   `limit + 1` internally to detect whether another page exists).
+    ///
+    /// The rows and [`ChangePage::head_seq`] are read in one transaction, so
+    /// they describe the same snapshot. A `cursor` above `head_seq` is not an
+    /// error here; the caller decides how to report it.
     fn get_changes_page(
         &self,
         since: Option<OffsetDateTime>,
@@ -586,6 +645,7 @@ impl SqliteOperationalStore {
             "0010_change_log_operation_identity",
             "0011_provenance_columns",
             "0012_diary_summary_last_updated_at",
+            "0013_change_log_commit_sequence",
         ]
     }
 
@@ -600,7 +660,19 @@ impl SqliteOperationalStore {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        // Several processes (e.g. MCP servers restarted together after an upgrade) can open
+        // an un-migrated palace at the same moment. A deferred transaction would let each read
+        // `migrations`, see the same migration pending, and then fail to upgrade to a write
+        // (SQLITE_BUSY / BUSY_SNAPSHOT) once another opener commits. So when anything is
+        // pending, take the write lock up front with `BEGIN IMMEDIATE`: a racing opener waits
+        // for the first to commit, then re-checks each migration inside its own transaction and
+        // finds it applied. The read-only check first keeps ordinary opens off the write lock.
+        // The wait is generous because a migration such as 0013 rewrites a whole table.
+        if !has_pending_migrations(&connection, migrations)? {
+            return Ok(());
+        }
+        connection.busy_timeout(std::time::Duration::from_secs(120))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS migrations (
@@ -2319,68 +2391,59 @@ impl ChangeLogStore for SqliteOperationalStore {
         cursor: Option<ChangeCursor>,
         limit: usize,
     ) -> Result<ChangePage> {
-        let fetch_limit = limit.saturating_add(1) as i64;
-        let connection = self.open_connection()?;
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let after_seq = cursor.map_or(i64::MIN, |c| c.seq);
+        let since_ts = since.map(encode_time);
 
-        // We read `rowid` as column 0 (used to build the next cursor), then the
-        // normal event columns at 1..=5.
-        let mut rows: Vec<(i64, ChangeEvent)> = match cursor {
-            Some(ref c) => {
-                // Cursor path: row-value comparison for stable forward pagination.
-                // (occurred_at, rowid) > (cursor_occurred_at, cursor_rowid)
-                let cursor_ts = encode_time(c.occurred_at);
-                let mut stmt = connection.prepare(
-                    "SELECT rowid, event_type, occurred_at, entity_id, actor, details_json
-                     FROM change_log
-                     WHERE (occurred_at, rowid) > (?1, ?2)
-                     ORDER BY occurred_at ASC, rowid ASC
-                     LIMIT ?3",
-                )?;
-                stmt.query_map(params![cursor_ts, c.rowid, fetch_limit], decode_page_row)?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(StorageError::from)?
-            }
-            None => match since {
-                Some(since_dt) => {
-                    let since_ts = encode_time(since_dt);
-                    let mut stmt = connection.prepare(
-                        "SELECT rowid, event_type, occurred_at, entity_id, actor, details_json
-                         FROM change_log
-                         WHERE occurred_at >= ?1
-                         ORDER BY occurred_at ASC, rowid ASC
-                         LIMIT ?2",
-                    )?;
-                    stmt.query_map(params![since_ts, fetch_limit], decode_page_row)?
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                        .map_err(StorageError::from)?
-                }
-                None => {
-                    let mut stmt = connection.prepare(
-                        "SELECT rowid, event_type, occurred_at, entity_id, actor, details_json
-                         FROM change_log
-                         ORDER BY occurred_at ASC, rowid ASC
-                         LIMIT ?1",
-                    )?;
-                    stmt.query_map(params![fetch_limit], decode_page_row)?
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                        .map_err(StorageError::from)?
-                }
-            },
+        let mut connection = self.open_connection()?;
+        // One read transaction so the rows and `MAX(seq)` come from the same
+        // snapshot; otherwise a commit between the two reads could make the
+        // resume position skip it.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+
+        // `seq` is column 0 (used to build cursors), then the event columns.
+        let mut rows: Vec<(i64, ChangeEvent)> = {
+            let mut stmt = transaction.prepare(
+                "SELECT seq, event_type, occurred_at, entity_id, actor, details_json
+                 FROM change_log
+                 WHERE seq > ?1 AND (?2 IS NULL OR occurred_at >= ?2)
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+            )?;
+            stmt.query_map(params![after_seq, since_ts, fetch_limit], decode_page_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(StorageError::from)?
         };
+        let head_seq: i64 =
+            transaction
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |row| row.get(0))?;
+        transaction.commit()?;
 
         // If we got more than `limit` rows we know there is a next page.
         let next_cursor = if rows.len() > limit {
             rows.pop(); // discard the sentinel row
             // Build the cursor from the last row that we ARE returning.
-            rows.last().map(|(rowid, event)| ChangeCursor {
-                occurred_at: event.occurred_at,
-                rowid: *rowid,
-            })
+            rows.last().map(|(seq, _)| ChangeCursor { seq: *seq })
         } else {
             None
         };
 
-        Ok(ChangePage { events: rows.into_iter().map(|(_, event)| event).collect(), next_cursor })
+        // With another page, resume where the next page starts. Otherwise the
+        // scan reached the end of the log in this snapshot: every event up to
+        // `head_seq` has been considered (returned, or excluded by `since`), so
+        // resume from the head. A cursor already past the head is kept as-is;
+        // the caller reports that case.
+        let resume_cursor = match next_cursor {
+            Some(next) => next,
+            None => ChangeCursor { seq: head_seq.max(cursor.map_or(0, |c| c.seq)) },
+        };
+
+        Ok(ChangePage {
+            events: rows.into_iter().map(|(_, event)| event).collect(),
+            next_cursor,
+            resume_cursor,
+            head_seq,
+        })
     }
 }
 
@@ -2679,8 +2742,28 @@ impl SqliteOperationalStore {
     }
 }
 
+/// Read-only check for whether `ensure_schema_with_migrations` has anything to do: the
+/// `migrations` table is missing, or any of `migrations` is not recorded in it.
+fn has_pending_migrations(connection: &Connection, migrations: &[(&str, &str)]) -> Result<bool> {
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(true);
+    }
+    let mut statement = connection.prepare("SELECT 1 FROM migrations WHERE version = ?1")?;
+    for (version, _) in migrations {
+        if !statement.exists([version])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn decode_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, ChangeEvent)> {
-    let rowid: i64 = row.get(0)?;
+    let seq: i64 = row.get(0)?;
     let event = ChangeEvent {
         event_type: row.get(1)?,
         occurred_at: decode_time(row.get(2)?).map_err(|err| {
@@ -2690,7 +2773,7 @@ fn decode_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, ChangeEven
         actor: row.get(4)?,
         details_json: row.get(5)?,
     };
-    Ok((rowid, event))
+    Ok((seq, event))
 }
 
 fn encode_time(value: OffsetDateTime) -> String {
@@ -3149,8 +3232,8 @@ mod tests {
         let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
         store.ensure_schema().unwrap();
 
-        // Five events: e1 and e2 share the same occurred_at to exercise the
-        // rowid tiebreaker path.
+        // Five events: e1 and e2 share the same occurred_at; commit order
+        // (`seq`) keeps them apart.
         let t_shared = datetime!(2026-06-01 09:00:00 UTC);
         let t3 = datetime!(2026-06-01 09:01:00 UTC);
         let t4 = datetime!(2026-06-01 09:02:00 UTC);
@@ -3252,6 +3335,282 @@ mod tests {
         // ev_0 is at t1 (before since=t2) so we should see 4 events: ev_1..ev_4.
         assert_eq!(all_seen.len(), 4, "expected 4 events after since filter");
         assert_eq!(all_seen, vec!["ev_1", "ev_2", "ev_3", "ev_4"]);
+    }
+
+    fn change_event(event_type: &str, occurred_at: OffsetDateTime) -> ChangeEvent {
+        ChangeEvent {
+            event_type: event_type.to_owned(),
+            occurred_at,
+            entity_id: format!("entity_{event_type}"),
+            actor: None,
+            details_json: None,
+        }
+    }
+
+    /// Regression test for the lost-event race (#191): an event that commits
+    /// after a follower's cursor but carries an earlier `occurred_at` (its
+    /// request started first) must still be delivered on resume. The old
+    /// `(occurred_at, rowid)` ordering placed it behind the cursor forever.
+    #[test]
+    fn change_feed_delivers_late_committed_event_with_earlier_timestamp() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+
+        let earlier = datetime!(2026-06-01 10:00:00 UTC);
+        let later = datetime!(2026-06-01 10:00:05 UTC);
+
+        store.append_event(&change_event("event_a", later)).unwrap();
+        let first = store.get_changes_page(None, None, 10).unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].event_type, "event_a");
+        assert!(first.next_cursor.is_none());
+        let cursor = first.resume_cursor;
+
+        // B's request started before A's, so it is stamped earlier, but it
+        // commits after the follower has read A.
+        store.append_event(&change_event("event_b", earlier)).unwrap();
+        let resumed = store.get_changes_page(None, Some(cursor), 10).unwrap();
+        let types: Vec<&str> = resumed.events.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(types, vec!["event_b"], "late-committed event must not be skipped");
+    }
+
+    #[test]
+    fn change_feed_last_and_empty_pages_return_usable_resume_cursor() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+
+        // Empty log, no cursor: resume from 0.
+        let empty = store.get_changes_page(None, None, 10).unwrap();
+        assert!(empty.events.is_empty());
+        assert!(empty.next_cursor.is_none());
+        assert_eq!(empty.head_seq, 0);
+        assert_eq!(empty.resume_cursor, ChangeCursor { seq: 0 });
+
+        let t = datetime!(2026-06-01 10:00:00 UTC);
+        store.append_event(&change_event("first", t)).unwrap();
+        store.append_event(&change_event("second", t)).unwrap();
+
+        // Resuming from the empty-log position returns everything since.
+        let from_empty = store.get_changes_page(None, Some(empty.resume_cursor), 10).unwrap();
+        assert_eq!(from_empty.events.len(), 2);
+
+        // Final page: no next cursor, but a resume cursor at the head.
+        let last = store.get_changes_page(None, None, 10).unwrap();
+        assert_eq!(last.events.len(), 2);
+        assert!(last.next_cursor.is_none());
+        assert_eq!(last.resume_cursor, ChangeCursor { seq: last.head_seq });
+
+        // A page with more to come: resume_cursor equals next_cursor.
+        let partial = store.get_changes_page(None, None, 1).unwrap();
+        assert_eq!(partial.next_cursor, Some(partial.resume_cursor));
+
+        // Caught up: an empty page keeps the caller's position.
+        let caught_up = store.get_changes_page(None, Some(last.resume_cursor), 10).unwrap();
+        assert!(caught_up.events.is_empty());
+        assert!(caught_up.next_cursor.is_none());
+        assert_eq!(caught_up.resume_cursor, last.resume_cursor);
+
+        // Resuming from either position after a later append returns only it.
+        store.append_event(&change_event("third", t)).unwrap();
+        for cursor in [last.resume_cursor, caught_up.resume_cursor] {
+            let page = store.get_changes_page(None, Some(cursor), 10).unwrap();
+            let types: Vec<&str> = page.events.iter().map(|e| e.event_type.as_str()).collect();
+            assert_eq!(types, vec!["third"]);
+        }
+    }
+
+    #[test]
+    fn change_feed_applies_since_and_cursor_together() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+
+        let t1 = datetime!(2026-06-01 08:00:00 UTC);
+        let t2 = datetime!(2026-06-01 09:00:00 UTC);
+        store.append_event(&change_event("new_1", t2)).unwrap();
+        let start = store.get_changes_page(None, None, 10).unwrap().resume_cursor;
+        store.append_event(&change_event("old", t1)).unwrap();
+        store.append_event(&change_event("new_2", t2)).unwrap();
+
+        let page = store.get_changes_page(Some(t2), Some(start), 10).unwrap();
+        let types: Vec<&str> = page.events.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(types, vec!["new_2"], "cursor and since must both apply");
+        // The skipped `old` event was still considered: the resume position is
+        // the head, not the last returned row.
+        assert_eq!(page.resume_cursor, ChangeCursor { seq: page.head_seq });
+    }
+
+    #[test]
+    fn change_feed_reports_head_below_cursor_for_reset_logs() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+        store.append_event(&change_event("only", datetime!(2026-06-01 08:00:00 UTC))).unwrap();
+
+        let page = store.get_changes_page(None, Some(ChangeCursor { seq: 99 }), 10).unwrap();
+        assert!(page.events.is_empty());
+        assert_eq!(page.head_seq, 1);
+        assert!(page.resume_cursor.seq > page.head_seq, "caller detects the reset");
+    }
+
+    #[test]
+    fn change_log_commit_sequence_migration_preserves_rows_and_order() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        let pre = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0013_change_log_commit_sequence")
+            .unwrap();
+        store.ensure_schema_with_migrations(&MIGRATIONS[..pre]).unwrap();
+
+        // Pre-migration rows: implicit rowids with a gap, deliberately not in
+        // `occurred_at` order, so the test can tell rowid order from time order.
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        for (rowid, change_id, occurred_at, op) in [
+            (3_i64, "c3", "2026-06-01T10:00:03Z", None),
+            (7, "c7", "2026-06-01T10:00:01Z", Some("op-7")),
+            (8, "c8", "2026-06-01T10:00:02Z", None),
+        ] {
+            conn.execute(
+                "INSERT INTO change_log
+                     (rowid, change_id, event_type, occurred_at, entity_id, actor, details_json,
+                      operation_id)
+                 VALUES (?1, ?2, 'drawer_added', ?3, ?2, 'alice', '{\"wing\":\"w\"}', ?4)",
+                rusqlite::params![rowid, change_id, occurred_at, op],
+            )
+            .unwrap();
+        }
+        let before: Vec<(i64, String)> = conn
+            .prepare("SELECT rowid, change_id FROM change_log ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(conn);
+
+        store.ensure_schema().unwrap();
+
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        let after: Vec<(i64, String)> = conn
+            .prepare("SELECT seq, change_id FROM change_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(after, before, "row count, order, and seq == old rowid");
+        let (actor, details, op): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT actor, details_json, operation_id FROM change_log WHERE seq = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((actor.as_str(), details.as_str()), ("alice", "{\"wing\":\"w\"}"));
+        assert_eq!(op.as_deref(), Some("op-7"));
+
+        // Duplicate change_id is still ignored by INSERT OR IGNORE.
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO change_log
+                     (change_id, event_type, occurred_at, entity_id)
+                 VALUES ('c7', 'drawer_added', '2026-06-01T11:00:00Z', 'dup')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(inserted, 0, "duplicate change_id must be ignored");
+
+        // Both indexes survive the rebuild.
+        for index in ["idx_change_log_occurred_at", "idx_change_log_operation_event"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "index {index} must exist after the migration");
+        }
+        drop(conn);
+
+        // New events continue after the highest old rowid, and the feed walks
+        // rows in seq order rather than occurred_at order.
+        store.append_event(&change_event("fresh", datetime!(2026-06-01 09:00:00 UTC))).unwrap();
+        let page = store.get_changes_page(None, None, 10).unwrap();
+        let ids: Vec<&str> = page.events.iter().map(|e| e.entity_id.as_str()).collect();
+        assert_eq!(ids, vec!["c3", "c7", "c8", "entity_fresh"]);
+        assert!(page.head_seq > 8);
+    }
+
+    /// Several processes opening an un-migrated palace at once (MCP servers restarted
+    /// together after an upgrade) must all succeed: the losers wait for the winner's
+    /// migration and then find it applied, instead of failing their open.
+    #[test]
+    fn concurrent_first_opens_apply_pending_migrations_once() {
+        // The race is timing-dependent, so run several independent rounds; with the old
+        // deferred-transaction runner at least one round reliably fails.
+        for _ in 0..30 {
+            concurrent_first_open_round();
+        }
+    }
+
+    fn concurrent_first_open_round() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        let pre = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0013_change_log_commit_sequence")
+            .unwrap();
+        store.ensure_schema_with_migrations(&MIGRATIONS[..pre]).unwrap();
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        for rowid in 1..=200_i64 {
+            conn.execute(
+                "INSERT INTO change_log (rowid, change_id, event_type, occurred_at, entity_id)
+                 VALUES (?1, 'c' || ?1, 'drawer_added', '2026-06-01T10:00:00Z', 'e')",
+                [rowid * 2],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let openers = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(openers));
+        let handles: Vec<_> = (0..openers)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.ensure_schema()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("opener thread panicked").expect("concurrent open must succeed");
+        }
+
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT seq, change_id FROM change_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected: Vec<(i64, String)> =
+            (1..=200_i64).map(|rowid| (rowid * 2, format!("c{}", rowid * 2))).collect();
+        assert_eq!(rows, expected, "every row exactly once, with its original seq");
+        let recorded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM migrations WHERE version = '0013_change_log_commit_sequence'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, 1);
     }
 
     #[test]

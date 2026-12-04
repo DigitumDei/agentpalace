@@ -55,6 +55,19 @@ to LanceDB, do not require embeddings, and are not federated. See
 [Self-Continuity Across Models](Self-Continuity.md) for the lifecycle and wake-up
 semantics.
 
+### Change log
+
+The `change_log` SQLite table records one row per write event (`drawer_added`,
+`kg_fact_added`, and so on) and backs `GET /v1/changes`, wake-up's recent changes and
+`agentpalace_get_changes_since`. Migration `0013_change_log_commit_sequence` rebuilds it
+with `seq INTEGER PRIMARY KEY AUTOINCREMENT`, a commit sequence that SQLite assigns in
+commit order, ahead of the existing columns (`change_id` unique, `event_type`,
+`occurred_at`, `entity_id`, `actor`, `details_json`, `operation_id`). Existing rows get
+their old implicit `rowid` as `seq`, so their order is unchanged, and both indexes
+(`idx_change_log_occurred_at`, `idx_change_log_operation_event`) are recreated. The
+federated feed pages by `seq`; `occurred_at` is when the write's request started and is
+used for display and `since` filters only. Nothing deletes from the table.
+
 ### Diary entry timespans
 
 Diary bodies live in LanceDB like other drawers; their mutable state lives in the

@@ -131,6 +131,12 @@ pub const PROVENANCE_V1_CAPABILITY: &str = "provenance_v1";
 /// honours `AddDrawerRequest.allow_near_duplicate`.
 pub const DUPLICATE_SERIES_CAPABILITY: &str = "duplicate_series";
 
+/// `/v1/info` capability: `GET /v1/changes` is ordered by commit sequence
+/// rather than by `occurred_at`, so a follower's cursor can never move past an
+/// event that commits later with an earlier timestamp, and every response
+/// carries [`ChangesResponse::resume_cursor`].
+pub const CHANGES_COMMIT_ORDER_CAPABILITY: &str = "changes_commit_order";
+
 // ─── Drawer search ────────────────────────────────────────────────────────────
 
 /// Request body for `POST /drawers/search`.
@@ -430,7 +436,8 @@ pub struct ChangesQuery {
     /// Maximum number of events per page.
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Opaque pagination cursor returned by a previous response.
+    /// Opaque cursor returned by a previous response, either its `next_cursor`
+    /// or its `resume_cursor`. When `since` is also supplied, both apply.
     #[serde(default)]
     pub cursor: Option<String>,
 }
@@ -441,8 +448,16 @@ pub struct ChangesResponse {
     /// Ordered list of change events.
     pub events: Vec<ChangeEventDto>,
     /// Opaque cursor to pass back for the next page; `null` when exhausted.
+    /// Non-null means more events exist right now.
     #[serde(default)]
     pub next_cursor: Option<String>,
+    /// Opaque position just after the last event this page scanned (or the
+    /// request's own position when nothing was scanned). Always set by servers
+    /// that advertise [`CHANGES_COMMIT_ORDER_CAPABILITY`], including on the last
+    /// page, so a caught-up follower can resume later without re-reading or
+    /// missing events. `None` when the server is older and does not send it.
+    #[serde(default)]
+    pub resume_cursor: Option<String>,
 }
 
 /// A single change event in the federation changes feed.
@@ -618,11 +633,11 @@ pub struct IngestFileResult {
 // coordination part of docs/Federation.md.
 //
 // Coordination cursors are opaque strings encoding only
-// `coordination_events.sequence` — no timestamp, no rowid pair, and
-// deliberately not the `"{rfc3339}|{rowid}"` shape `/v1/changes` uses (that
-// format exists because `/v1/changes` supports `since`; the coordination feed
-// does not, so a cursor here depends on no clock at all). Treat `cursor` /
-// `next_cursor` fields below as opaque: never parse or do arithmetic on them.
+// `coordination_events.sequence` — no timestamp, so a cursor here depends on
+// no clock at all. (`/v1/changes` has its own `"cs1:{seq}"` commit-sequence
+// format and still accepts its legacy `"{rfc3339}|{rowid}"` cursors.) Treat
+// `cursor` / `next_cursor` fields below as opaque: never parse or do
+// arithmetic on them.
 
 /// Mirrors `agentpalace_storage::coordination::TaskState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1419,10 +1434,19 @@ mod tests {
                 details: Some(json!({"wing":"wing_code","room":"backend"})),
             }],
             next_cursor: Some("cursor_opaque".to_owned()),
+            resume_cursor: Some("resume_opaque".to_owned()),
         };
         let json = serde_json::to_string(&original).unwrap();
         let decoded: ChangesResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(original, decoded);
+    }
+
+    #[test]
+    fn changes_response_from_older_server_without_resume_cursor_parses() {
+        let decoded: ChangesResponse =
+            serde_json::from_str(r#"{"events":[],"next_cursor":null}"#).unwrap();
+        assert!(decoded.next_cursor.is_none());
+        assert!(decoded.resume_cursor.is_none());
     }
 
     #[test]
