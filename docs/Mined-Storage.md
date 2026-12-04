@@ -35,20 +35,31 @@ rewritten. A copied palace keeps its ID.
 ### Operational self-continuity records
 
 Self-continuity data is operational state, not mined vector content. Migration
-`0009_agent_lineages` creates four tables in `storage.sqlite3`:
+`0009_agent_lineages` creates four tables in `storage.sqlite3`; migration
+`0016_provisional_self_observations` rebuilds the two observation tables to add the
+`provisional` status and the `expires_at` column:
 
 | Table | Purpose |
 |---|---|
 | `agent_lineages` | Stable provider-neutral lineage identity, description, default selection, and optimistic revision. A partial unique index permits only one default lineage. |
-| `self_observations` | Candidate, promoted, superseded, or retired observations with scope, behavioral consequence, confidence, evidence, counterevidence, runtime metadata, and revision. |
+| `self_observations` | Candidate, provisional, promoted, superseded, or retired observations with scope, behavioral consequence, confidence, evidence, counterevidence, runtime metadata, revision, and `expires_at`. A `CHECK` requires `expires_at` on every provisional row and forbids it on candidate and promoted rows; retired and superseded rows keep whatever they had. |
 | `self_observation_reviews` | Append-only review history recording each status transition, reviewer, reason, revision, and time. |
 | `lineage_migrations` | Evidence-backed records of continuity and change across model or harness transitions. |
 
 Foreign keys keep observations and migrations attached to an existing lineage.
-Promoting a candidate that names `supersedes_observation_id` updates the old
-observation and writes both review records in the same SQLite transaction.
-Lineage writes and observation reviews use expected revisions; conflicts make no
-change and return the actual revision to the MCP caller.
+Promoting an observation that names `supersedes_observation_id` updates the old
+(promoted or provisional) observation and writes both review records in the same
+SQLite transaction. Lineage writes and observation reviews use expected revisions;
+conflicts make no change and return the actual revision to the MCP caller. A review
+takes the write lock before it reads, so of two concurrent reviews of one observation
+the second waits, sees the first one's revision, and is refused with it.
+
+A provisional observation's `expires_at` is its proposal time plus 14 days, stored when
+it is proposed and cleared when it is promoted. Expiry is evaluated against the current
+time whenever a packet is compiled: no background job runs, and an expired row keeps
+status `provisional` until it is reviewed. Migration 0016 copies every existing row with
+its status, revision and timestamps unchanged and `expires_at` NULL, so no historical
+candidate becomes active.
 
 These records are compiled with `identity.txt` at read time. They do not add rows
 to LanceDB, do not require embeddings, and are not federated. See
