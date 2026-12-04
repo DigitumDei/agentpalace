@@ -49,8 +49,9 @@ use agentpalace_mcp_tasks::{
     map_inbound_task_status, task_to_detailed_task,
 };
 use agentpalace_search::{
-    CorrectedSearch, SearchRuntime, SearchRuntimePolicy, correction_actor_json,
-    correction_markers,
+    CorrectedSearch, RejectionWording, SearchRuntime, SearchRuntimePolicy, correction_markers,
+    correction_rejection_json, correction_response_json, drawer_correction_members,
+    withdrawal_response_json,
 };
 use agentpalace_storage::{
     BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionChainEnd, CorrectionKind,
@@ -7041,175 +7042,30 @@ fn local_search_result_json(result: &agentpalace_core::SearchResult, palace_id: 
     obj
 }
 
-/// One correction or withdrawal row as `agentpalace_get_drawer` reports it. With `drawer`, the
-/// entry also says whether that drawer's stored body differs from the body the row pinned.
-fn correction_record_json(record: &CorrectionRecord, drawer: Option<(&DrawerId, &str)>) -> Value {
-    let mut value = json!({
-        "correction_id": record.correction_id,
-        "action": record.action.as_str(),
-        "kind": record.kind.map(CorrectionKind::as_str),
-        "wing": record.wing.as_str(),
-        "room": record.room.as_str(),
-        "reason": record.reason,
-        "valid_to": record.valid_to.map(format_date),
-        "recorded_at": record.recorded_at.and_then(|at| format_rfc3339(at).ok()),
-        "by": correction_actor_json(&record.actor),
-        "targets": record.targets.iter().map(|target| json!({
-            "drawer_id": target.target_id.as_str(),
-            "content_hash": target.content_hash,
-        })).collect::<Vec<_>>(),
-        "replacement_drawer_id": record.replacement_id.as_ref().map(DrawerId::as_str),
-    });
-    if record.withdraws_id.is_some() {
-        value["withdraws"] = json!(record.withdraws_id);
-    } else {
-        value["withdrawn"] = record
-            .withdrawal
-            .as_ref()
-            .map_or(Value::Null, |withdrawal| correction_record_json(withdrawal, None));
-    }
-    if let Some((drawer_id, stored_hash)) = drawer {
-        if let Some(target) = record.targets.iter().find(|target| target.target_id == *drawer_id) {
-            value["target_changed"] = json!(target.content_hash != stored_hash);
-        }
-    }
-    value
-}
-
 /// The result of a committed (or replayed) correction.
 fn correction_response(record: &CorrectionRecord, replayed: bool) -> Value {
-    let mut value = json!({
-        "success": true,
-        "action": "correct",
-        "correction_id": record.correction_id,
-        "kind": record.kind.map(CorrectionKind::as_str),
-        "wing": record.wing.as_str(),
-        "room": record.room.as_str(),
-        "targets": record.targets.iter().map(|target| target.target_id.as_str()).collect::<Vec<_>>(),
-        "replacement_drawer_id": record.replacement_id.as_ref().map(DrawerId::as_str),
-        "reason": record.reason,
-        "valid_to": record.valid_to.map(format_date),
-        "recorded_at": record.recorded_at.and_then(|at| format_rfc3339(at).ok()),
-        "by": correction_actor_json(&record.actor),
-        "operation_id": record.operation_id,
-        "replayed": replayed,
-    });
-    if let Some(withdrawal) = &record.withdrawal {
-        value["withdrawn"] = json!({
-            "withdrawal_id": withdrawal.correction_id,
-            "reason": withdrawal.reason,
-            "recorded_at": withdrawal.recorded_at.and_then(|at| format_rfc3339(at).ok()),
-            "by": correction_actor_json(&withdrawal.actor),
-        });
-        value["message"] = json!(
-            "this operation_id already filed this correction, and it has since been withdrawn; nothing was written. Pass a new operation_id to file it again."
-        );
-    }
-    value
+    correction_response_json(record, replayed)
 }
 
 /// The result of a committed (or replayed) withdrawal.
 fn withdrawal_response(record: &CorrectionRecord, replayed: bool) -> Value {
-    json!({
-        "success": true,
-        "action": "withdraw",
-        "withdrawal_id": record.correction_id,
-        "correction_id": record.withdraws_id,
-        "wing": record.wing.as_str(),
-        "room": record.room.as_str(),
-        "reason": record.reason,
-        "recorded_at": record.recorded_at.and_then(|at| format_rfc3339(at).ok()),
-        "by": correction_actor_json(&record.actor),
-        "operation_id": record.operation_id,
-        "replayed": replayed,
-    })
+    withdrawal_response_json(record, replayed)
 }
 
 /// A storage refusal of a correction or withdrawal as a tool result. Invalid input is a
 /// parameter error; every other refusal is data (`success: false` with a `reason`), and in
 /// every case nothing was stored.
 fn correction_rejection(rejection: CorrectionRejection, federated: bool) -> ToolResult<Value> {
-    let value = match rejection {
-        CorrectionRejection::InvalidInput { message } => {
-            return Err(ToolError::InvalidParams(message));
-        }
-        CorrectionRejection::HeadMismatch { mismatches } => json!({
-            "reason": "head_mismatch",
-            "message": "expected_heads does not match the targets' current heads; nothing was stored. Pass, for each target that is already corrected, its actual head (`actual_head`), and no entry for a target that is not.",
-            "mismatches": mismatches.iter().map(|mismatch| json!({
-                "target_id": mismatch.target_id.as_str(),
-                "expected_head": mismatch.expected,
-                "actual_head": mismatch.actual,
-            })).collect::<Vec<_>>(),
-        }),
-        CorrectionRejection::Cycle { replacement_id, target_id } => json!({
-            "reason": "cycle",
-            "message": format!("the replacement `{replacement_id}` already leads back to target `{target_id}`; nothing was stored"),
-            "replacement_drawer_id": replacement_id.as_str(),
-            "target_id": target_id.as_str(),
-        }),
-        CorrectionRejection::TargetsMissing { target_ids } => json!({
-            "reason": "targets_missing",
-            "message": if federated {
-                "these targets are not in the local palace; nothing was stored. Corrections of drawers held by a remote palace are not supported yet."
-            } else {
-                "these targets do not exist; nothing was stored"
-            },
-            "target_ids": target_ids.iter().map(DrawerId::as_str).collect::<Vec<_>>(),
-        }),
-        CorrectionRejection::TargetNotCorrectable { targets } => json!({
-            "reason": "target_not_correctable",
-            "message": "only authored and diary drawers can be corrected; mined or imported drawers are fixed at their source. Nothing was stored.",
-            "targets": targets.iter().map(|target| json!({
-                "target_id": target.target_id.as_str(),
-                "ingest_mode": target.ingest_mode,
-            })).collect::<Vec<_>>(),
-        }),
-        CorrectionRejection::TargetInAnotherWing { targets } => json!({
-            "reason": "target_in_another_wing",
-            "message": "all targets of one correction must be in one wing; nothing was stored",
-            "targets": targets.iter().map(|target| json!({
-                "target_id": target.target_id.as_str(),
-                "wing": target.wing.as_str(),
-            })).collect::<Vec<_>>(),
-        }),
-        CorrectionRejection::ReplacementExists { drawer_id } => json!({
-            "reason": "replacement_exists",
-            "message": "the generated replacement ID is already in use; retry with a new operation_id",
-            "replacement_drawer_id": drawer_id.as_str(),
-        }),
-        CorrectionRejection::ReplacementIdTaken { drawer_id, content_hash } => json!({
-            "reason": "replacement_id_taken",
-            "message": "the replacement ID pinned by this operation holds another body; the correction stays pending and was not committed",
-            "replacement_drawer_id": drawer_id.as_str(),
-            "content_hash": content_hash,
-        }),
-        CorrectionRejection::OperationReused { operation_id, .. } => json!({
-            "reason": "operation_reused",
-            "message": "this operation_id was already used with a different request; nothing was stored",
-            "operation_id": operation_id,
-        }),
-        CorrectionRejection::CorrectionNotFound { correction_id } => json!({
-            "reason": "correction_not_found",
-            "message": "no committed correction has this ID in the local palace; nothing was stored",
-            "correction_id": correction_id,
-        }),
-        CorrectionRejection::CorrectionInAnotherWing { correction_id, wing } => json!({
-            "reason": "correction_in_another_wing",
-            "message": "the correction is in another wing; nothing was stored",
-            "correction_id": correction_id,
-            "wing": wing.as_str(),
-        }),
-        CorrectionRejection::AlreadyWithdrawn { correction_id, withdrawal_id } => json!({
-            "reason": "already_withdrawn",
-            "message": "the correction was already withdrawn; nothing was stored",
-            "correction_id": correction_id,
-            "withdrawal_id": withdrawal_id,
-        }),
+    let wording = RejectionWording {
+        targets_missing: if federated {
+            "these targets are not in the local palace, and no remote palace routed for writes to their wing holds them; nothing was stored"
+        } else {
+            "these targets do not exist; nothing was stored"
+        },
+        correction_not_found:
+            "no committed correction has this ID in the local palace; nothing was stored",
     };
-    let mut value = value;
-    value["success"] = json!(false);
-    Ok(value)
+    correction_rejection_json(rejection, wording).map_err(ToolError::InvalidParams)
 }
 
 fn insert_temporal_fields(obj: &mut Value, result: &agentpalace_core::SearchResult) {

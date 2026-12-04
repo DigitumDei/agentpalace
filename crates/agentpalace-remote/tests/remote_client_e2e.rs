@@ -713,6 +713,131 @@ async fn coordination_capability_gate_rejects_unsupported_remote() {
 }
 
 #[tokio::test]
+async fn correct_drawer_refuses_a_remote_without_the_capability() {
+    // A stub that counts requests to the correction route: the client must refuse before
+    // sending anything, so the counter stays at zero.
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/info",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"server_version":"old","federation_api_version":1,
+                    "embedding_profile":"balanced","capabilities":["drawers","coordination"]}))
+            }),
+        )
+        .route(
+            "/v1/drawers/corrections",
+            axum::routing::post(move || {
+                let route_hits = route_hits.clone();
+                async move {
+                    route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"success": true}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let result = client_for(addr, None)
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            reason: "wrong".to_owned(),
+            kind: Some("retracted".to_owned()),
+            targets: vec!["d1".to_owned()],
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(&result, Err(RemoteError::CapabilityMissing { capability, .. })
+            if capability == "drawer_corrections_v1"),
+        "expected CapabilityMissing(drawer_corrections_v1), got: {result:?}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn correct_drawer_round_trip_and_corrected_search() {
+    let tempdir = TempDir::new().unwrap();
+    let token_file = write_token_file(&tempdir);
+    let addr = spawn_server(test_config(&tempdir), token_file).await;
+    let client = client_for(addr, Some(TEST_TOKEN));
+    assert_eq!(client.has_capability("drawer_corrections_v1").await.unwrap(), Some(true));
+
+    let added = client
+        .add_drawer(AddDrawerRequest {
+            wing: "wing_test".to_owned(),
+            room: "facts".to_owned(),
+            content: "rust fact that changed".to_owned(),
+            source_file: None,
+            added_by: Some("e2e-agent".to_owned()),
+            drawer_id: None,
+            operation_id: None,
+            allow_near_duplicate: false,
+            source_author: None,
+            source_refs: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let target = added.drawer_id.unwrap();
+
+    let filed = client
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            reason: "it changed".to_owned(),
+            kind: Some("superseded".to_owned()),
+            targets: vec![target.clone()],
+            content: Some("auth fact as it is now".to_owned()),
+            operation_id: Some("e2e-correct-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(filed["success"], true, "{filed}");
+    let replacement = filed["replacement_drawer_id"].as_str().unwrap().to_owned();
+
+    // A refusal is data, not an error.
+    let refused = client
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            reason: "r".to_owned(),
+            kind: Some("retracted".to_owned()),
+            targets: vec!["drawer_absent".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused["reason"], "targets_missing", "{refused}");
+
+    let page = client
+        .search_drawers(agentpalace_federation::DrawerSearchRequest {
+            query: "rust".to_owned(),
+            wing: None,
+            room: None,
+            view: None,
+            limit: Some(2),
+            prefer: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.results[0].drawer_id, replacement);
+    assert_eq!(page.results[0].replaces[0]["drawer_id"], target.as_str());
+    assert_eq!(page.results[0].similarity_source.as_deref(), Some("replaced"));
+
+    let withdrawn = client
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            action: Some("withdraw".to_owned()),
+            reason: "it had not changed".to_owned(),
+            correction_id: filed["correction_id"].as_str().map(str::to_owned),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(withdrawn["success"], true, "{withdrawn}");
+    let drawer = client.get_drawer(&target).await.unwrap();
+    assert!(drawer["corrections"][0]["withdrawn"].is_object(), "{drawer}");
+}
+
+#[tokio::test]
 async fn task_list_requires_its_additive_capability() {
     let app = axum::Router::new()
         .route(

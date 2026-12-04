@@ -33,7 +33,7 @@ pub use corrections::{
     MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES, MAX_CORRECTION_TARGETS,
     NewCorrection, NewWithdrawal, NotCorrectableTarget, ProposedReplacement, TargetWing,
     WithdrawCorrection, correction_idempotency_scope, derived_correction_operation_id,
-    derived_withdrawal_operation_id,
+    derived_withdrawal_operation_id, is_valid_correction_id,
 };
 pub use delegation::{
     Checkpoint, CheckpointType, DelegationStore, NewCheckpoint, NewSpan, Span, SpanStatus,

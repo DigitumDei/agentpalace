@@ -757,6 +757,7 @@ async fn a_resumed_attempt_is_not_refused_by_its_own_partial_replacement() {
                 credential: None,
             },
             operation_id: "op-resume".to_owned(),
+            correction_id: None,
         };
         let BeginCorrection::Fresh(_) = runtime.storage.begin_correction(&request).await.unwrap()
         else {

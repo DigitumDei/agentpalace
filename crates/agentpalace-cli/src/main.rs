@@ -4841,6 +4841,7 @@ mod tests {
                     credential: None,
                 },
                 operation_id: "cli-test".to_owned(),
+                correction_id: None,
             };
             let BeginCorrection::Fresh(pending) = engine.begin_correction(&request).await.unwrap()
             else {
