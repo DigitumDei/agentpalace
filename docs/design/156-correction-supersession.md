@@ -39,26 +39,23 @@ Section 3 was read from the code at `main` `7a6c151`, not exercised by running a
 ## 2. Proposed behaviour (decisions 3a and 4b, and the recommendations for the open ones)
 
 **Writing.** `agentpalace_correct_drawer` takes `targets` (1 to 32 drawer IDs in one wing), `kind`,
-`reason` (required, bounded), replacement `content` (required for `superseded` and `corrected`,
-refused for `retracted`), optional `valid_to` (`superseded` only: the date the old fact stopped
-being true, named as in `knowledge_graph_facts`), `added_by`, `operation_id` and `expected_head`. It
-files the replacement, always in its targets' wing, and the record as one operation. The replacement
-is refused if it exactly copies a drawer, but not as a near-duplicate of its own targets. **Undo:**
-`action: "withdraw"` records a withdrawal of a named correction; nothing is erased.
+`reason` (required, bounded), replacement `content` (required unless `retracted`, refused then),
+optional `valid_to` (`superseded` only: when the old fact stopped being true, named as in
+`knowledge_graph_facts`), `added_by`, `operation_id` and `expected_head`. It files the replacement,
+always in its targets' wing, and the record as one operation; it refuses an exact copy of any drawer, not a
+near-duplicate of its targets. **Undo:** `action: "withdraw"` records a withdrawal; nothing is erased.
 
 **Record** *(proposed `drawer_corrections`, plus a row per target with its content hash)*: ID, kind,
 replacement or none, reason, `valid_to` (when the world changed), server-set `recorded_at`, actor
 (owner, credential, asserted agent, as in provenance format 1), `operation_id`, `withdrawn_by`. Insert only.
 
-**Chains and conflicts.** A drawer's **head** is the latest unwithdrawn record naming it. Reads follow
-replacements to the end of the chain, at most 16 steps. A write is rejected when the replacement chain
-would reach a target (cycle), when a target has a head that `expected_head` does not name (concurrent
-or unaware correction), or when a target is missing or mined (decision 7).
+**Chains and conflicts.** A drawer's **head** is the latest unwithdrawn record naming it; reads follow
+replacements at most 16 steps. A write is rejected on a cycle, when a target's head is not named by
+`expected_head` (concurrent or unaware correction), or when a target is missing or mined (decision 7).
 
-**Idempotency.** `(actor, operation_id)` is unique, as in `skills`. The record is inserted pending
-with a pinned replacement ID, the replacement is written to LanceDB, then the record commits with its
-change event in one transaction, the order `commit_ingest` uses. The same key and request replay the
-first result; a different request under the key is a conflict.
+**Idempotency.** `(actor, operation_id)` is unique, as in `skills`. The record is inserted pending with
+a pinned replacement ID, the replacement is written to LanceDB, then the record and its change event
+commit in one transaction (`commit_ingest`'s order). Same key and request replay; a different one conflicts.
 
 **Search and duplicates.** Search asks the ranker for `2 × limit` hits instead of `limit` and looks
 their IDs up in one SQLite query. A hit whose drawer has a head is swapped for its chain's end: the
@@ -69,7 +66,9 @@ result's `similarity` is the best score among the drawers it replaced, and `simi
 "replaced"` says so; both are its own when it also matched at a better rank. A current account that is
 also a hit, or that several hits lead to, appears once at its best rank with every replaced drawer
 listed. A hit whose head is a retraction is dropped and listed, without its body, in a response-level
-`retracted` *(proposed)* list (ID, wing, room, kind, reason, `recorded_at`, `by`), beside `results`.
+`retracted` *(proposed)* list (ID, wing, room, kind, reason, `recorded_at`, `by`), beside `results`;
+a hit whose chain ends in a retraction is listed the same way, as the matched drawer with the
+retraction's reason, `recorded_at` and `by`, plus the retracted chain end's ID.
 The page is then cut to `limit`; if swaps and drops leave fewer, the page is short, with no second
 fetch. Replacements share their targets' wing, so a wing filter or wing-scoped token never gets a
 drawer from another wing; a replacement in another room is still shown to a room-filtered search,
@@ -113,7 +112,8 @@ similarity. Delete is unchanged (see `replacement_missing` above).
 - **Remote:** `POST /v1/drawers/corrections` *(proposed)* with receipts, advertised as
   `drawer_corrections_v1` *(proposed)*; without it the client refuses, as for `provenance_v1` source
   fields. A remote swaps its own hits before answering (`replaces` on `RemoteDrawerResult`, `retracted`
-  on `DrawerSearchResponse`, both optional); the client merge already drops repeated drawer IDs. An
+  on `DrawerSearchResponse`, both optional). The combined merge, which drops repeated drawer IDs, must
+  union the `replaces` lists of the copies it collapses (`write: both` returns one per palace). An
   older remote returns unswapped hits, and the client cannot tell them from uncorrected ones.
 - **`write: both`:** a new outbox mutation *(proposed)* carries the whole request, replacement content
   included, ordered by the first target's ID so it queues behind that target's pending add. A remote
@@ -136,10 +136,10 @@ similarity. Delete is unchanged (see `replacement_missing` above).
 2. **Local MCP and CLI:** both tools; search swap, collapse, `retracted` list and page cut;
    `correction` on duplicate matches; wake-up summary; CLI line. Docs: `docs/Release-Scope.md`
    (72 to 74 tools), tool descriptions, `docs/Provenance.md`, `docs/CLI-Surface.md`.
-3. **Server and federation:** route, receipts, capability, server-side swap, outbox mutation.
-   Docs: `docs/Federation.md`. Each PR carries its tests: kinds, old-but-valid drawers, chains,
-   cycles, retries, concurrent heads, withdrawal, swap, collapse, retraction listing, short pages,
-   deleted replacement, restart, `write: both`, older remote.
+3. **Server and federation:** route, receipts, capability, server-side swap, outbox mutation, `replaces`
+   union in the combined merge. Docs: `docs/Federation.md`. Tests in each PR: kinds, old-but-valid
+   drawers, chains, cycles, retries, concurrent heads, withdrawal, swap, collapse, retraction listing,
+   short pages, deleted replacement, restart, `write: both` with the `replaces` union, older remote.
 
 ## 7. Attribution
 
