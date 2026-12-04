@@ -3,7 +3,7 @@
 From 0.3, every drawer that a retrieval path returns carries one `provenance` object, and its
 fields mean the same thing on every path:
 
-- local MCP `agentpalace_search` and `agentpalace_check_duplicate`;
+- local MCP `agentpalace_search`, `agentpalace_check_duplicate` and `agentpalace_get_drawer`;
 - the HTTP server's `POST /v1/drawers/search` and `POST /v1/drawers/check_duplicate`;
 - combined (local plus remote) results merged by the MCP client;
 - CLI `search`, which prints the attribution lines described below.
@@ -165,13 +165,44 @@ Older servers would silently drop these fields. So when the drawer is routed to 
 or `write: both`), that remote must advertise `provenance_v1`, or the add fails and the drawer is
 not stored. See [Federation.md](Federation.md).
 
+## Corrections
+
+`agentpalace_correct_drawer` (issue #156, local palace only in this release) marks authored or
+diary drawers superseded, corrected or retracted, and can withdraw such a correction. A
+correction never edits or deletes its targets. Its replacement, when it has one, is an ordinary
+drawer filed exactly as `agentpalace_add_drawer` files one, so its `provenance` has the same
+shape: owner `local`, `added_by` as the caller-asserted agent, this palace's ID.
+
+The correction itself records who made it in a `by` object, which uses the same actor form as
+`filed` above, without `at` and `mode`:
+
+```jsonc
+"by": {
+  "owner": { "id": null, "email_at_write": null, "status": "local" },
+  "credential": null,
+  "agent": { "name": "claude", "assurance": "caller_asserted" }
+}
+```
+
+`by` appears on the `agentpalace_correct_drawer` response, on each `replaces` entry and
+`correction` member in `agentpalace_search`, on the `correction` member of
+`agentpalace_check_duplicate` and add-path matches, and on every correction and withdrawal that
+`agentpalace_get_drawer` lists. As with `filed`, `agent` is the name the caller claimed
+(`added_by`, default `mcp`) and grants nothing. A correction says someone disputed a drawer; it
+does not prove the drawer false, and its replacement's claims are no more checked than any other
+drawer's.
+
+CLI `search` prints `replaces <id> (<kind>)` under a result that stands in for corrected drawers;
+see [CLI-Surface.md](CLI-Surface.md).
+
 ## Host responsibilities
 
 The format records what was known when a record was written. These stay with the host:
 
 - authorization: deciding which actions retrieved content may influence;
 - handling untrusted content, including prompt-injection attempts in quoted material;
-- verifying claims; evidence status and corrections are later work (#157 phase B, #156);
+- verifying claims; evidence status is later work (#157 phase B), and a
+  [correction](#corrections) records a dispute, not a verdict;
 - authenticating agents. `agent` is always a caller assertion, and `credential` identifies only a
   token holder.
 

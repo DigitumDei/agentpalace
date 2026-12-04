@@ -332,28 +332,46 @@ async fn wait_for_hub_drawer(hub_url: &str, content: &str, wing: &str, room: &st
     poll_until(
         &format!("drawer `{content}` to appear on the hub"),
         Duration::from_secs(20),
-        move || {
-            let client = std::sync::Arc::clone(&client);
-            let content = content.to_owned();
-            let wing = wing.to_owned();
-            let room = room.to_owned();
-            async move {
-                let req = DrawerSearchRequest {
-                    query: content.clone(),
-                    wing: Some(wing.clone()),
-                    room: Some(room),
-                    limit: Some(20),
-                    view: None,
-                    prefer: None,
-                };
-                match client.search_drawers(req).await {
-                    Ok(resp) => resp.results.iter().any(|r| r.content == content),
-                    Err(_) => false,
-                }
-            }
-        },
+        move || hub_has_drawer(std::sync::Arc::clone(&client), content, wing, room),
     )
     .await;
+}
+
+/// Whether the hub currently holds a drawer whose content text equals `content` in wing/room.
+async fn hub_has_drawer(
+    client: std::sync::Arc<dyn RemoteApi>,
+    content: &str,
+    wing: &str,
+    room: &str,
+) -> bool {
+    let req = DrawerSearchRequest {
+        query: content.to_owned(),
+        wing: Some(wing.to_owned()),
+        room: Some(room.to_owned()),
+        limit: Some(20),
+        view: None,
+        prefer: None,
+    };
+    match client.search_drawers(req).await {
+        Ok(resp) => resp.results.iter().any(|r| r.content == content),
+        Err(_) => false,
+    }
+}
+
+/// Make every retryable outbox operation in the palace at `palace_path` due now.
+///
+/// Delivery to a remote that was down backs off exponentially (1 s, 2 s, 4 s, 8 s, 16 s, plus
+/// jitter), so how long a restored remote waits for its next attempt depends on how long it was
+/// down. Tests that restore a remote call this to control that clock instead of waiting it out.
+fn expire_retry_backoff(palace_path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(palace_path.join("storage.sqlite3"))
+        .expect("open palace sqlite to expire retry backoff");
+    conn.busy_timeout(Duration::from_secs(5)).expect("set sqlite busy timeout");
+    conn.execute(
+        "UPDATE replication_outbox SET retry_after='2000-01-01T00:00:00Z' WHERE state='retryable'",
+        [],
+    )
+    .expect("expire retry backoff");
 }
 
 /// Poll the hub's KG until the fact `predicate → object` for `entity` is (or is no longer,
@@ -2365,11 +2383,20 @@ async fn add_drawer_both_near_duplicate_same_wing_room_rejected() {
 ///    `replication.status: "queued"` (never a synchronous failure), and a stable
 ///    `operation_id` is captured. The in-process worker keeps the intent in the retryable
 ///    backlog rather than recording a terminal failure for a merely-unreachable remote.
-/// 3. Restore the hub on the same endpoint.
-/// 4. Retry the identical add → existing local drawer is reused (same `drawer_id`), and the
-///    replication is staged with the **same stable operation_id** (logical replay identity),
-///    returned again as `status: "queued"`. The worker then delivers to the restored hub and
-///    the drawer appears there. No duplicate local drawer is created.
+/// 3. Restart the MCP server and retry the identical add **while the hub is still down** →
+///    existing local drawer is reused (same `drawer_id`), and the replication resolves to the
+///    **same stable operation_id** (logical replay identity), returned again as
+///    `status: "queued"`.
+/// 4. Restore the hub on the same endpoint. The worker delivers the one queued intent and the
+///    drawer appears there; the outbox holds exactly that one operation, now replicated.
+/// 5. Retry the identical add once more after delivery → same `drawer_id`, and the response
+///    reports the persisted `status: "replicated"` of that same operation instead of staging a
+///    new one. No duplicate local or hub drawer is created.
+///
+/// The retry in step 3 deliberately runs before the hub comes back. A retry reports the
+/// persisted state of the existing outbox row, so a retry racing delivery may legitimately see
+/// either `queued` or `replicated`; keeping the hub down until after it makes step 3
+/// deterministic, and step 5 covers the delivered outcome deterministically.
 ///
 /// Retain coverage that same-wing/room near-duplicates with different content hashes remain
 /// rejected (Test 12b above).
@@ -2476,16 +2503,9 @@ async fn add_drawer_both_retry_reuses_local_drawer_and_replicates() {
 
     drop(server_a);
 
-    // ── Phase 2: Restore hub on the same endpoint ────────────────────────────
-    let listener = tokio::net::TcpListener::bind(hub_addr).await.unwrap();
-    let config = server_config(&hub_dir);
-    let tokens = TokenRegistry::load(write_token_file(&hub_dir)).unwrap();
-    let provider = DeterministicStubProvider::new(EmbeddingProfile::Balanced);
-    let (router, _state) = build_router(config, provider, tokens).await.unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-
+    // ── Phase 2: Restart with the hub still down, then retry ─────────────────
+    // The hub stays down until the retry has returned: otherwise a worker could deliver the
+    // queued intent first and the retry would (correctly) report `replicated` instead.
     let mut remotes_b = BTreeMap::new();
     remotes_b.insert(
         "hub".to_owned(),
@@ -2570,8 +2590,83 @@ async fn add_drawer_both_retry_reuses_local_drawer_and_replicates() {
         "retry must not have warnings on success; got: {retry}"
     );
 
+    // ── Phase 3: Restore hub on the same endpoint ────────────────────────────
+    // Build the router before binding, so the port never accepts connections it cannot yet
+    // serve: a delivery attempt that connects but times out only adds retry backoff.
+    let config = server_config(&hub_dir);
+    let tokens = TokenRegistry::load(write_token_file(&hub_dir)).unwrap();
+    let provider = DeterministicStubProvider::new(EmbeddingProfile::Balanced);
+    let (router, _state) = build_router(config, provider, tokens).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(hub_addr).await.unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
     // ── The worker delivers the queued intent to the restored hub ────────────
-    wait_for_hub_drawer(&hub_url, content, wing, room).await;
+    // The intent is in retry backoff from the attempts made while the hub was down. Keep it due
+    // on every poll (an attempt already in flight against the down hub may reschedule it) so
+    // the wait does not depend on how far the backoff had grown.
+    let palace_path = local_dir.path().join("palace");
+    let client = hub_client(&hub_url);
+    poll_until("the retried drawer to appear on the hub", Duration::from_secs(20), || {
+        expire_retry_backoff(&palace_path);
+        hub_has_drawer(std::sync::Arc::clone(&client), content, wing, room)
+    })
+    .await;
+
+    // The outbox holds exactly ONE operation in any state, and it has been acknowledged: the
+    // retry never staged a second intent. (The hub write lands before the outbox
+    // acknowledgement, so wait for the acknowledgement rather than assuming it.)
+    wait_for_status(&server_b, "the single replication operation to be acknowledged", |status| {
+        let backlog = &status["replication"]["backlog"];
+        backlog["total_count"] == 1
+            && [
+                "pending_count",
+                "staged_count",
+                "leased_count",
+                "retryable_count",
+                "failed_count",
+                "cancelled_count",
+            ]
+            .iter()
+            .all(|field| backlog[*field] == 0)
+    })
+    .await;
+
+    // ── Phase 4: Retry after delivery reports the same operation as replicated ──
+    let retry_after = call_tool(
+        &server_b,
+        2,
+        "agentpalace_add_drawer",
+        json!({
+            "wing": wing,
+            "room": room,
+            "content": content,
+            "added_by": added_by,
+        }),
+    )
+    .await;
+    assert_eq!(retry_after["success"], true, "post-delivery retry must succeed: {retry_after}");
+    assert_eq!(
+        retry_after["drawer_id"].as_str().unwrap_or(""),
+        drawer_id,
+        "post-delivery retry must reuse the same drawer_id (was {drawer_id}); got: {retry_after}"
+    );
+    let replication3 =
+        retry_after.get("replication").expect("post-delivery retry must include replication");
+    assert_eq!(
+        replication3["status"], "replicated",
+        "post-delivery retry must report the persisted replicated state; got: {replication3}"
+    );
+    assert_eq!(
+        replication3["remote"], "hub",
+        "post-delivery retry must report remote=hub; got: {replication3}"
+    );
+    let status_after = status_of(&server_b).await;
+    assert_eq!(
+        status_after["replication"]["backlog"]["total_count"], 1,
+        "post-delivery retry must not stage a second operation; got: {status_after}"
+    );
 
     // ── Verify local drawer count via a local-only server ──────────────────
     drop(server_b);
