@@ -1,49 +1,43 @@
 # Design: correction and supersession for ordinary drawers (#156)
 
-Status: **3, 4 decided 2026-12-04; six open.** [#156](https://github.com/DigitumDei/agentpalace/issues/156).
-Section 3 was read from the code at `main` `7a6c151`, not exercised by running anything.
-*(proposed)* marks names that do not exist yet. A **target** is the drawer being corrected, a
-**replacement** holds the current account, and a **correction record** links them.
+Status: **accepted; all eight decisions made 2026-12-04; implementation follows section 6.** Issue:
+[#156](https://github.com/DigitumDei/agentpalace/issues/156). Section 3 was read from the code at `main`
+`7a6c151`, not run. *(proposed)* marks names that do not exist yet. A **target** is the drawer being
+corrected, a **replacement** holds the current account, and a **correction record** links them.
 
-## 1. Decisions needed (answer the open ones as "1a, 2a, 5a, 6a, 7b, 8a")
+## 1. Decisions (all made 2026-12-04)
 
-1. **Scope of 0.3.** (a) Issue items 1, 2, 3, 6 (local and one remote palace), 7, and the whole-drawer
-   part of 4. (b) (a) plus review of dependent facts (item 5). (c) (b) plus correcting one claim
-   inside a drawer. **Recommend (a):** (b) and (c) need data the code does not record (section 5).
-2. **Kinds.** (a) `superseded` (was true, the world changed), `corrected` (false from the start),
-   `retracted` (withdrawn, no replacement). (b) (a) plus `disputed`. (c) Only `replaced` and
-   `retracted`. **Recommend (a):** exactly the item 2 distinction; `disputed` needs a resolution flow.
-3. **Where the record lives. DECIDED 3a (2026-12-04):** (a) an append-only SQLite table, joined in at
-   read time; not (b) a status on the LanceDB row plus `provenance.invalidated_by`.
-4. **Ordinary search. DECIDED 4b (2026-12-04):** (b) show the replacement, labelled, instead of the old
-   hit; not (a) keep and mark the old hit with the current account inline, nor (c) mark only.
-5. **Who may correct.** (a) Anyone who may write to the target's wing. (b) Only the target's filer,
-   as for `agentpalace_diary_update`. (c) As (a), but retraction also needs delete permission.
-   **Recommend (a):** see "Authority" in section 2.
-6. **Tool surface.** Writes: one tool, `agentpalace_correct_drawer` *(proposed)*, for three kinds and
-   withdrawal, not `add_drawer` arguments (its near-duplicate refusal trips on reworded corrections, and
-   it ignores local `operation_id`). Reads stay separate so clients can allow reads and prompt on writes:
-   (a) read-only `agentpalace_get_drawer` *(proposed)*, one drawer by ID with its chain, 72 to 74 tools;
-   (b) a `drawer_id` mode on `agentpalace_search`, 72 to 73. **Recommend (a):** search requires and embeds
-   a `query`; storage `get_drawer` and `GET /v1/drawers/{id}` exist; it closes item 7's exact-ID gap.
-7. **Which drawers can be corrected.** (a) Authored only (`mcp`, `federation_write`). (b) (a) plus diary
-   entries; the record pins the target's content hash, because `agentpalace_diary_update` rewrites the
-   body under the same ID, so later updates show the correction applied to an earlier body. (c) (b) plus
-   mined drawers, whose IDs come from wing, room, source key and chunk index, so re-mining puts other
-   text under the same ID. **Recommend (b):** agents record claims in diaries, and diary is local-only,
-   so (b) adds no federation work. Fix mined claims at the source.
-8. **Federation.** (a) A correction lives in its target's palace and is routed like any write, gated
-   on a new capability; `write: both` replicates it. (b) (a) plus corrections of drawers held by
-   another palace. (c) Local only. **Recommend (a):** (b) needs the 0.4 local replica (#191).
+1. **Scope of 0.3. DECIDED 1a:** issue items 1, 2, 3, 6 (local and one remote palace), 7, and the
+   whole-drawer part of 4. Not (b) review of dependent facts (item 5), nor (c) partial correction.
+2. **Kinds. DECIDED 2a:** `superseded` (was true, the world changed), `corrected` (false from the
+   start), `retracted` (withdrawn, no replacement). Not (b) adding `disputed`, nor (c) two kinds.
+3. **Where the record lives. DECIDED 3a:** an append-only SQLite table, joined in at read time. Not
+   (b) a status on the LanceDB row plus `provenance.invalidated_by`.
+4. **Ordinary search. DECIDED 4b:** show the replacement, labelled, instead of the old hit. Not (a)
+   keep and mark the old hit with the current account inline, nor (c) mark only.
+5. **Who may correct. DECIDED 5a:** anyone who may write to the target's wing. Not (b) only the
+   target's filer, nor (c) delete permission for retraction. Cost: any writer can hide a true drawer
+   from search by retracting it (see "Authority").
+6. **Tool surface. DECIDED 6a:** two tools, 72 to 74. `agentpalace_correct_drawer` *(proposed)* writes
+   the three kinds and withdrawals; read-only `agentpalace_get_drawer` *(proposed)* returns one drawer
+   by ID with its chain. They stay separate so clients can allow reads and prompt on writes. Not (b) a
+   `drawer_id` mode on `agentpalace_search`; corrections are not `agentpalace_add_drawer` arguments.
+7. **Which drawers can be corrected. DECIDED 7b:** authored drawers (`mcp`, `federation_write`) and
+   diary entries. Each target row pins the target's content hash, because `agentpalace_diary_update`
+   rewrites the body under the same ID; a later update shows the correction as applying to an earlier
+   body. Not (a) authored only, nor (c) mined drawers.
+8. **Federation. DECIDED 8a:** a correction lives in its target's palace and is routed like any write,
+   gated on a new capability; `write: both` replicates it. Not (b) corrections of drawers held by
+   another palace, nor (c) local only.
 
-## 2. Proposed behaviour (decisions 3a and 4b, and the recommendations for the open ones)
+## 2. Behaviour
 
 **Writing.** `agentpalace_correct_drawer` takes `targets` (1 to 32 drawer IDs in one wing), `kind`,
 `reason` (required, bounded), replacement `content` (required unless `retracted`, refused then),
 optional `valid_to` (`superseded` only: when the old fact stopped being true, named as in
 `knowledge_graph_facts`), `added_by`, `operation_id` and `expected_head`. It files the replacement,
-always in its targets' wing, and the record as one operation; it refuses an exact copy of any drawer, not a
-near-duplicate of its targets. **Undo:** `action: "withdraw"` records a withdrawal; nothing is erased.
+always in its targets' wing, and the record as one operation; it refuses an exact copy of any drawer,
+not a near-duplicate of its targets. **Undo:** `action: "withdraw"` records a withdrawal; nothing is erased.
 
 **Record** *(proposed `drawer_corrections`, plus a row per target with its content hash)*: ID, kind,
 replacement or none, reason, `valid_to` (when the world changed), server-set `recorded_at`, actor
@@ -51,33 +45,38 @@ replacement or none, reason, `valid_to` (when the world changed), server-set `re
 
 **Chains and conflicts.** A drawer's **head** is the latest unwithdrawn record naming it; reads follow
 replacements at most 16 steps. A write is rejected on a cycle, when a target's head is not named by
-`expected_head` (concurrent or unaware correction), or when a target is missing or mined (decision 7).
+`expected_head` (concurrent or unaware correction), or when a target is missing or mined.
 
 **Idempotency.** `(actor, operation_id)` is unique, as in `skills`. The record is inserted pending with
 a pinned replacement ID, the replacement is written to LanceDB, then the record and its change event
 commit in one transaction (`commit_ingest`'s order). Same key and request replay; a different one conflicts.
 
-**Search and duplicates.** Search asks the ranker for `2 × limit` hits instead of `limit` and looks
-their IDs up in one SQLite query. A hit whose drawer has a head is swapped for its chain's end: the
-current account's own drawer (ID, wing, room, text, provenance) with a `replaces` *(proposed)* list,
-one entry per matched drawer it stands for: ID, `similarity`, kind, reason, `valid_to`, `recorded_at`,
-`by`, correction ID, and `target_changed` (that drawer's body no longer matches the pinned hash). The
-result's `similarity` is the best score among the drawers it replaced, and `similarity_source:
-"replaced"` says so; both are its own when it also matched at a better rank. A current account that is
-also a hit, or that several hits lead to, appears once at its best rank with every replaced drawer
-listed. A hit whose head is a retraction is dropped and listed, without its body, in a response-level
-`retracted` *(proposed)* list (ID, wing, room, kind, reason, `recorded_at`, `by`), beside `results`;
-a hit whose chain ends in a retraction is listed the same way, as the matched drawer with the
-retraction's reason, `recorded_at` and `by`, plus the retracted chain end's ID.
-The page is then cut to `limit`; if swaps and drops leave fewer, the page is short, with no second
-fetch. Replacements share their targets' wing, so a wing filter or wing-scoped token never gets a
-drawer from another wing; a replacement in another room is still shown to a room-filtered search,
-because the filter selects what matched. If the chain end was deleted, the hit stays unswapped and
-carries `replacement_missing: true` and the correction ID. CLI `search` prints the current account
-with a line "replaces <id> (<kind>)". `agentpalace_check_duplicate` and the add path are not ordinary
-search: a match on a corrected or retracted drawer is still a match, refused as today, and carries a
-`correction` member (kind, reason, correction ID, current account's ID), so an agent re-filing a
-retracted claim sees why. `agentpalace_get_drawer` returns any drawer with its full chain.
+**Search and duplicates.**
+- **Fetch:** the ranker is asked for `2 × limit` hits instead of `limit`; one SQLite query looks them up.
+- **Swap:** a hit whose drawer has a head is swapped for its chain's end: the current account's own
+  drawer (ID, wing, room, text, provenance) with a `replaces` *(proposed)* list, one entry per matched
+  drawer it stands for: ID, `similarity`, kind, reason, `valid_to`, `recorded_at`, `by`, correction
+  ID, and `target_changed` (that drawer's body no longer matches the pinned hash).
+- **Similarity:** the result's `similarity` is the best score among the drawers it replaced, and
+  `similarity_source: "replaced"` says so; both are its own when it also matched at a better rank.
+- **Collapse:** a current account that is also a hit, or that several hits lead to, appears once at
+  its best rank with every replaced drawer listed.
+- **Retraction:** a hit whose head is a retraction is dropped and listed, without its body, in a
+  response-level `retracted` *(proposed)* list (ID, wing, room, kind, reason, `recorded_at`, `by`),
+  beside `results`; a hit whose chain ends in a retraction is listed the same way, as the matched
+  drawer with the retraction's reason, `recorded_at` and `by`, plus the retracted chain end's ID.
+- **Page:** then cut to `limit`; if swaps and drops leave fewer, the page is short, with no second fetch.
+- **Scope:** replacements share their targets' wing, so a wing filter or wing-scoped token never gets
+  a drawer from another wing; a replacement in another room is still shown to a room-filtered search,
+  because the filter selects what matched.
+- **Deleted replacement:** if the chain end was deleted, the hit stays unswapped and carries
+  `replacement_missing: true` and the correction ID.
+- **CLI:** `search` prints the current account with a line "replaces <id> (<kind>)".
+- **Duplicate checks:** `agentpalace_check_duplicate` and the add path are not ordinary search: a match
+  on a corrected or retracted drawer is still a match, refused as today, and carries a `correction`
+  member (kind, reason, correction ID, current account's ID), so an agent re-filing a retracted claim
+  sees why.
+- **Exact-ID read:** `agentpalace_get_drawer` returns any drawer with its full chain.
 
 **Wake-up** shows change events, not drawer bodies, so it shows a `drawer_corrected` *(proposed)*
 event carrying `wing` (or scoped tokens never see it), `room`, kind, targets and replacement.
@@ -87,7 +86,7 @@ erases nothing, names its actor and can be withdrawn. The cost of 5a: any writer
 drawer from search by retracting it; the `retracted` list names who did, and the drawer stays readable.
 
 **No inference.** Prose corrections are not detected or migrated; nothing is inferred from recency or
-similarity. Delete is unchanged (see `replacement_missing` above).
+similarity. Delete is unchanged (see "Deleted replacement" above).
 
 ## 3. Current behaviour this builds on (`mcp/` is `crates/agentpalace-mcp/src`, and so on)
 
@@ -123,11 +122,12 @@ similarity. Delete is unchanged (see `replacement_missing` above).
 
 ## 5. Deferred
 
-- **Partial correction** (item 4, a criterion): drawers have no claim IDs; supersede with full text.
-- **Derivation and review state** (item 5, the end-to-end criterion): only KG facts name a source
-  drawer, and nothing records which summaries derive from which drawers.
-- **`disputed`** and its tests: needs a resolution flow. **Mined targets:** decision 7.
-- **Cross-palace corrections, older-peer catch-up and stale copies** (part of item 6): need #191.
+- **Partial correction** (1a; item 4 and its criterion): drawers have no claim IDs; supersede with full text.
+- **Derivation and review state** (1a; item 5 and the end-to-end criterion): only KG facts name a
+  source drawer, and nothing records which summaries derive from which drawers.
+- **`disputed`** and its tests (2a): needs a resolution flow.
+- **Mined drawers as targets** (7b): re-mining puts other text under the same ID; fix them at the source.
+- **Cross-palace corrections, older-peer catch-up and stale copies** (8a; part of item 6): need #191.
 
 ## 6. Implementation outline
 
