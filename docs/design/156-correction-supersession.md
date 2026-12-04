@@ -11,45 +11,50 @@ corrected, a **replacement** holds the current account, and a **correction recor
    whole-drawer part of 4. Not (b) review of dependent facts (item 5), nor (c) partial correction.
 2. **Kinds. DECIDED 2a:** `superseded` (was true, the world changed), `corrected` (false from the
    start), `retracted` (withdrawn, no replacement). Not (b) adding `disputed`, nor (c) two kinds.
-3. **Where the record lives. DECIDED 3a:** an append-only SQLite table, joined in at read time. Not
-   (b) a status on the LanceDB row plus `provenance.invalidated_by`.
-4. **Ordinary search. DECIDED 4b:** show the replacement, labelled, instead of the old hit. Not (a)
-   keep and mark the old hit with the current account inline, nor (c) mark only.
-5. **Who may correct. DECIDED 5a:** anyone who may write to the target's wing. Not (b) only the
-   target's filer, nor (c) delete permission for retraction. Cost: any writer can hide a true drawer
-   from search by retracting it (see "Authority").
-6. **Tool surface. DECIDED 6a:** two tools, 72 to 74. `agentpalace_correct_drawer` *(proposed)* writes
-   the three kinds and withdrawals; read-only `agentpalace_get_drawer` *(proposed)* returns one drawer
-   by ID with its chain. They stay separate so clients can allow reads and prompt on writes. Not (b) a
-   `drawer_id` mode on `agentpalace_search`; corrections are not `agentpalace_add_drawer` arguments.
-7. **Which drawers can be corrected. DECIDED 7b:** authored drawers (`mcp`, `federation_write`) and
-   diary entries. Each target row pins the target's content hash, because `agentpalace_diary_update`
-   rewrites the body under the same ID; a later update shows the correction as applying to an earlier
-   body. Not (a) authored only, nor (c) mined drawers.
-8. **Federation. DECIDED 8a:** a correction lives in its target's palace and is routed like any write,
-   gated on a new capability; `write: both` replicates it. Not (b) corrections of drawers held by
-   another palace, nor (c) local only.
+3. **Record store. DECIDED 3a:** an append-only SQLite table read with each query; not (b) LanceDB status.
+4. **Ordinary search. DECIDED 4b:** show the replacement, labelled; not (a) mark the old hit, nor (c).
+5. **Who may correct. DECIDED 5a:** anyone who may write to the target's wing; not (b) filer only, nor (c)
+   delete permission to retract. Cost: any writer can hide a true drawer by retracting it ("Authority").
+6. **Tool surface. DECIDED 6a:** two tools, 72 to 74: `agentpalace_correct_drawer` *(proposed)* writes,
+   read-only `agentpalace_get_drawer` *(proposed)* returns one drawer by ID with its chain; separate so
+   clients can allow reads and prompt on writes. Not (b) a `drawer_id` mode on `agentpalace_search`.
+7. **Which drawers can be corrected. DECIDED 7b:** authored (`mcp`, `federation_write`) and diary drawers.
+   Each target row pins its content hash, because `agentpalace_diary_update` rewrites a body under the
+   same ID, so a correction can be shown as applying to an earlier body. Not (a), nor (c) mined drawers.
+8. **Federation. DECIDED 8a:** a correction lives in its target's palace, routed like any write behind a
+   new capability; `write: both` replicates it. Not (b) cross-palace corrections, nor (c) local only.
 
 ## 2. Behaviour
 
 **Writing.** `agentpalace_correct_drawer` takes `targets` (1 to 32 drawer IDs in one wing), `kind`,
 `reason` (required, bounded), replacement `content` (required unless `retracted`, refused then),
 optional `valid_to` (`superseded` only: when the old fact stopped being true, named as in
-`knowledge_graph_facts`), `added_by`, `operation_id` and `expected_head`. It files the replacement,
+`knowledge_graph_facts`), `added_by`, `operation_id` and `expected_heads` *(proposed)*: an optional map
+from target ID to the correction ID the caller believes is that target's head. It files the replacement,
 always in its targets' wing, and the record as one operation; it refuses an exact copy of any drawer,
 not a near-duplicate of its targets. **Undo:** `action: "withdraw"` records a withdrawal; nothing is erased.
 
 **Record** *(proposed `drawer_corrections`, plus a row per target with its content hash)*: ID, kind,
 replacement or none, reason, `valid_to` (when the world changed), server-set `recorded_at`, actor
-(owner, credential, asserted agent, as in provenance format 1), `operation_id`, `withdrawn_by`. Insert only.
+(owner, credential, asserted agent, as in provenance format 1), `operation_id`, and a pending or committed
+state. A withdrawal is a later row naming the correction. Committed rows never change or disappear; a
+pending row either commits or, if rejected at commit, is removed with its replacement.
 
-**Chains and conflicts.** A drawer's **head** is the latest unwithdrawn record naming it; reads follow
-replacements at most 16 steps. A write is rejected on a cycle, when a target's head is not named by
-`expected_head` (concurrent or unaware correction), or when a target is missing or mined.
+**Chains and conflicts.** A drawer's **head** is the latest unwithdrawn committed record naming it;
+reads follow replacements at most 16 steps. A target with a head needs an `expected_heads` entry naming
+exactly that head; a headless target needs none, so omitting the map means "none is corrected". A missing
+entry, an entry for a headless target, or one naming another head is a mismatch. Any mismatch, a cycle,
+or a missing or mined target rejects the whole write, stores nothing, and lists each mismatching target
+with its actual head. The checks run before the pending insert and again in the committing transaction,
+against committed records only, so of two concurrent corrections of one target only the first commits
+(the "concurrent heads" test). A withdrawal's correction must still be unwithdrawn when it commits.
 
 **Idempotency.** `(actor, operation_id)` is unique, as in `skills`. The record is inserted pending with
 a pinned replacement ID, the replacement is written to LanceDB, then the record and its change event
-commit in one transaction (`commit_ingest`'s order). Same key and request replay; a different one conflicts.
+commit in one transaction (`commit_ingest`'s order). Pending records are ignored by head, chain, search,
+duplicate-check and `agentpalace_get_drawer` reads. Same key and request complete or replay the write; a
+different one conflicts. A pending record never retried is inert, and its replacement is an ordinary
+drawer; PR 1 decides whether opening the palace reaps both, as `reconcile` does for stale ingest runs.
 
 **Search and duplicates.**
 - **Fetch:** the ranker is asked for `2 × limit` hits instead of `limit`; one SQLite query looks them up.
@@ -66,11 +71,9 @@ commit in one transaction (`commit_ingest`'s order). Same key and request replay
   beside `results`; a hit whose chain ends in a retraction is listed the same way, as the matched
   drawer with the retraction's reason, `recorded_at` and `by`, plus the retracted chain end's ID.
 - **Page:** then cut to `limit`; if swaps and drops leave fewer, the page is short, with no second fetch.
-- **Scope:** replacements share their targets' wing, so a wing filter or wing-scoped token never gets
-  a drawer from another wing; a replacement in another room is still shown to a room-filtered search,
-  because the filter selects what matched.
-- **Deleted replacement:** if the chain end was deleted, the hit stays unswapped and carries
-  `replacement_missing: true` and the correction ID.
+- **Scope:** replacements share their targets' wing, so a wing filter or scoped token never gets another
+  wing's drawer; a room filter selects what matched, so a replacement in another room still shows.
+- **Deleted replacement:** the hit stays unswapped, with `replacement_missing: true` and the correction ID.
 - **CLI:** `search` prints the current account with a line "replaces <id> (<kind>)".
 - **Duplicate checks:** `agentpalace_check_duplicate` and the add path are not ordinary search: a match
   on a corrected or retracted drawer is still a match, refused as today, and carries a `correction`
@@ -85,18 +88,14 @@ event carrying `wing` (or scoped tokens never see it), `room`, kind, targets and
 erases nothing, names its actor and can be withdrawn. The cost of 5a: any writer can hide a true
 drawer from search by retracting it; the `retracted` list names who did, and the drawer stays readable.
 
-**No inference.** Prose corrections are not detected or migrated; nothing is inferred from recency or
-similarity. Delete is unchanged (see "Deleted replacement" above).
+**No inference.** Prose corrections are not detected or migrated; nothing is inferred from recency or similarity.
 
 ## 3. Current behaviour this builds on (`mcp/` is `crates/agentpalace-mcp/src`, and so on)
 
-- Provenance's `history` and `invalidated_by` are never set for drawers (`core/provenance.rs:2350` has
-  no caller; only KG invalidation sets `invalidated_by`, `server/lib.rs:2491`).
-- Only diary updates rewrite a LanceDB row in place (`storage/engine.rs:319`), filer only
-  (`mcp/lib.rs:4216`). Mined IDs come from wing, room, source key and chunk index
+- Opening a palace runs `reconcile`, which fails stale pending ingest runs and prunes their rows
+  (`storage/engine.rs:75`, `346`). Only diary updates rewrite a LanceDB row in place (`engine.rs:319`),
+  filer only (`mcp/lib.rs:4216`). Mined IDs come from wing, room, source key and chunk index
   (`ingest/lib.rs:4693`); re-mining overwrites them and deletes stale ones (`engine.rs:415`).
-- `self_observations` and `skills` supersede by a status column plus a review table (`sqlite.rs:204`,
-  `storage/skills.rs:233`); KG facts may name a `source_drawer_id` (`sqlite.rs:115`).
 - `agentpalace_add_drawer` uses `operation_id` only on remote and `write: both` routes (`mcp/lib.rs:3484`).
 - `search_with` sees only the drawer store and cuts to `limit` after ranking (`search/lib.rs:259`, `425`);
   `tool_search` caps `limit` by the low-CPU setting (`mcp/lib.rs:3185`). The combined merge
@@ -132,7 +131,8 @@ similarity. Delete is unchanged (see "Deleted replacement" above).
 ## 6. Implementation outline
 
 1. **Storage:** tables, migration, insert/withdraw/head/chain queries, cycle and conflict checks,
-   pending-then-commit with the change event. Docs: `docs/Mined-Storage.md`.
+   pending-then-commit with the change event, whether open reaps stale pending records.
+   Docs: `docs/Mined-Storage.md`.
 2. **Local MCP and CLI:** both tools; search swap, collapse, `retracted` list and page cut;
    `correction` on duplicate matches; wake-up summary; CLI line. Docs: `docs/Release-Scope.md`
    (72 to 74 tools), tool descriptions, `docs/Provenance.md`, `docs/CLI-Surface.md`.
