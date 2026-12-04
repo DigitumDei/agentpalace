@@ -2910,8 +2910,8 @@ fn kg_timeline_dedup_key(row: &Value) -> String {
 ///
 /// `origin` is reported as `remote:<name>`, matching the change feed and wake-up.
 /// `provenance` is always present: the remote's own object is translated to the
-/// reader's point of view and kept verbatim as `upstream` (see
-/// [`agentpalace_core::RecordProvenance::from_remote`]).
+/// reader's point of view, and kept verbatim as `upstream` unless the translation
+/// lost nothing (see [`agentpalace_core::RecordProvenance::from_remote`]).
 fn drawer_result_to_value(
     result: RemoteDrawerResult,
     remote_name: &str,

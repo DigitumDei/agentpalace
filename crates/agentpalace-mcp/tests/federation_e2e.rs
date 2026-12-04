@@ -642,6 +642,40 @@ async fn add_remote_search_combined_delete_remote_roundtrip() {
         "search wing_shared must contain a result with origin=remote:hub; results: {results:?}"
     );
 
+    // A current hub's provenance is translated without loss, so it is not
+    // repeated under `upstream` (#213); the translated members carry it all.
+    let hub_palace_id = RemoteClient::new(RemoteEndpoint {
+        name: "hub".to_owned(),
+        base_url: hub_url.clone(),
+        token: Some(TEST_TOKEN.to_owned()),
+        oauth: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap()
+    .info()
+    .await
+    .expect("hub info")
+    .palace_id
+    .expect("a current hub reports its palace ID");
+    let provenance = &hub_result.unwrap()["provenance"];
+    assert_eq!(provenance["format"], 1, "{provenance}");
+    assert_eq!(provenance["upstream"], Value::Null, "{provenance}");
+    assert_eq!(
+        provenance["held_by"],
+        json!({"origin": "remote:hub", "palace_id": hub_palace_id}),
+        "{provenance}"
+    );
+    assert_eq!(
+        provenance["content_origin"],
+        json!({
+            "kind": "federated",
+            "palace_id": hub_palace_id,
+            "record_id": remote_drawer_id,
+            "via": "remote:hub"
+        }),
+        "{provenance}"
+    );
+
     // ── 4. Search with no wing filter → both origins ─────────────────────────
     let search_all = call_tool(
         &server,
