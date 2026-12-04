@@ -660,7 +660,19 @@ impl SqliteOperationalStore {
         }
 
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        // Several processes (e.g. MCP servers restarted together after an upgrade) can open
+        // an un-migrated palace at the same moment. A deferred transaction would let each read
+        // `migrations`, see the same migration pending, and then fail to upgrade to a write
+        // (SQLITE_BUSY / BUSY_SNAPSHOT) once another opener commits. So when anything is
+        // pending, take the write lock up front with `BEGIN IMMEDIATE`: a racing opener waits
+        // for the first to commit, then re-checks each migration inside its own transaction and
+        // finds it applied. The read-only check first keeps ordinary opens off the write lock.
+        // The wait is generous because a migration such as 0013 rewrites a whole table.
+        if !has_pending_migrations(&connection, migrations)? {
+            return Ok(());
+        }
+        connection.busy_timeout(std::time::Duration::from_secs(120))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS migrations (
@@ -2730,6 +2742,26 @@ impl SqliteOperationalStore {
     }
 }
 
+/// Read-only check for whether `ensure_schema_with_migrations` has anything to do: the
+/// `migrations` table is missing, or any of `migrations` is not recorded in it.
+fn has_pending_migrations(connection: &Connection, migrations: &[(&str, &str)]) -> Result<bool> {
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(true);
+    }
+    let mut statement = connection.prepare("SELECT 1 FROM migrations WHERE version = ?1")?;
+    for (version, _) in migrations {
+        if !statement.exists([version])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn decode_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, ChangeEvent)> {
     let seq: i64 = row.get(0)?;
     let event = ChangeEvent {
@@ -3511,6 +3543,74 @@ mod tests {
         let ids: Vec<&str> = page.events.iter().map(|e| e.entity_id.as_str()).collect();
         assert_eq!(ids, vec!["c3", "c7", "c8", "entity_fresh"]);
         assert!(page.head_seq > 8);
+    }
+
+    /// Several processes opening an un-migrated palace at once (MCP servers restarted
+    /// together after an upgrade) must all succeed: the losers wait for the winner's
+    /// migration and then find it applied, instead of failing their open.
+    #[test]
+    fn concurrent_first_opens_apply_pending_migrations_once() {
+        // The race is timing-dependent, so run several independent rounds; with the old
+        // deferred-transaction runner at least one round reliably fails.
+        for _ in 0..30 {
+            concurrent_first_open_round();
+        }
+    }
+
+    fn concurrent_first_open_round() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        let pre = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0013_change_log_commit_sequence")
+            .unwrap();
+        store.ensure_schema_with_migrations(&MIGRATIONS[..pre]).unwrap();
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        for rowid in 1..=200_i64 {
+            conn.execute(
+                "INSERT INTO change_log (rowid, change_id, event_type, occurred_at, entity_id)
+                 VALUES (?1, 'c' || ?1, 'drawer_added', '2026-06-01T10:00:00Z', 'e')",
+                [rowid * 2],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let openers = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(openers));
+        let handles: Vec<_> = (0..openers)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.ensure_schema()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("opener thread panicked").expect("concurrent open must succeed");
+        }
+
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT seq, change_id FROM change_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected: Vec<(i64, String)> =
+            (1..=200_i64).map(|rowid| (rowid * 2, format!("c{}", rowid * 2))).collect();
+        assert_eq!(rows, expected, "every row exactly once, with its original seq");
+        let recorded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM migrations WHERE version = '0013_change_log_commit_sequence'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, 1);
     }
 
     #[test]

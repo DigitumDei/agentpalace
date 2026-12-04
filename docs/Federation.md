@@ -381,9 +381,9 @@ Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
 - **`resume_cursor`** is always set by servers that advertise
   `changes_commit_order`, including on the last page and on a page whose events
   were all filtered out for the token. It equals `next_cursor` when there is a next
-  page. On the last page it is the end of the log as that request saw it. With no
-  events and no input cursor it is the current end of the log, so a new follower
-  can start "from now". Pass it back as `cursor` later to receive only events
+  page. On the last page it is the end of the log as that request saw it, even when
+  the request returned no events (an empty log, or a `since` later than every
+  event). Pass it back as `cursor` later to receive only events
   committed afterwards, with no `since` timestamp and so no clock skew or boundary
   duplicates. Like `next_cursor`, it is computed before diary and wing-visibility
   filtering, so it moves past events the token cannot see without showing them.
@@ -392,20 +392,34 @@ Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
   *and* have `occurred_at >= since`. (Older servers ignored `since` when a cursor
   was given.) The MCP client sends the caller's `since` on every page, which is
   harmless because it does not change between pages.
+- **Known limitation of `since`.** `occurred_at` is stored as RFC 3339 text with a
+  variable-width fractional second and compared as text, which is not always
+  chronological. For example, an event stored as `2026-06-01T10:00:00.5Z` compares
+  *lower* than `since=2026-06-01T10:00:00Z` (`.` sorts before `Z`), so it is excluded
+  although it happened half a second later. Events within the same second as the
+  `since` bound can therefore be dropped. This applies to every `since` filter on the
+  feed, and so to legacy cursors below. Sequence cursors are not affected.
 - **Cursor format.** Cursors are opaque; pass them back unchanged. Current cursors
   look like `cs1:<seq>`. A legacy cursor from an older server
   (`<rfc3339>|<rowid>`) is still accepted, but its rowid is not trusted as a
   sequence position: it is treated as `since = <its timestamp>` (the later of that
   and any explicit `since`) with no sequence cursor. That can re-deliver events at
-  or after the timestamp, including the event the cursor pointed at, but it can never
-  skip one. The response then carries a current `cs1:` `resume_cursor` to switch to.
+  or after the timestamp, including the event the cursor pointed at. It does not
+  skip events, apart from the `since` comparison limitation described above. The
+  response then carries a current `cs1:` `resume_cursor` to switch to.
   Any other cursor string is a **400 `invalid_params`**.
 - **Cursor ahead of the log.** If a cursor's position is past the end of the
   palace's change log, the log was reset or the palace was restored from an older
   copy. The server answers **400 `invalid_params`** with a message saying the
   cursor is ahead of the change log and the caller must discard it and start again
   from a full read. It does not return an empty page, which would leave the
-  follower waiting forever.
+  follower waiting forever. **This check is best-effort.** It only fires while the
+  restored log is still shorter than the follower's cursor. Once new writes carry
+  the log past that position, the follower resumes without any error and has
+  silently missed the events between the restore point and its cursor. The server
+  cannot detect this, because a restore also brings back `sqlite_sequence` and every
+  other stored marker. After restoring a served palace, the operator must tell
+  followers to discard their cursors and read again.
 
 The `"changes_commit_order"` capability means exactly this: the feed is
 commit-ordered and every `GET /v1/changes` response carries `resume_cursor`.

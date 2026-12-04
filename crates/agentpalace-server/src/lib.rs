@@ -3171,8 +3171,10 @@ where
 
     // A legacy `<rfc3339>|<rowid>` cursor from an older server carries no
     // commit sequence, so it becomes a `since` bound (combined with any
-    // explicit `since`). That can re-deliver events at the boundary but never
-    // skips one.
+    // explicit `since`). That can re-deliver events at the boundary. It does
+    // not skip events, apart from the `since` comparison limitation described
+    // in docs/Federation.md §1.4 (`occurred_at` is compared as RFC 3339 text,
+    // which is not chronological within a second).
     let (cursor, since) = match params.cursor.as_deref().map(decode_cursor).transpose()? {
         Some(DecodedChangeCursor::Seq(cursor)) => (Some(cursor), since),
         Some(DecodedChangeCursor::Legacy(at)) => (None, Some(since.map_or(at, |s| s.max(at)))),
@@ -8202,7 +8204,7 @@ mod tests {
         }
 
         // A cursor an older server issued for the `boundary` event: the
-        // boundary is re-delivered (never skipped), older events are not.
+        // boundary is re-delivered, older events are not.
         let legacy = "2026-06-01T09:00:00Z|2";
         let (status, page) =
             get_changes(&harness, &format!("?limit=50&cursor={}", urlencoded(legacy)), ALICE_TOKEN)

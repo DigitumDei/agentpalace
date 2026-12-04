@@ -252,14 +252,14 @@ previous shape must be updated; nothing here is additive.
 ### 0.3 — change feed ordered by commit sequence (issue #191)
 
 The response shape is additive (`resume_cursor` is a new field; `next_cursor` keeps its meaning,
-non-null only while more pages exist), but three behaviours of `GET /v1/changes` changed:
+non-null only while more pages exist), but four behaviours of `GET /v1/changes` changed:
 
 | | Before | After |
 |---|---|---|
 | Feed order and cursor position | `(occurred_at, rowid)`; an event that committed late with an earlier timestamp could fall behind a cursor and never be delivered | commit sequence (`change_log.seq`); `occurred_at` is display data and the `since` filter only |
 | `since` together with `cursor` | `since` ignored | both apply |
-| Cursor strings | `<rfc3339>\|<rowid>` | `cs1:<seq>`; a legacy cursor is still accepted and read as `since = <its timestamp>`, which can re-deliver events but never skips one |
-| Cursor past the end of the log (log reset, or palace restored from an older backup) | empty page, forever | 400 `invalid_params` saying to discard the cursor and start again from a full read |
+| Cursor strings | `<rfc3339>\|<rowid>` | `cs1:<seq>`; a legacy cursor is still accepted and read as `since = <its timestamp>`, which can re-deliver events and does not skip them, apart from the `since` comparison limitation described in [Federation §1.4](Federation.md#the-change-feed-get-v1changes) |
+| Cursor past the end of the log (log reset, or palace restored from an older backup) | empty page, forever | 400 `invalid_params` saying to discard the cursor and start again from a full read. Best-effort only: once new writes carry the restored log past the cursor, the follower resumes silently and misses the events between the restore point and its cursor, so after a restore followers must be told to discard their cursors |
 
 **Migrating:** treat cursors as opaque, as before. A follower that wants to keep its place
 after catching up should store `resume_cursor` instead of falling back to a `since` timestamp.
