@@ -215,7 +215,9 @@ async fn the_two_events_name_only_their_own_side_and_wake_up_shows_them() {
     };
     let latest = summaries(&wake["latest_changes"]);
     assert!(latest.contains(&format!("tidier moved drawer {id} out of wing_source/drafts")), "{latest:?}");
-    assert!(latest.contains(&format!("tidier moved drawer {id} into wing_target/final")), "{latest:?}");
+    // The project wing's own event is listed under `current_project` and is not repeated in
+    // `latest_changes` (#146).
+    assert!(!latest.contains(&format!("tidier moved drawer {id} into wing_target/final")), "{latest:?}");
     // The project history for the new wing shows only its own side.
     let project = summaries(&wake["current_project"]["changes"]);
     assert!(project.contains(&format!("tidier moved drawer {id} into wing_target/final")), "{project:?}");
