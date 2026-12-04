@@ -182,8 +182,18 @@ a later attempt under another run is a committed manifest entry and survives.
 **Events.** A commit appends `drawer_corrected` (`entity_id` the correction ID, `actor` the
 asserted agent) with details `wing`, `room`, `kind`, `correction_id`, `targets` and
 `replacement` (null for a retraction). A withdrawal appends `drawer_correction_withdrawn` with
-`wing`, `room`, `correction_id` (the withdrawal's ID), `withdraws`, `targets` and `replacement`.
-Both carry `<idempotency_scope>:<operation_id>` as the event's `operation_id`.
+`wing`, `room`, `kind` (the withdrawn correction's kind), `correction_id` (the withdrawal's ID),
+`withdraws`, `targets` and `replacement`. Both carry `<idempotency_scope>:<operation_id>` as the
+event's `operation_id`.
+
+**Derived operation IDs.** When the MCP tool is called without an `operation_id`, it uses
+`derived:<request hash>`: for a correction, the same hash `begin_correction` stores (kind, wing,
+sorted targets, expected heads, trimmed reason, `valid_to`, and the replacement's room and
+content hash, but not its proposed drawer ID); for a withdrawal, the hash of the withdrawn
+correction ID, its wing and the trimmed reason. An identical retry therefore replays or resumes rather than
+filing twice. Callers may not supply an ID with the `derived:` prefix. `correction_by_operation`
+looks a row up by `(actor scope, operation_id)` including pending rows, so a resumed attempt can
+exclude its own pinned replacement from the exact-copy check.
 
 ### Diary entry timespans
 

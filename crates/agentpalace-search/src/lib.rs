@@ -1,5 +1,12 @@
 #![allow(missing_docs)]
 
+mod corrections;
+
+pub use corrections::{
+    CORRECTION_FETCH_FACTOR, CorrectedResult, CorrectedSearch, CorrectionMarker, CorrectionNote,
+    ReplacedHit, RetractedHit, apply_corrections, correction_actor_json, correction_markers,
+};
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -18,7 +25,9 @@ use agentpalace_core::{
 use time::OffsetDateTime;
 use agentpalace_dialect::{Dialect, WakeUpAaaKConfig};
 use agentpalace_embeddings::{EmbeddingProvider, EmbeddingRequest};
-use agentpalace_storage::{DrawerFilter, DrawerMatch, DrawerStore, SearchRequest};
+use agentpalace_storage::{
+    DrawerCorrectionStore, DrawerFilter, DrawerMatch, DrawerStore, SearchRequest,
+};
 use thiserror::Error;
 
 const DEFAULT_LAYER1_MAX_DRAWERS: usize = 15;
@@ -424,41 +433,47 @@ where
 
         Ok(ranked
             .into_iter()
-            .map(|entry| {
-                // Extract view name from view_metadata (new) or hall field
-                // (legacy convention, stored as "view:<name>").
-                let view = entry
-                    .record
-                    .view_metadata
-                    .as_ref()
-                    .and_then(|vm| vm.view_name.clone())
-                    .or_else(|| {
-                        entry
-                            .record
-                            .hall
-                            .as_ref()
-                            .and_then(|h| h.strip_prefix("view:").map(|v| v.to_owned()))
-                    });
-                SearchResult {
-                    drawer_id: Some(entry.record.id.clone()),
-                    wing: entry.record.wing.clone(),
-                    room: entry.record.room.clone(),
-                    score: entry.score,
-                    content: entry.record.content.clone(),
-                    source_file: source_label(&entry.record.source_file).to_owned(),
-                    stale: entry.stale,
-                    content_hash: Some(entry.record.content_hash.clone()),
-                    view,
-                    provenance: Some(agentpalace_core::RecordProvenance::for_local_record(
-                        &entry.record,
-                        entry.stale,
-                    )),
-                    filed_at: Some(entry.record.filed_at),
-                    date: entry.record.date,
-                    ingest_mode: Some(entry.record.ingest_mode.clone()),
-                }
-            })
+            .map(|entry| search_result_from_record(&entry.record, entry.score, entry.stale))
             .collect())
+    }
+
+    /// [`Self::search`], then the correction step of issue #156 ([`apply_corrections`]): ask
+    /// the ranker for `2 × limit` hits, swap corrected hits for their current account, drop
+    /// retracted ones into the `retracted` list, and cut to `limit`.
+    pub async fn search_corrected<S, C>(
+        &mut self,
+        store: &S,
+        corrections: &C,
+        query: &SearchQuery,
+    ) -> Result<CorrectedSearch>
+    where
+        S: DrawerStore,
+        C: DrawerCorrectionStore,
+    {
+        let mut widened = query.clone();
+        widened.limit = query.limit.saturating_mul(CORRECTION_FETCH_FACTOR);
+        let hits = self.search(store, &widened).await?;
+        apply_corrections(hits, corrections, store, query.limit).await
+    }
+
+    /// [`Self::search_corrected`] rendered for the CLI by [`render_corrected_search_results`].
+    pub async fn search_text_corrected<S, C>(
+        &mut self,
+        store: &S,
+        corrections: &C,
+        query: &SearchQuery,
+    ) -> Result<String>
+    where
+        S: DrawerStore,
+        C: DrawerCorrectionStore,
+    {
+        let page = self.search_corrected(store, corrections, query).await?;
+        Ok(render_corrected_search_results(
+            &query.text,
+            &page,
+            query.wing.as_ref(),
+            query.room.as_ref(),
+        ))
     }
 
     pub async fn search_text<S>(&mut self, store: &S, query: &SearchQuery) -> Result<String>
@@ -589,13 +604,103 @@ fn default_identity_banner() -> String {
     "## L0 — IDENTITY\nNo identity configured. Create ~/.agentpalace/identity.txt".to_owned()
 }
 
+/// A search result built from a stored drawer: the shape every local search path returns.
+pub(crate) fn search_result_from_record(
+    record: &DrawerRecord,
+    score: f32,
+    stale: bool,
+) -> SearchResult {
+    // Extract view name from view_metadata (new) or hall field
+    // (legacy convention, stored as "view:<name>").
+    let view = record.view_metadata.as_ref().and_then(|vm| vm.view_name.clone()).or_else(|| {
+        record.hall.as_ref().and_then(|h| h.strip_prefix("view:").map(|v| v.to_owned()))
+    });
+    SearchResult {
+        drawer_id: Some(record.id.clone()),
+        wing: record.wing.clone(),
+        room: record.room.clone(),
+        score,
+        content: record.content.clone(),
+        source_file: source_label(&record.source_file).to_owned(),
+        stale,
+        content_hash: Some(record.content_hash.clone()),
+        view,
+        provenance: Some(agentpalace_core::RecordProvenance::for_local_record(record, stale)),
+        filed_at: Some(record.filed_at),
+        date: record.date,
+        ingest_mode: Some(record.ingest_mode.clone()),
+    }
+}
+
 pub fn render_search_results(
     query: &str,
     results: &[SearchResult],
     wing: Option<&agentpalace_core::WingId>,
     room: Option<&agentpalace_core::RoomId>,
 ) -> String {
-    if results.is_empty() {
+    let lines = results.iter().map(|result| (result, Vec::new())).collect::<Vec<_>>();
+    render_result_lines(query, &lines, &[], wing, room)
+}
+
+/// Render a corrected page (issue #156) for the CLI. Each current account that stands for
+/// corrected matches prints one `replaces <id> (<kind>)` line per matched drawer after its `ID:`
+/// line; a match returned as itself because its body changed after it was corrected prints a
+/// `Correction:` line, and one whose replacement was deleted prints `Replacement missing:`.
+/// Retracted matches are listed, without their bodies, after the results.
+pub fn render_corrected_search_results(
+    query: &str,
+    page: &CorrectedSearch,
+    wing: Option<&agentpalace_core::WingId>,
+    room: Option<&agentpalace_core::RoomId>,
+) -> String {
+    let results = page
+        .results
+        .iter()
+        .map(|entry| {
+            let mut extra = entry
+                .replaces
+                .iter()
+                .map(|replaced| {
+                    format!("      replaces {} ({})", replaced.drawer_id, replaced.note.kind.as_str())
+                })
+                .collect::<Vec<_>>();
+            if let Some(marker) = &entry.correction {
+                extra.push(format!(
+                    "      Correction: {} by {} (target changed since; shown as itself)",
+                    marker.note.kind.as_str(),
+                    marker.note.correction_id
+                ));
+            }
+            if let Some(correction_id) = &entry.replacement_missing {
+                extra.push(format!("      Replacement missing: {correction_id}"));
+            }
+            (&entry.result, extra)
+        })
+        .collect::<Vec<_>>();
+    let retracted = page
+        .retracted
+        .iter()
+        .map(|hit| {
+            format!(
+                "  retracted {} ({} / {}): {}",
+                hit.drawer_id,
+                hit.wing.as_str(),
+                hit.room.as_str(),
+                hit.note.reason
+            )
+        })
+        .collect::<Vec<_>>();
+    render_result_lines(query, &results, &retracted, wing, room)
+}
+
+fn render_result_lines(
+    query: &str,
+    results: &[(&SearchResult, Vec<String>)],
+    retracted: &[String],
+    wing: Option<&agentpalace_core::WingId>,
+    room: Option<&agentpalace_core::RoomId>,
+) -> String {
+    if results.is_empty() && retracted.is_empty() {
         return format!("\n  No results found for: \"{query}\"");
     }
 
@@ -615,7 +720,7 @@ pub fn render_search_results(
     lines.push("============================================================".to_owned());
     lines.push(String::new());
 
-    for (index, result) in results.iter().enumerate() {
+    for (index, (result, extra)) in results.iter().enumerate() {
         lines.push(format!(
             "  [{}] {} / {}",
             index + 1,
@@ -626,6 +731,7 @@ pub fn render_search_results(
         if let Some(drawer_id) = result.drawer_id.as_ref().map(|id| id.as_str()) {
             lines.push(format!("      ID:     {drawer_id}"));
         }
+        lines.extend(extra.iter().cloned());
         if let Some(filed_at) = result.filed_at {
             // Mined rows carry ingest time, which says nothing about authorship.
             let label = if result.ingest_mode.as_deref().is_some_and(is_mined_ingest_mode) {
@@ -650,6 +756,12 @@ pub fn render_search_results(
 
         lines.push(String::new());
         lines.push("  ────────────────────────────────────────────────────────".to_owned());
+    }
+
+    if !retracted.is_empty() {
+        lines.push(String::new());
+        lines.push("  Retracted matches (withdrawn by a correction; bodies not shown):".to_owned());
+        lines.extend(retracted.iter().cloned());
     }
 
     lines.push(String::new());

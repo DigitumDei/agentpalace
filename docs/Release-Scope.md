@@ -47,7 +47,7 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 - `balanced`
 - `low_cpu`
 
-### MCP tool surface (72 tools)
+### MCP tool surface (74 tools)
 
 - `agentpalace_wake_up`
 - `agentpalace_status`
@@ -70,6 +70,8 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 - `agentpalace_check_duplicate`
 - `agentpalace_add_drawer`
 - `agentpalace_delete_drawer`
+- `agentpalace_correct_drawer`
+- `agentpalace_get_drawer`
 - `agentpalace_diary_write`
 - `agentpalace_diary_read`
 - `agentpalace_diary_update`
@@ -156,6 +158,25 @@ Every `agentpalace_search` result, local or remote and legacy rows included, and
 written by add, diary write or mining, stores its provenance. `agentpalace_status` reports the
 palace's stable `palace_id`. Provenance describes where material came from; no field grants
 permission.
+
+`agentpalace_correct_drawer` (issue #156) marks authored or diary drawers `superseded`,
+`corrected` or `retracted` without erasing them; mined drawers cannot be corrected. Superseded
+and corrected file a replacement drawer in the first target's wing and room, exactly as
+`agentpalace_add_drawer` files one; `action: "withdraw"` undoes a correction. A target that is
+already corrected needs an `expected_heads` entry naming its head, and retries replay through an
+`operation_id` (derived from the request when omitted). `agentpalace_search` then shows a
+correction's current account in place of its targets (with `replaces` and, when it carries a
+replaced drawer's score, `similarity_source: "replaced"`), drops retracted matches into a
+`retracted` list without bodies, returns a drawer edited after correction as itself with
+`correction.target_changed: true`, and marks a hit whose replacement was deleted with
+`replacement_missing: true`. Swaps and drops can return fewer than `limit` results.
+`agentpalace_check_duplicate` and the add path's refusal attach a `correction` member to a
+corrected match. `agentpalace_get_drawer` reads one drawer by ID with its correction history,
+including corrected and retracted drawers. Wake-up reports `drawer_corrected` and
+`drawer_correction_withdrawn` events. In this release corrections are local only: a wing routed
+to write remotely (`remote` or `write: both`) is refused and nothing is stored, search swaps
+local hits only, and `agentpalace_get_drawer` reads the local palace. See
+[the design](design/156-correction-supersession.md) and [Provenance.md](Provenance.md).
 
 `agentpalace_diary_update` replaces a diary entry's body and/or summary in place,
 keeping its id; diary reads and wake-up order and window entries by their last update

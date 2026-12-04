@@ -2338,9 +2338,12 @@ where
 
     let wing_id = wing.as_deref().map(WingId::normalized).transpose().map_err(id_error)?;
     let room_id = room.as_deref().map(RoomId::new).transpose().map_err(id_error)?;
+    // Corrected drawers print as their current account with a `replaces <id> (<kind>)` line
+    // (issue #156); the swap is the same step MCP search runs.
     let rendered = runtime
-        .block_on(search.search_text(
+        .block_on(search.search_text_corrected(
             engine.drawer_store(),
+            engine.operational_store(),
             &SearchQuery {
                 text: query.to_owned(),
                 wing: wing_id,
@@ -4765,6 +4768,107 @@ mod tests {
         let output = run_cli(["search", "auth"], &context, stub_provider).unwrap();
         assert_eq!(output.exit_code, 1);
         assert!(output.stderr.contains("No palace found"));
+        fs::remove_dir_all(config_root).unwrap();
+    }
+
+    /// Issue #156: a corrected drawer prints as its current account, followed by one
+    /// `replaces <id> (<kind>)` line per matched drawer it stands for.
+    #[test]
+    fn search_prints_the_current_account_with_a_replaces_line() {
+        use agentpalace_core::{DrawerId, DrawerRecord};
+        use agentpalace_storage::{
+            BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionKind,
+            DuplicateStrategy, IngestCommitRequest, NewCorrection, ProposedReplacement,
+        };
+        use time::OffsetDateTime;
+
+        let config_root = temp_config_root("correction-search");
+        fs::create_dir_all(&config_root).unwrap();
+        let context = CliContext::for_tests(config_root.clone());
+        let palace = config_root.join("palace");
+        let dimensions = EmbeddingProfile::Balanced.metadata().dimensions;
+        let record = |id: &str, content: &str| DrawerRecord {
+            id: DrawerId::new(id).unwrap(),
+            wing: WingId::new("wing_notes").unwrap(),
+            room: RoomId::new("planning").unwrap(),
+            hall: None,
+            date: None,
+            source_file: String::new(),
+            chunk_index: 0,
+            ingest_mode: "mcp".to_owned(),
+            extract_mode: None,
+            added_by: "tester".to_owned(),
+            filed_at: OffsetDateTime::now_utc(),
+            importance: None,
+            emotional_weight: None,
+            weight: None,
+            content: content.to_owned(),
+            content_hash: agentpalace_core::hash_text(content),
+            embedding: stub_vector(content, dimensions),
+            locator: None,
+            view_metadata: None,
+            provenance: None,
+        };
+        let ingest = |drawer: &DrawerRecord| IngestCommitRequest {
+            ingest_kind: "mcp_write".to_owned(),
+            source_key: format!("mcp:{}", drawer.id),
+            source_file: String::new(),
+            content_hash: drawer.content_hash.clone(),
+            drawers: vec![drawer.clone()],
+            duplicate_strategy: DuplicateStrategy::Error,
+        };
+        let target = record("drawer_old_roadmap", "The roadmap ships in March.");
+        let replacement = record("drawer_new_roadmap", "The roadmap now ships in May.");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let engine = StorageEngine::open(&palace, EmbeddingProfile::Balanced).await.unwrap();
+            engine.commit_ingest(ingest(&target)).await.unwrap();
+            let request = NewCorrection {
+                kind: CorrectionKind::Superseded,
+                wing: target.wing.clone(),
+                targets: vec![target.id.clone()],
+                expected_heads: std::collections::BTreeMap::new(),
+                replacement: Some(ProposedReplacement {
+                    drawer_id: replacement.id.clone(),
+                    room: replacement.room.clone(),
+                    content_hash: replacement.content_hash.clone(),
+                }),
+                reason: "the date moved".to_owned(),
+                valid_to: None,
+                actor: CorrectionActor {
+                    owner: agentpalace_core::OwnerIdentity::Local,
+                    agent: None,
+                    credential: None,
+                },
+                operation_id: "cli-test".to_owned(),
+            };
+            let BeginCorrection::Fresh(pending) = engine.begin_correction(&request).await.unwrap()
+            else {
+                panic!("expected a fresh correction");
+            };
+            let CompleteCorrection::Committed(_) = engine
+                .complete_correction(&pending.correction_id, Some(ingest(&replacement)))
+                .await
+                .unwrap()
+            else {
+                panic!("expected a committed correction");
+            };
+        });
+
+        let output = run_cli(["search", "roadmap"], &context, stub_provider).unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        assert!(output.stdout.contains("ID:     drawer_new_roadmap"), "{}", output.stdout);
+        assert!(
+            output.stdout.contains("      replaces drawer_old_roadmap (superseded)"),
+            "{}",
+            output.stdout
+        );
+        assert!(output.stdout.contains("The roadmap now ships in May."), "{}", output.stdout);
+        assert!(
+            !output.stdout.contains("ID:     drawer_old_roadmap"),
+            "the corrected drawer is not printed as a result: {}",
+            output.stdout
+        );
         fs::remove_dir_all(config_root).unwrap();
     }
 

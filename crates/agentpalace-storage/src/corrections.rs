@@ -1039,6 +1039,7 @@ impl StorageEngine {
             "room": target.room.as_str(),
             "correction_id": withdrawal_id,
             "withdraws": target.correction_id,
+            "kind": target.kind.map(CorrectionKind::as_str),
             "targets": target.targets.iter().map(|t| t.target_id.as_str()).collect::<Vec<_>>(),
             "replacement": target.replacement_id.as_ref().map(DrawerId::as_str),
         });
@@ -1769,6 +1770,45 @@ fn validate_new_withdrawal(
     validate_reason(reason)?;
     validate_operation_id(&request.operation_id)?;
     validate_actor(&request.actor)
+}
+
+/// Prefix of an `operation_id` derived by [`derived_correction_operation_id`] or
+/// [`derived_withdrawal_operation_id`]. Callers that accept operation IDs from clients refuse
+/// ones that start with it, so a derived ID never collides with a caller-supplied one.
+pub const DERIVED_OPERATION_ID_PREFIX: &str = "derived:";
+
+/// A deterministic `operation_id` for a correction request whose caller supplied none:
+/// [`DERIVED_OPERATION_ID_PREFIX`] followed by the hash storage keeps as the record's
+/// `request_hash` (kind, wing, targets, expected heads, trimmed reason, `valid_to`, and the
+/// replacement's room and content hash; not the replacement's drawer ID, nor
+/// `request.operation_id`). An identical retry therefore derives the same ID and resumes or
+/// replays the earlier attempt instead of filing a second replacement.
+pub fn derived_correction_operation_id(request: &NewCorrection) -> Result<String> {
+    let reason = request.reason.trim();
+    Ok(format!("{DERIVED_OPERATION_ID_PREFIX}{}", correction_request_hash(request, reason)?))
+}
+
+/// A deterministic `operation_id` for a withdrawal request whose caller supplied none; see
+/// [`derived_correction_operation_id`]. Hashes the correction ID, wing and trimmed reason.
+pub fn derived_withdrawal_operation_id(request: &NewWithdrawal) -> Result<String> {
+    let reason = request.reason.trim();
+    Ok(format!("{DERIVED_OPERATION_ID_PREFIX}{}", withdrawal_request_hash(request, reason)?))
+}
+
+impl StorageEngine {
+    /// The row stored under `(actor's idempotency scope, operation_id)`, pending or committed.
+    ///
+    /// This is the idempotency lookup [`Self::begin_correction`] runs, exposed so a caller can
+    /// learn, before it begins, whether a retry will resume a pending record (and so which
+    /// replacement ID that record pinned). Every other read ignores pending rows.
+    pub fn correction_by_operation(
+        &self,
+        actor: &CorrectionActor,
+        operation_id: &str,
+    ) -> Result<Option<CorrectionRecord>> {
+        let connection = self.operational_store().open_connection()?;
+        record_by_operation(&connection, &correction_idempotency_scope(actor), operation_id)
+    }
 }
 
 /// Hash of what a retry must repeat. Not the replacement's drawer ID: a retry builds a new one.
@@ -2865,6 +2905,7 @@ mod tests {
         assert_eq!(details["room"], ROOM);
         assert_eq!(details["correction_id"], w2.correction_id.as_str());
         assert_eq!(details["withdraws"], second.correction_id.as_str());
+        assert_eq!(details["kind"], "corrected");
         assert_eq!(details["targets"], serde_json::json!(["a"]));
         assert_eq!(details["replacement"], "c");
     }
@@ -3119,5 +3160,47 @@ mod tests {
             0
         );
         assert!(store(&engine).get_correction(&record.correction_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn derived_operation_ids_ignore_the_proposed_replacement_id_and_the_caller_key() {
+        let b = drawer("b", WING, "mcp");
+        let mut other = drawer("other-id", WING, "mcp");
+        other.content_hash = b.content_hash.clone();
+        let first = request(CorrectionKind::Corrected, &["a"], Some(&b), "one");
+        let retry = request(CorrectionKind::Corrected, &["a"], Some(&other), "two");
+        let derived = derived_correction_operation_id(&first).unwrap();
+        assert!(derived.starts_with(DERIVED_OPERATION_ID_PREFIX));
+        assert!(derived.len() <= MAX_CORRECTION_OPERATION_ID_BYTES);
+        assert_eq!(derived, derived_correction_operation_id(&retry).unwrap());
+        let mut changed = first.clone();
+        changed.reason = "another reason".to_owned();
+        assert_ne!(derived, derived_correction_operation_id(&changed).unwrap());
+        // Trimming is applied as storage applies it.
+        let mut padded = first.clone();
+        padded.reason = format!("  {}  ", first.reason);
+        assert_eq!(derived, derived_correction_operation_id(&padded).unwrap());
+
+        let w = derived_withdrawal_operation_id(&withdrawal("corr_x", "a")).unwrap();
+        assert_eq!(w, derived_withdrawal_operation_id(&withdrawal("corr_x", "b")).unwrap());
+        assert_ne!(w, derived_withdrawal_operation_id(&withdrawal("corr_y", "a")).unwrap());
+    }
+
+    #[tokio::test]
+    async fn correction_by_operation_sees_pending_and_committed_rows() {
+        let (_dir, engine) = open().await;
+        file(&engine, "a").await;
+        let b = drawer("b", WING, "mcp");
+        let request = request(CorrectionKind::Corrected, &["a"], Some(&b), "op");
+        assert!(engine.correction_by_operation(&request.actor, "op").unwrap().is_none());
+        let pending = begin_fresh(&engine, &request).await;
+        let found = engine.correction_by_operation(&request.actor, "op").unwrap().unwrap();
+        assert_eq!(found.state, CorrectionState::Pending);
+        assert_eq!(found.replacement_id, pending.replacement_id);
+        // Another actor's scope does not see it.
+        assert!(engine.correction_by_operation(&actor_named("someone"), "op").unwrap().is_none());
+        complete(&engine, &pending, Some(&b)).await;
+        let found = engine.correction_by_operation(&request.actor, "op").unwrap().unwrap();
+        assert_eq!(found.state, CorrectionState::Committed);
     }
 }
