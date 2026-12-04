@@ -48,7 +48,7 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 - `balanced`
 - `low_cpu`
 
-### MCP tool surface (72 tools)
+### MCP tool surface (74 tools)
 
 - `agentpalace_wake_up`
 - `agentpalace_status`
@@ -71,6 +71,8 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 - `agentpalace_check_duplicate`
 - `agentpalace_add_drawer`
 - `agentpalace_delete_drawer`
+- `agentpalace_correct_drawer`
+- `agentpalace_get_drawer`
 - `agentpalace_diary_write`
 - `agentpalace_diary_read`
 - `agentpalace_diary_update`
@@ -149,7 +151,8 @@ Every `agentpalace_search` result, local or remote and legacy rows included, and
 - `filed`: time, mode, owner status (`authenticated`, `local` or `unknown`), the
   credential and the caller-asserted agent, kept apart;
 - `source`: file, author, references, date, staleness;
-- `upstream`: a remote's own object, kept verbatim.
+- `upstream`: a remote's own object, kept verbatim unless it was translated without loss, when
+  it is `null` (issue #213).
 
 `agentpalace_add_drawer` accepts optional `source_author` and `source_refs` (at most 256 bytes;
 128 refs of at most 2048 bytes each). A remote or `write: both` target must advertise
@@ -158,9 +161,39 @@ written by add, diary write or mining, stores its provenance. `agentpalace_statu
 palace's stable `palace_id`. Provenance describes where material came from; no field grants
 permission.
 
+`agentpalace_correct_drawer` (issue #156) marks authored or diary drawers `superseded`,
+`corrected` or `retracted` without erasing them; mined drawers cannot be corrected. Superseded
+and corrected file a replacement drawer in the first target's wing and room, exactly as
+`agentpalace_add_drawer` files one; `action: "withdraw"` undoes a correction. A target that is
+already corrected needs an `expected_heads` entry naming its head, and retries replay through an
+`operation_id` (derived from the request when omitted). `agentpalace_search` then shows a
+correction's current account in place of its targets (with `replaces` and, when it carries a
+replaced drawer's score, `similarity_source: "replaced"`), drops retracted matches into a
+`retracted` list without bodies, returns a drawer edited after correction as itself with
+`correction.target_changed: true`, and marks a hit whose replacement was deleted with
+`replacement_missing: true`. Swaps and drops can return fewer than `limit` results.
+`agentpalace_check_duplicate` and the add path's refusal attach a `correction` member to a
+corrected match. `agentpalace_get_drawer` reads one drawer by ID with its correction history,
+including corrected and retracted drawers. Wake-up reports `drawer_corrected` and
+`drawer_correction_withdrawn` events. In this release corrections are local only: a wing routed
+to write remotely (`remote` or `write: both`) is refused and nothing is stored, search swaps
+local hits only, and `agentpalace_get_drawer` reads the local palace. See
+[the design](design/156-correction-supersession.md) and [Provenance.md](Provenance.md).
+
 `agentpalace_diary_update` replaces a diary entry's body and/or summary in place,
 keeping its id; diary reads and wake-up order and window entries by their last update
 (`last_updated_at`). Diary tools remain local-only.
+
+`agentpalace_wake_up` returns a bounded briefing (issue #146). The whole response targets
+`budget_bytes` (default 16384, clamped to 4096–262144) and reports what it kept and dropped in a
+top-level `budget` object. The diary keeps the newest `max(diary_max, diary_limit)` entries
+(`diary_max` default 20, at most 100); `diary_limit` stays a minimum. Dropped entries are
+listed by count with a `retrieve` tool call. To support that call, `agentpalace_diary_read`
+accepts an inclusive `until` bound and `agentpalace_status` accepts `failure_limit` (default 10,
+at most 100). **Compatibility:** existing arguments and response members keep their meaning.
+The default response is now bounded, so a busy day no longer returns every diary entry in the
+window; pass larger `budget_bytes` and `diary_max` to get more. Policy and measurements:
+[Operator guide](Operator-Standard.md#wake-up-response-budget).
 
 The five self-continuity tools are local-only. `agentpalace_wake_up` compiles the MCP-bound or
 palace-default lineage into an identity packet; model-facing calls cannot select or override it.
@@ -288,7 +321,7 @@ second comparison problem against their neighbours.
 | | Before | After |
 |---|---|---|
 | Remote result `origin` in combined `agentpalace_search` | bare remote name, e.g. `"demo"` | `"remote:demo"`, the spelling the change feed and wake-up already used |
-| Remote result `provenance` | the hub's redacted `ProvenanceResponse`, passed through; absent on legacy rows and on every local result | provenance format 1 on every result; the hub's own object (old or new shape) is kept verbatim under `provenance.upstream` |
+| Remote result `provenance` | the hub's redacted `ProvenanceResponse`, passed through; absent on legacy rows and on every local result | provenance format 1 on every result; the hub's own object (old or new shape) is kept verbatim under `provenance.upstream`, except a current hub's one-hop object translated without loss, where `upstream` is `null` (#213) |
 | `POST /v1/drawers/search` `provenance` (HTTP) | redacted `ProvenanceResponse`, when the row had one | provenance format 1 on every result, from the server's point of view |
 
 The `"local"` origin value is unchanged. **Migrating:** compare remote origins against

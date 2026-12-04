@@ -165,7 +165,9 @@ pub struct RecordProvenance {
     #[serde(default)]
     pub invalidated_by: Option<ProvenanceResponseEvent>,
     /// The provenance object exactly as the holding palace reported it, when the
-    /// record crossed a hop; otherwise `null`.
+    /// record crossed a hop and that object says something this one does not;
+    /// otherwise `null`. A remote's format-1 object that was translated without
+    /// loss (one hop, see [`RecordProvenance::from_remote`]) is not repeated here.
     #[serde(default)]
     pub upstream: Option<Value>,
     /// `true` when `upstream` nesting was cut at [`MAX_UPSTREAM_DEPTH`].
@@ -346,6 +348,14 @@ impl RecordProvenance {
     /// the first-filing palace ID; `unknown` stays unknown. Anything else (an
     /// older server's response, or nothing) yields `federated` with unknown
     /// palace and record IDs, plus whatever attribution the old shape carries.
+    ///
+    /// `upstream` is left `null` when the remote's format-1 object was translated
+    /// without loss (issue #213): it parsed and re-serializes to the same value,
+    /// it has no `upstream` of its own and is not truncated, the remote holds it
+    /// locally under the palace ID this reader reports, and its content origin is
+    /// `local` on that palace or `unknown`. Everything the remote said is then in
+    /// the translated object. A remote `federated` origin, a multi-hop chain, an
+    /// unrecognised member and an older server's shape all keep `upstream`.
     pub fn from_remote(
         remote_name: &str,
         remote_palace_id: Option<&str>,
@@ -368,6 +378,11 @@ impl RecordProvenance {
             .filter(|value| value.get("format").and_then(Value::as_u64) == Some(1))
             .and_then(|value| serde_json::from_value::<RecordProvenance>(value.clone()).ok());
         if let Some(remote) = parsed {
+            let lossless = reported.is_some_and(|value| {
+                translated_without_loss(value, &remote, remote_palace_id, remote_drawer_id)
+            });
+            let (upstream, truncated) =
+                if lossless { (None, false) } else { (upstream, truncated) };
             let content_origin = match remote.content_origin.kind {
                 ContentOriginKind::Local => ContentOrigin {
                     kind: ContentOriginKind::Federated,
@@ -481,6 +496,67 @@ impl RecordProvenance {
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
+}
+
+/// `value` without the top-level members that a format-1 object may leave out
+/// (`#[serde(default)]` on [`RecordProvenance`]) when they hold their default.
+/// For the lossless check, an absent member and its default compare equal; any
+/// other difference, nested nulls included, counts as loss.
+fn without_defaulted_members(value: &Value) -> Value {
+    let mut value = value.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.retain(|key, member| {
+            let defaulted = match key.as_str() {
+                "history" => member.as_array().is_some_and(Vec::is_empty),
+                "truncated" => *member == Value::Bool(false),
+                "deleted_by" | "invalidated_by" | "upstream" => member.is_null(),
+                _ => false,
+            };
+            !defaulted
+        });
+    }
+    value
+}
+
+/// Whether translating the remote's format-1 object `reported` (parsed as
+/// `remote`) into the reader's view keeps everything it said, so repeating it
+/// as `upstream` adds nothing. See [`RecordProvenance::from_remote`].
+fn translated_without_loss(
+    reported: &Value,
+    remote: &RecordProvenance,
+    remote_palace_id: Option<&str>,
+    remote_drawer_id: &str,
+) -> bool {
+    // One hop only: a chain, or a cut one, is the only copy of the earlier hops.
+    if remote.upstream.is_some() || remote.truncated {
+        return false;
+    }
+    // The remote must hold it itself, under the palace ID this reader reports.
+    let held = &remote.held_by;
+    if held.origin != LOCAL_ORIGIN
+        || held.palace_id.as_deref().is_some_and(|id| Some(id) != remote_palace_id)
+    {
+        return false;
+    }
+    let origin = &remote.content_origin;
+    let origin_kept = match origin.kind {
+        // The translation writes the remote's drawer ID as `record_id`; without
+        // one the result would read like an older remote's.
+        ContentOriginKind::Local => {
+            origin.record_id.is_none()
+                && origin.via.is_none()
+                && !remote_drawer_id.is_empty()
+                && origin.palace_id.as_deref().is_none_or(|id| Some(id) == remote_palace_id)
+        }
+        ContentOriginKind::Unknown => {
+            origin.palace_id.is_none() && origin.record_id.is_none() && origin.via.is_none()
+        }
+        // The remote's own `via` exists only in its object.
+        ContentOriginKind::Federated => false,
+    };
+    // Parsing dropped nothing: a member this build does not know keeps `upstream`.
+    origin_kept
+        && without_defaulted_members(&remote.to_value()) == without_defaulted_members(reported)
 }
 
 /// Depth of the `upstream` chain under `value` (0 when it has none).
@@ -718,12 +794,170 @@ mod tests {
         assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-c"));
         assert_eq!(result.content_origin.record_id.as_deref(), Some("drawer_c"));
         assert_eq!(result.content_origin.via.as_deref(), Some("remote:beta"));
-        assert_eq!(result.upstream.as_ref(), Some(&reported));
+        // One hop, translated without loss (#213): the remote's object is not repeated.
+        assert_eq!(result.upstream, None);
         assert_eq!(result.source.refs.len(), 1);
         assert_eq!(
             result.source.author.as_ref().map(ToString::to_string),
             Some("Ada Author".to_owned())
         );
+    }
+
+    fn translate(remote_palace_id: Option<&str>, reported: &Value) -> RecordProvenance {
+        RecordProvenance::from_remote(
+            "beta",
+            remote_palace_id,
+            "drawer_c",
+            Some(reported),
+            &RemoteRowFacts::default(),
+        )
+    }
+
+    #[test]
+    fn lossless_one_hop_drops_only_upstream() {
+        let reported = hub_result(vec!["https://example.com/doc"]);
+        let result = translate(Some("palace-c"), &reported).to_value();
+        // Before #213 the result was exactly this with `upstream` = `reported`.
+        let mut expected = reported.clone();
+        expected["held_by"] = json!({"origin": "remote:beta", "palace_id": "palace-c"});
+        expected["content_origin"] = json!({
+            "kind": "federated", "palace_id": "palace-c",
+            "record_id": "drawer_c", "via": "remote:beta"
+        });
+        expected["upstream"] = Value::Null;
+        assert_eq!(result, expected);
+        assert!(result.as_object().is_some_and(|object| object.contains_key("upstream")));
+        assert!(!result.as_object().is_some_and(|object| object.contains_key("truncated")));
+    }
+
+    #[test]
+    fn lossless_one_hop_with_the_remote_palace_id_unknown() {
+        let mut reported = hub_result(vec![]);
+        reported["held_by"]["palace_id"] = Value::Null;
+        reported["content_origin"]["palace_id"] = Value::Null;
+        // Neither side knows the remote's palace ID.
+        let result = translate(None, &reported);
+        assert_eq!(result.upstream, None);
+        assert_eq!(result.held_by.palace_id, None);
+        assert_eq!(result.content_origin.palace_id, None);
+        assert_eq!(result.content_origin.record_id.as_deref(), Some("drawer_c"));
+        // The remote left its own ID out, but the reader knows it from /v1/info.
+        let result = translate(Some("palace-c"), &reported);
+        assert_eq!(result.upstream, None);
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-c"));
+    }
+
+    #[test]
+    fn lossless_one_hop_with_an_unknown_remote_origin() {
+        let mut at_c = RecordProvenance::for_local_record(&record("claude", "mcp", None), false);
+        at_c.apply_local_palace_id("palace-c");
+        let reported = at_c.to_value();
+        let result = translate(Some("palace-c"), &reported);
+        assert_eq!(result.upstream, None);
+        assert_eq!(
+            result.content_origin,
+            ContentOrigin {
+                kind: ContentOriginKind::Unknown,
+                palace_id: None,
+                record_id: None,
+                via: Some("remote:beta".to_owned()),
+            }
+        );
+        assert_eq!(result.filed, at_c.filed);
+    }
+
+    #[test]
+    fn absent_defaulted_members_still_compare_lossless() {
+        // An object this code produced, with every `#[serde(default)]` member
+        // left out or written as its default, and an attributed history event.
+        let mut reported = hub_result(vec![]);
+        let event = serde_json::to_value(ProvenanceResponseEvent::from(
+            &ProvenanceHistoryEntry::new(
+                ProvenanceAction::Modified,
+                OwnerIdentity::Local,
+                RecordingTime::try_from(datetime!(2026-11-28 10:00 UTC)).expect("time"),
+            )
+            .with_agent(AgentAttribution::caller_asserted("claude").expect("agent")),
+        ))
+        .expect("event");
+        reported["history"] = json!([event]);
+        let produced = translate(Some("palace-c"), &reported);
+        assert_eq!(produced.upstream, None, "a round-tripped event is not loss");
+        assert_eq!(produced.history.len(), 1);
+
+        let mut sparse = hub_result(vec![]);
+        if let Some(object) = sparse.as_object_mut() {
+            for key in ["history", "deleted_by", "invalidated_by", "upstream"] {
+                object.remove(key);
+            }
+            object.insert("truncated".to_owned(), Value::Bool(false));
+        }
+        assert_eq!(translate(Some("palace-c"), &sparse).upstream, None);
+
+        // A nested null left out is a difference the check does not paper over.
+        let mut nested = hub_result(vec![]);
+        if let Some(source) = nested["source"].as_object_mut() {
+            source.remove("date");
+        }
+        assert_eq!(translate(Some("palace-c"), &nested).upstream.as_ref(), Some(&nested));
+    }
+
+    #[test]
+    fn remote_federated_origin_keeps_upstream() {
+        let mut reported = hub_result(vec![]);
+        reported["content_origin"] = json!({
+            "kind": "federated", "palace_id": "palace-z",
+            "record_id": "drawer_z", "via": "remote:z-at-c"
+        });
+        let result = translate(Some("palace-c"), &reported);
+        assert_eq!(result.upstream.as_ref(), Some(&reported));
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-z"));
+        assert_eq!(result.content_origin.record_id.as_deref(), Some("drawer_z"));
+    }
+
+    #[test]
+    fn unrecognised_member_keeps_upstream() {
+        let mut top = hub_result(vec![]);
+        top["evidence"] = json!({"status": "checked"});
+        assert_eq!(translate(Some("palace-c"), &top).upstream.as_ref(), Some(&top));
+
+        let mut nested = hub_result(vec![]);
+        nested["filed"]["signature"] = json!("abc");
+        assert_eq!(translate(Some("palace-c"), &nested).upstream.as_ref(), Some(&nested));
+    }
+
+    #[test]
+    fn differing_holding_palace_id_keeps_upstream() {
+        let reported = hub_result(vec![]);
+        // The remote names itself palace-c; this reader was told another ID.
+        assert_eq!(translate(Some("palace-x"), &reported).upstream.as_ref(), Some(&reported));
+        // ...or none at all.
+        assert_eq!(translate(None, &reported).upstream.as_ref(), Some(&reported));
+
+        // A local content origin on a palace other than the holding one.
+        let mut moved = hub_result(vec![]);
+        moved["content_origin"]["palace_id"] = json!("palace-old");
+        assert_eq!(translate(Some("palace-c"), &moved).upstream.as_ref(), Some(&moved));
+
+        // A remote that does not hold the copy itself.
+        let mut relayed = hub_result(vec![]);
+        relayed["held_by"]["origin"] = json!("remote:other");
+        assert_eq!(translate(Some("palace-c"), &relayed).upstream.as_ref(), Some(&relayed));
+    }
+
+    #[test]
+    fn missing_remote_drawer_id_keeps_upstream() {
+        // Without a record ID the result would read like an older remote's.
+        let reported = hub_result(vec![]);
+        let result = RecordProvenance::from_remote(
+            "beta",
+            Some("palace-c"),
+            "",
+            Some(&reported),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(result.content_origin.record_id, None);
+        assert_eq!(result.upstream.as_ref(), Some(&reported));
     }
 
     #[test]
@@ -738,6 +972,9 @@ mod tests {
             &RemoteRowFacts::default(),
         )
         .to_value();
+        // B's hop from C was lossless, so B reports no upstream of its own...
+        assert_eq!(at_b["upstream"], Value::Null);
+        assert_eq!(at_b["held_by"], json!({"origin": "remote:c-at-b", "palace_id": "palace-c"}));
         let at_a = RecordProvenance::from_remote(
             "b-at-a",
             Some("palace-b"),
@@ -748,8 +985,49 @@ mod tests {
         assert_eq!(at_a.content_origin.palace_id.as_deref(), Some("palace-c"));
         assert_eq!(at_a.content_origin.record_id.as_deref(), Some("drawer_c"));
         assert_eq!(at_a.content_origin.via.as_deref(), Some("remote:b-at-a"));
+        // ...but A keeps B's object: B's `via` exists only there, and it says
+        // everything C reported.
         assert_eq!(at_a.upstream.as_ref(), Some(&at_b));
-        assert_eq!(at_a.upstream.as_ref().and_then(|u| u.get("upstream")), Some(&at_c));
+        assert_eq!(at_a.upstream.as_ref().and_then(|u| u.get("upstream")), Some(&Value::Null));
+    }
+
+    #[test]
+    fn three_hops_keep_the_chain() {
+        // C files it; B reads from C; A from B; D from A.
+        let at_c = hub_result(vec![]);
+        let at_b = translate(Some("palace-c"), &at_c).to_value();
+        let at_a = RecordProvenance::from_remote(
+            "b-at-a",
+            Some("palace-b"),
+            "drawer_b",
+            Some(&at_b),
+            &RemoteRowFacts::default(),
+        )
+        .to_value();
+        let at_d = RecordProvenance::from_remote(
+            "a-at-d",
+            Some("palace-a"),
+            "drawer_a",
+            Some(&at_a),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(at_d.held_by.palace_id.as_deref(), Some("palace-a"));
+        assert_eq!(at_d.content_origin.palace_id.as_deref(), Some("palace-c"));
+        assert_eq!(at_d.content_origin.record_id.as_deref(), Some("drawer_c"));
+        assert_eq!(at_d.content_origin.via.as_deref(), Some("remote:a-at-d"));
+        assert_eq!(at_d.upstream.as_ref(), Some(&at_a));
+        let from_a = at_d.upstream.as_ref().and_then(|u| u.get("upstream"));
+        assert_eq!(from_a, Some(&at_b));
+        assert_eq!(from_a.and_then(|u| u.get("upstream")), Some(&Value::Null));
+        assert!(!at_d.truncated);
+    }
+
+    #[test]
+    fn truncated_remote_object_keeps_upstream() {
+        let mut reported = hub_result(vec![]);
+        reported["truncated"] = Value::Bool(true);
+        let result = translate(Some("palace-c"), &reported);
+        assert_eq!(result.upstream.as_ref(), Some(&reported));
     }
 
     #[test]
@@ -816,6 +1094,44 @@ mod tests {
             current = next;
         }
         assert!(found_truncated || value.get("truncated") == Some(&Value::Bool(true)));
+    }
+
+    const PALACE_C: &str = "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f";
+
+    /// A representative locally held result: local owner, caller-asserted
+    /// agent, a full source path and a real-length palace ID.
+    fn representative_local() -> Value {
+        let provenance = stored(
+            OwnerIdentity::Local,
+            StorageOrigin::local(PALACE_C).expect("origin"),
+            |entry| entry.with_agent(AgentAttribution::caller_asserted("claude").expect("agent")),
+        );
+        let mut row = record("claude", "mcp", Some(provenance));
+        row.source_file = "/home/user/projects/notes/meeting-2026-11-27.md".to_owned();
+        let mut result = RecordProvenance::for_local_record(&row, false);
+        result.apply_local_palace_id(PALACE_C);
+        result.to_value()
+    }
+
+    fn compact_len(value: &Value) -> usize {
+        serde_json::to_string(value).expect("serialize").len()
+    }
+
+    #[test]
+    fn one_hop_remote_object_is_not_much_larger_than_a_local_one() {
+        let local = representative_local();
+        let remote = RecordProvenance::from_remote(
+            "beta",
+            Some(PALACE_C),
+            "drawer_0123456789abcdef",
+            Some(&local),
+            &RemoteRowFacts::default(),
+        )
+        .to_value();
+        let (local_len, remote_len) = (compact_len(&local), compact_len(&remote));
+        eprintln!("provenance bytes: local {local_len}, one-hop remote {remote_len}");
+        // The translated content origin adds a record ID and `via`; nothing is repeated.
+        assert!(remote_len <= local_len + 64, "local {local_len}, remote {remote_len}");
     }
 
     #[test]

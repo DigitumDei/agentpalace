@@ -28,11 +28,12 @@ pub use corrections::{
     BeginCorrection, CORRECTABLE_INGEST_MODES, CompleteCorrection, CorrectionAction,
     CorrectionActor, CorrectionChain, CorrectionChainEnd, CorrectionHead, CorrectionHistory,
     CorrectionKind, CorrectionLink, CorrectionRecord, CorrectionRejection, CorrectionState,
-    CorrectionTarget, DrawerCorrectionStore, EVENT_DRAWER_CORRECTED,
+    CorrectionTarget, DERIVED_OPERATION_ID_PREFIX, DrawerCorrectionStore, EVENT_DRAWER_CORRECTED,
     EVENT_DRAWER_CORRECTION_WITHDRAWN, HeadMismatch, MAX_CORRECTION_CHAIN_STEPS,
     MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES, MAX_CORRECTION_TARGETS,
     NewCorrection, NewWithdrawal, NotCorrectableTarget, ProposedReplacement, TargetWing,
-    WithdrawCorrection, correction_idempotency_scope,
+    WithdrawCorrection, correction_idempotency_scope, derived_correction_operation_id,
+    derived_withdrawal_operation_id,
 };
 pub use delegation::{
     Checkpoint, CheckpointType, DelegationStore, NewCheckpoint, NewSpan, Span, SpanStatus,

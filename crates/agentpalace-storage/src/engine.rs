@@ -11,7 +11,7 @@ use std::time::Instant;
 use tracing::{info, warn};
 
 use crate::error::{Result, StorageError};
-use crate::lance::LanceDrawerStore;
+use crate::lance::{LanceDrawerStore, PutDrawersError};
 use crate::maintenance::{
     MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceRunSummary,
     MaintenanceSettings, MaintenanceSkipReason, MaintenanceTier, MaintenanceTierResult,
@@ -185,34 +185,142 @@ impl StorageEngine {
 
         self.signal_activity();
         let write_result =
-            self.drawer_store.put_drawers(&request.drawers, request.duplicate_strategy).await;
+            self.drawer_store.put_drawers_staged(&request.drawers, request.duplicate_strategy).await;
 
-        match write_result {
-            Ok(()) => {
-                self.operational_store.mark_run_committed(
-                    run.id,
-                    &request.source_key,
-                    &request.source_file,
-                    &request.content_hash,
-                    request.drawers.len(),
-                    OffsetDateTime::now_utc(),
-                )?;
-                Ok(run.id)
+        // A write error never leaves the run pending, and a failed run's drawers are never
+        // pruned (only stale pending runs and stale failed diary runs are). Two reasons:
+        // - A failure before the add (embedding dimensions, the existing-ID lookup,
+        //   duplicate IDs, building the record batch) wrote nothing. A duplicate-ID failure
+        //   names a drawer that already existed, possibly a legacy or imported drawer that
+        //   no committed run lists; pruning by this run would delete it.
+        // - A row left by a failed add is visible to the MCP and server add paths' duplicate
+        //   search, which reads LanceDB and does not look at run state. A retry is refused as a duplicate of that row and
+        //   the caller concludes the content is stored; pruning the row later would lose it.
+        let failure = match write_result {
+            Ok(()) => None,
+            Err(PutDrawersError { error, may_have_written }) => {
+                if may_have_written
+                    && request.duplicate_strategy == DuplicateStrategy::Error
+                    && self.failed_add_wrote_every_row(run.id, &request.drawers, &error).await
+                {
+                    None
+                } else {
+                    Some(error)
+                }
             }
-            Err(error) => {
-                self.operational_store.mark_run_failed(
-                    run.id,
-                    &error.to_string(),
-                    OffsetDateTime::now_utc(),
-                )?;
-                Err(error)
+        };
+
+        if let Some(error) = failure {
+            self.operational_store.mark_run_failed(
+                run.id,
+                &error.to_string(),
+                OffsetDateTime::now_utc(),
+            )?;
+            return Err(error);
+        }
+        self.operational_store.mark_run_committed(
+            run.id,
+            &request.source_key,
+            &request.source_file,
+            &request.content_hash,
+            request.drawers.len(),
+            OffsetDateTime::now_utc(),
+        )?;
+        Ok(run.id)
+    }
+
+    /// After the LanceDB `add` reported `error` under [`DuplicateStrategy::Error`], decide
+    /// whether it wrote every row anyway: every requested ID must be stored, and every row
+    /// stored under those IDs must match the requested drawer ([`same_written_row`]). ID
+    /// presence alone is not enough, because a writer racing between `put_drawers`' duplicate
+    /// check and the add can store a different drawer under the same ID.
+    /// Used by both `commit_ingest` and `commit_diary_ingest`.
+    /// Returns `false` (the run is marked failed) when rows are missing, do not match, or
+    /// cannot be read; rows already stored are logged and left in place, never pruned.
+    async fn failed_add_wrote_every_row(
+        &self,
+        run_id: i64,
+        drawers: &[DrawerRecord],
+        error: &StorageError,
+    ) -> bool {
+        let ids = drawers.iter().map(|drawer| drawer.id.clone()).collect::<Vec<_>>();
+        let filter = DrawerFilter { ids, include_all_views: true, ..DrawerFilter::default() };
+        match self.drawer_store.list_drawers(&filter).await {
+            Ok(stored) => {
+                // A row only counts as this call's if it is the row this call tried to write:
+                // a writer racing between the duplicate check and the add can have stored a
+                // different drawer under the same ID.
+                let mismatched = stored
+                    .iter()
+                    .filter(|row| {
+                        !drawers.iter().any(|wanted| wanted.id == row.id && same_written_row(wanted, row))
+                    })
+                    .map(|row| row.id.as_str().to_owned())
+                    .collect::<BTreeSet<_>>();
+                let missing = drawers
+                    .iter()
+                    .filter(|wanted| !stored.iter().any(|row| row.id == wanted.id))
+                    .count();
+                if mismatched.is_empty() && missing == 0 {
+                    warn!(
+                        run_id,
+                        error = %error,
+                        "drawer add reported an error but wrote every row; committing its ingest run"
+                    );
+                    return true;
+                }
+                if !mismatched.is_empty() {
+                    warn!(
+                        run_id,
+                        error = %error,
+                        mismatched = ?mismatched,
+                        "drawer add failed and rows under its IDs are not the requested drawers; marking its ingest run failed and leaving those rows in place"
+                    );
+                } else if missing < drawers.len() {
+                    let mut found =
+                        stored.iter().map(|row| row.id.as_str().to_owned()).collect::<Vec<_>>();
+                    found.sort();
+                    found.dedup();
+                    warn!(
+                        run_id,
+                        error = %error,
+                        found = ?found,
+                        "drawer add failed after writing some rows; marking its ingest run failed and leaving those rows in place"
+                    );
+                }
+                false
+            }
+            Err(lookup) => {
+                warn!(
+                    run_id,
+                    error = %error,
+                    lookup_error = %lookup,
+                    "drawer add failed and its rows could not be checked; marking its ingest run failed"
+                );
+                false
             }
         }
     }
 
+}
+
+/// Whether `stored` is the row `wanted` describes, as far as a failed add's recovery needs:
+/// the same content (by hash), the same placement (wing, room), and the same source and
+/// author. `filed_at` is not compared because LanceDB stores microseconds and a request can
+/// carry nanoseconds; the embedding is derived from the content.
+fn same_written_row(wanted: &DrawerRecord, stored: &DrawerRecord) -> bool {
+    wanted.content_hash == stored.content_hash
+        && wanted.wing == stored.wing
+        && wanted.room == stored.room
+        && wanted.source_file == stored.source_file
+        && wanted.added_by == stored.added_by
+}
+
+impl StorageEngine {
     /// Coordinate a diary-specific ingest: create the pending run and store the
     /// diary summary in a single SQLite transaction before the LanceDB write,
-    /// then commit on success.  On failure, remove only the summary (which was
+    /// then commit on success (including an add that reported an error after
+    /// making the row visible).  On failure, remove only the summary (which was
     /// speculatively stored) and never touch the drawer — `put_drawers` either
     /// wrote nothing (on error) or the data belongs to a valid entry that must
     /// be preserved.
@@ -269,7 +377,27 @@ impl StorageEngine {
 
         self.signal_activity();
         let write_result =
-            self.drawer_store.put_drawers(&request.drawers, request.duplicate_strategy).await;
+            self.drawer_store.put_drawers_staged(&request.drawers, request.duplicate_strategy).await;
+
+        // As in `commit_ingest`: an add that reported an error but made the row visible
+        // commits. A failed diary run's drawer is pruned by reconcile once stale, so marking
+        // it failed would delete an entry the add did store. The existing-ID fast path above
+        // found the ID absent and the SQLite summary gate keeps any other diary writer off
+        // it, but a non-diary writer (`commit_ingest`, a direct `put_drawers`) can still
+        // store a row under it, so the stored row is checked against the request.
+        let write_result = match write_result {
+            Ok(()) => Ok(()),
+            Err(PutDrawersError { error, may_have_written }) => {
+                if may_have_written
+                    && request.duplicate_strategy == DuplicateStrategy::Error
+                    && self.failed_add_wrote_every_row(run.id, &request.drawers, &error).await
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        };
 
         match write_result {
             Ok(()) => {
@@ -1162,7 +1290,7 @@ mod tests {
 
     use super::StorageEngine;
     use crate::error::StorageError;
-    use crate::lance::LanceDrawerStore;
+    use crate::lance::{LanceDrawerStore, TestFault};
     use crate::maintenance::{
         MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceSettings,
         MaintenanceSkipReason, MaintenanceTier,
@@ -1391,6 +1519,336 @@ mod tests {
             LanceDrawerStore::new(tempdir.path().join("unused_lance"), EmbeddingProfile::Balanced);
 
         engine.reconcile().await.unwrap();
+    }
+
+    fn run_status(engine: &StorageEngine, run_id: i64) -> String {
+        engine
+            .operational_store()
+            .open_connection()
+            .unwrap()
+            .query_row("SELECT status FROM ingest_runs WHERE id = ?1", [run_id], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn only_run_id(engine: &StorageEngine, source_key: &str) -> i64 {
+        engine
+            .operational_store()
+            .open_connection()
+            .unwrap()
+            .query_row("SELECT id FROM ingest_runs WHERE source_key = ?1", [source_key], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn ingest_request(drawer: DrawerRecord, strategy: DuplicateStrategy) -> IngestCommitRequest {
+        IngestCommitRequest {
+            ingest_kind: "mcp".to_owned(),
+            source_key: format!("mcp:{}", drawer.id),
+            source_file: drawer.source_file.clone(),
+            content_hash: drawer.content_hash.clone(),
+            drawers: vec![drawer],
+            duplicate_strategy: strategy,
+        }
+    }
+
+    async fn drawer_exists(engine: &StorageEngine, id: &str) -> bool {
+        engine.drawer_store().get_drawer(&DrawerId::new(id).unwrap()).await.unwrap().is_some()
+    }
+
+    /// Make every run stale for the next `reconcile`.
+    fn make_all_runs_stale(engine: &mut StorageEngine) {
+        engine.stale_after = time::Duration::seconds(-60);
+    }
+
+    /// #218: index maintenance failing after the rows were added does not fail the add.
+    #[tokio::test]
+    async fn an_index_failure_after_the_add_commits_the_run() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::IndexStep);
+
+        let run_id = engine
+            .commit_ingest(ingest_request(
+                record("idx_fail/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await
+            .unwrap();
+
+        assert!(!engine.drawer_store().fault_armed(), "the injected index failure must fire");
+        assert_eq!(run_status(&engine, run_id), "committed");
+        assert!(drawer_exists(&engine, "idx_fail/0001").await);
+        let committed = engine.operational_store().committed_drawer_ids().unwrap();
+        assert_eq!(committed, vec![DrawerId::new("idx_fail/0001").unwrap()]);
+    }
+
+    /// #218: a write-stage failure under `Error` that left every row commits the run, and the
+    /// drawer survives reconcile (a retry would be refused as its duplicate).
+    #[tokio::test]
+    async fn a_write_stage_failure_that_wrote_its_rows_commits_the_run() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailAfterAdd);
+
+        let run_id = engine
+            .commit_ingest(ingest_request(
+                record("write_fail/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await
+            .unwrap();
+        assert!(!engine.drawer_store().fault_armed(), "the injected add failure must fire");
+        assert_eq!(run_status(&engine, run_id), "committed");
+        assert!(drawer_exists(&engine, "write_fail/0001").await);
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        assert!(drawer_exists(&engine, "write_fail/0001").await, "reconcile keeps it");
+        assert_eq!(run_status(&engine, run_id), "committed");
+    }
+
+    /// #218: a write-stage failure that wrote nothing marks the run failed.
+    #[tokio::test]
+    async fn a_write_stage_failure_that_wrote_nothing_marks_the_run_failed() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailWithoutAdd);
+
+        let result = engine
+            .commit_ingest(ingest_request(
+                record("write_none/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        let run_id = only_run_id(&engine, "mcp:write_none/0001");
+        assert_eq!(run_status(&engine, run_id), "failed");
+        assert!(!drawer_exists(&engine, "write_none/0001").await);
+    }
+
+    /// #218: a write-stage failure that wrote only part of a batch marks the run failed and
+    /// deletes nothing, now or at reconcile.
+    #[tokio::test]
+    async fn a_partly_written_batch_marks_the_run_failed_and_deletes_nothing() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailAfterPartialAdd);
+
+        let request = IngestCommitRequest {
+            ingest_kind: "mcp".to_owned(),
+            source_key: "mcp:partial".to_owned(),
+            source_file: "a.md".to_owned(),
+            content_hash: "partial-hash".to_owned(),
+            drawers: vec![
+                record("partial/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                record("partial/0002", "a.md", [0.0, 1.0, 0.0, 0.0]),
+            ],
+            duplicate_strategy: DuplicateStrategy::Error,
+        };
+        let result = engine.commit_ingest(request).await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        let run_id = only_run_id(&engine, "mcp:partial");
+        assert_eq!(run_status(&engine, run_id), "failed");
+        assert!(drawer_exists(&engine, "partial/0001").await, "the written row stays");
+        assert!(!drawer_exists(&engine, "partial/0002").await);
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        assert!(drawer_exists(&engine, "partial/0001").await, "reconcile deletes nothing");
+        assert_eq!(run_status(&engine, run_id), "failed");
+    }
+
+    /// #218: `Ignore` and `Overwrite` keep marking a write-stage failure failed.
+    #[tokio::test]
+    async fn a_write_stage_failure_under_ignore_or_overwrite_still_marks_the_run_failed() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        for (id, strategy) in [
+            ("ignore_fail/0001", DuplicateStrategy::Ignore),
+            ("overwrite_fail/0001", DuplicateStrategy::Overwrite),
+        ] {
+            engine.drawer_store().inject_fault(TestFault::FailAfterAdd);
+            let result = engine
+                .commit_ingest(ingest_request(record(id, "a.md", [1.0, 0.0, 0.0, 0.0]), strategy))
+                .await;
+            assert!(result.is_err(), "{strategy:?}");
+            let run_id = only_run_id(&engine, &format!("mcp:{id}"));
+            assert_eq!(run_status(&engine, run_id), "failed", "{strategy:?}");
+        }
+    }
+
+    /// #218: a failure before the write marks the run failed, and reconcile never deletes the
+    /// pre-existing drawer it named, even one that no committed run lists.
+    #[tokio::test]
+    async fn a_pre_write_failure_marks_the_run_failed_and_keeps_the_existing_drawer() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        // Legacy drawers: in LanceDB, listed by no ingest run.
+        for id in ["legacy_dup/0001", "legacy_dims/0001"] {
+            engine
+                .drawer_store()
+                .put_drawers(&[record(id, "a.md", [1.0, 0.0, 0.0, 0.0])], DuplicateStrategy::Error)
+                .await
+                .unwrap();
+        }
+        assert!(engine.operational_store().committed_drawer_ids().unwrap().is_empty());
+
+        let duplicate = engine
+            .commit_ingest(ingest_request(
+                record("legacy_dup/0001", "b.md", [0.0, 1.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await;
+        assert!(matches!(duplicate, Err(StorageError::DuplicateDrawers(_))), "{duplicate:?}");
+
+        let mut wrong_dims = record("legacy_dims/0001", "b.md", [0.0, 1.0, 0.0, 0.0]);
+        wrong_dims.embedding.truncate(3);
+        let dims =
+            engine.commit_ingest(ingest_request(wrong_dims, DuplicateStrategy::Error)).await;
+        assert!(matches!(dims, Err(StorageError::InvalidEmbeddingDimensions { .. })), "{dims:?}");
+
+        let dup_run = only_run_id(&engine, "mcp:legacy_dup/0001");
+        let dims_run = only_run_id(&engine, "mcp:legacy_dims/0001");
+        assert_eq!(run_status(&engine, dup_run), "failed");
+        assert_eq!(run_status(&engine, dims_run), "failed");
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        let legacy_dup = engine
+            .drawer_store()
+            .get_drawer(&DrawerId::new("legacy_dup/0001").unwrap())
+            .await
+            .unwrap()
+            .expect("the pre-existing duplicate-ID drawer survives reconcile");
+        assert_eq!(legacy_dup.source_file, "a.md", "the original row, not the refused one");
+        assert!(drawer_exists(&engine, "legacy_dims/0001").await);
+        assert_eq!(run_status(&engine, dup_run), "failed");
+        assert_eq!(run_status(&engine, dims_run), "failed");
+    }
+
+    /// #218: a row under the requested ID that is not the requested drawer (a racing writer's)
+    /// does not turn a failed add into success, and is left untouched.
+    #[tokio::test]
+    async fn a_failed_add_with_a_foreign_row_under_its_id_marks_the_run_failed() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::ForeignRowThenFail);
+
+        let result = engine
+            .commit_ingest(ingest_request(
+                record("raced/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        assert!(!engine.drawer_store().fault_armed());
+        let run_id = only_run_id(&engine, "mcp:raced/0001");
+        assert_eq!(run_status(&engine, run_id), "failed");
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        let foreign = engine
+            .drawer_store()
+            .get_drawer(&DrawerId::new("raced/0001").unwrap())
+            .await
+            .unwrap()
+            .expect("the other writer's row is left in place");
+        assert_eq!(foreign.content_hash, "foreign-hash-raced/0001");
+    }
+
+    fn diary_request(drawer: DrawerRecord) -> IngestCommitRequest {
+        IngestCommitRequest {
+            ingest_kind: "diary".to_owned(),
+            source_key: format!("diary:{}", drawer.id),
+            source_file: drawer.source_file.clone(),
+            content_hash: drawer.content_hash.clone(),
+            drawers: vec![drawer],
+            duplicate_strategy: DuplicateStrategy::Error,
+        }
+    }
+
+    fn diary_summary(engine: &StorageEngine, id: &str) -> Option<String> {
+        engine.operational_store().get_diary_summary(&DrawerId::new(id).unwrap()).unwrap()
+    }
+
+    /// #218: a diary add that reported an error after writing its row commits, keeps the
+    /// summary, and survives reconcile.
+    #[tokio::test]
+    async fn a_diary_add_that_wrote_its_row_commits_and_keeps_the_summary() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailAfterAdd);
+
+        let drawer = record("diary_w_diary_0001", "diary:general", [1.0, 0.0, 0.0, 0.0]);
+        let run_id = engine.commit_diary_ingest(diary_request(drawer), "summary").await.unwrap();
+        assert!(!engine.drawer_store().fault_armed(), "the injected add failure must fire");
+        assert_eq!(run_status(&engine, run_id), "committed");
+        assert_eq!(diary_summary(&engine, "diary_w_diary_0001").as_deref(), Some("summary"));
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        assert!(drawer_exists(&engine, "diary_w_diary_0001").await);
+        assert_eq!(diary_summary(&engine, "diary_w_diary_0001").as_deref(), Some("summary"));
+    }
+
+    /// #218: a diary add that failed without writing keeps today's behaviour.
+    #[tokio::test]
+    async fn a_diary_add_that_wrote_nothing_deletes_the_summary_and_fails_the_run() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailWithoutAdd);
+
+        let drawer = record("diary_w_diary_0002", "diary:general", [1.0, 0.0, 0.0, 0.0]);
+        let result = engine.commit_diary_ingest(diary_request(drawer), "summary").await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        let run_id = only_run_id(&engine, "diary:diary_w_diary_0002");
+        assert_eq!(run_status(&engine, run_id), "failed");
+        assert_eq!(diary_summary(&engine, "diary_w_diary_0002"), None);
+        assert!(!drawer_exists(&engine, "diary_w_diary_0002").await);
+    }
+
+    /// #218: a diary add whose index step fails after the add commits.
+    #[tokio::test]
+    async fn a_diary_index_failure_after_the_add_commits() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::IndexStep);
+
+        let drawer = record("diary_w_diary_0003", "diary:general", [1.0, 0.0, 0.0, 0.0]);
+        let run_id = engine.commit_diary_ingest(diary_request(drawer), "summary").await.unwrap();
+        assert!(!engine.drawer_store().fault_armed(), "the injected index failure must fire");
+        assert_eq!(run_status(&engine, run_id), "committed");
+        assert_eq!(diary_summary(&engine, "diary_w_diary_0003").as_deref(), Some("summary"));
+        assert!(drawer_exists(&engine, "diary_w_diary_0003").await);
+    }
+
+    /// #218: a diary add whose ID holds another writer's row after the failed add does not
+    /// commit; the summary is deleted and the run failed, as for any failed diary add.
+    #[tokio::test]
+    async fn a_diary_add_with_a_foreign_row_under_its_id_fails_the_run() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::ForeignRowThenFail);
+
+        let drawer = record("diary_w_diary_0004", "diary:general", [1.0, 0.0, 0.0, 0.0]);
+        let result = engine.commit_diary_ingest(diary_request(drawer), "summary").await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        let run_id = only_run_id(&engine, "diary:diary_w_diary_0004");
+        assert_eq!(run_status(&engine, run_id), "failed");
+        assert_eq!(diary_summary(&engine, "diary_w_diary_0004"), None);
+        let foreign = engine
+            .drawer_store()
+            .get_drawer(&DrawerId::new("diary_w_diary_0004").unwrap())
+            .await
+            .unwrap()
+            .expect("the other writer's row is left in place");
+        assert_eq!(foreign.content_hash, "foreign-hash-diary_w_diary_0004");
     }
 
     #[tokio::test]

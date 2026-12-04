@@ -91,6 +91,58 @@ instant is unchanged, and rows already in the fixed form are skipped. A value th
 RFC 3339 in the shape the encoder writes is left as it is. The fixed form is still RFC 3339, so
 older binaries read it.
 
+### Ingest runs and failed writes
+
+Every drawer write that goes through `StorageEngine::commit_ingest` (MCP add, hub writes,
+replicated ingest, `mine`) first records a `pending` row in `ingest_runs` with one manifest
+entry per drawer, then writes the drawers to LanceDB, then marks the run `committed`. A
+committed run's manifest is what reconcile treats as the drawer's owner.
+
+A LanceDB write has three steps: checks (embedding dimensions, the existing-ID lookup, the
+duplicate check, an `Overwrite` delete, building the record batch), the `add` call, and index
+maintenance on the scalar and vector indexes. What a failure does depends on the step
+(issue #218):
+
+- **Index maintenance fails after the `add`.** The rows are written, so the write succeeds
+  and the run commits. The error is logged as a warning (`drawer rows were added but index
+  maintenance failed`); the next write, or `ensure_schema` at the next open, retries it.
+  `DuplicateStrategy::Ignore` runs no index maintenance.
+- **The `add` call fails under `DuplicateStrategy::Error`.** The `add` may have made rows
+  visible before failing, so the rows stored under the request's drawer IDs are read back and
+  checked against the requested drawers, not just their IDs: each must have the requested
+  content hash, wing, room, source file and `added_by` (a writer racing between the duplicate
+  check and the `add` can store a different drawer under the same ID).
+  - Every requested drawer stored and every row matching: the run commits and the write
+    succeeds, with a warning (`drawer add reported an error but wrote every row; committing
+    its ingest run`).
+  - Nothing stored: the run is marked `failed` and the caller gets the error.
+  - Only some stored, a row that does not match, or the read fails: the run is marked `failed`
+    and the caller gets the error, with a warning naming the IDs found (`drawer add failed
+    after writing some rows`), the mismatching IDs (`rows under its IDs are not the requested
+    drawers`), or the read error. Rows already stored stay in LanceDB and stay visible to
+    search and the duplicate check; nothing prunes them. Remove them by ID if unwanted.
+- **A check fails before the `add`, or the `add` fails under `Ignore` or `Overwrite`.** The
+  run is marked `failed` with the error as `failed_reason`, as before.
+
+Diary writes (`StorageEngine::commit_diary_ingest`, used by `agentpalace_diary_write` with
+`DuplicateStrategy::Error`) follow the same rules for their single drawer. An index failure
+after the `add`, or a failed `add` whose row is stored and matches, commits the run and keeps
+the diary summary. Any other failure deletes the summary written with the run, marks the run
+`failed` and returns the error. Unlike other failed runs, a stale failed diary run is pruned
+at open: its drawer, if no committed run lists it, and any leftover summary are removed and the
+run moves to `finalized`.
+
+No write error leaves a run `pending`. Reconcile, at open, prunes only the drawers of stale
+`pending` runs (interrupted writes) and of stale `failed` diary runs, and never a drawer that
+a committed run lists. It does not prune other failed runs, for two reasons. A run that failed
+its duplicate check names a drawer that already existed, possibly a legacy or imported drawer
+that no committed run lists, and pruning by that run would delete it. And the MCP and server
+add paths' duplicate search reads LanceDB and sees every stored row whatever its run's state,
+so a retry after a failed
+add is refused as a duplicate of the leftover row; pruning that row later would lose content
+the caller believes is stored. See [Operator Standard](Operator-Standard.md) for the stale
+cutoff and the log lines.
+
 ### Drawer corrections
 
 Correction, supersession and retraction of authored and diary drawers (issue #156; design in
@@ -141,8 +193,18 @@ a later attempt under another run is a committed manifest entry and survives.
 **Events.** A commit appends `drawer_corrected` (`entity_id` the correction ID, `actor` the
 asserted agent) with details `wing`, `room`, `kind`, `correction_id`, `targets` and
 `replacement` (null for a retraction). A withdrawal appends `drawer_correction_withdrawn` with
-`wing`, `room`, `correction_id` (the withdrawal's ID), `withdraws`, `targets` and `replacement`.
-Both carry `<idempotency_scope>:<operation_id>` as the event's `operation_id`.
+`wing`, `room`, `kind` (the withdrawn correction's kind), `correction_id` (the withdrawal's ID),
+`withdraws`, `targets` and `replacement`. Both carry `<idempotency_scope>:<operation_id>` as the
+event's `operation_id`.
+
+**Derived operation IDs.** When the MCP tool is called without an `operation_id`, it uses
+`derived:<request hash>`: for a correction, the same hash `begin_correction` stores (kind, wing,
+sorted targets, expected heads, trimmed reason, `valid_to`, and the replacement's room and
+content hash, but not its proposed drawer ID); for a withdrawal, the hash of the withdrawn
+correction ID, its wing and the trimmed reason. An identical retry therefore replays or resumes rather than
+filing twice. Callers may not supply an ID with the `derived:` prefix. `correction_by_operation`
+looks a row up by `(actor scope, operation_id)` including pending rows, so a resumed attempt can
+exclude its own pinned replacement from the exact-copy check.
 
 ### Diary entry timespans
 

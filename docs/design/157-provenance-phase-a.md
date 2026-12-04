@@ -198,6 +198,14 @@ otherwise the row's columns) plus the reader's point of view.
    The remote's object goes into `upstream` byte-for-byte as received. A hop can therefore add
    context but cannot remove the remote's statement of its sources. This satisfies the acceptance
    criterion "a federated hop does not erase that distinction".
+
+   > **Later change (2026-12-04, issue #213):** `upstream` is now `null` when the remote's
+   > format-1 object was translated without loss: one hop, the remote holds it locally under the
+   > palace ID the reader reports, its content origin is `local` on that palace or `unknown`, and
+   > re-serializing the parsed object gives back what the remote sent. Every other case,
+   > including a remote `federated` origin, multi-hop chains and older servers, keeps the
+   > remote's object verbatim as above. Nothing the remote said is dropped, so the acceptance
+   > criterion still holds. See [Provenance.md](../Provenance.md#following-provenance-across-hops).
 5. **#191 synced copy.** A record synced from `remote:<name>` is stored with the same
    `content_origin` the client would compute live (rule 4), with `via` recorded as the remote's
    configured name at sync time, and with the remote's object kept as `upstream`. Read back, it
@@ -303,11 +311,13 @@ release.
   - `/v1/info` and `agentpalace_status` report it.
 - **Multi-hop.** For A ← B ← C, with the content first filed at C:
   - A reports `content_origin.palace_id` = C's ID and `via: "remote:<B's name at A>"`.
-  - B's object sits verbatim in `upstream`.
+  - B's object sits verbatim in `upstream`. (Since #213, 2026-12-04, B's own object has
+    `upstream: null`, because B's hop from C was lossless.)
   - A remote that reports no palace ID yields `palace_id: null`, not a guess.
 - **Copied external content.**
   - `source.refs` and `source.author` set through `agentpalace_add_drawer` survive local MCP →
-    HTTP → MCP client merge unchanged inside `upstream`.
+    HTTP → MCP client merge unchanged inside `upstream`. (Since #213, 2026-12-04, they survive
+    in the translated `source` and `upstream` is `null` for that lossless hop.)
   - The outer object reports `kind: federated`.
   - Over-length or too many refs are rejected with the existing validation errors.
 - **Source fields to an old remote.** A remote or `both` write with source fields fails with a

@@ -280,6 +280,18 @@ Behavior:
     before 0.3 print `unknown`.
 
   None of these lines is authorization.
+- Drawer corrections (issue #156, filed with MCP `agentpalace_correct_drawer`) apply as they do
+  in MCP `agentpalace_search`: a corrected drawer is replaced by its current account, which is
+  printed once and says what it stands for with one line per matched drawer after its `ID:`
+  line, `      replaces <drawer_id> (<kind>)`, where kind is `superseded` or `corrected`. A
+  match whose body changed after it was corrected is printed as itself with
+  `      Correction: <kind> by <correction_id> (target changed since; shown as itself)`, and
+  one whose replacement drawer was deleted is printed as itself with
+  `      Replacement missing: <correction_id>`. Retracted matches are not printed as results;
+  they are listed after them under
+  `  Retracted matches (withdrawn by a correction; bodies not shown):` as
+  `  retracted <drawer_id> (<wing> / <room>): <reason>`. Swaps and drops can print fewer
+  results than `--results`. The CLI has no command that files or withdraws a correction.
 - In low-CPU mode, the requested result count is clamped to the effective low-CPU search limit.
 - Search fails with a non-zero result if no palace exists at the resolved palace path.
 - With a branch view selected, each canonical row whose `(wing, source_file)` is also present

@@ -3,7 +3,7 @@
 From 0.3, every drawer that a retrieval path returns carries one `provenance` object, and its
 fields mean the same thing on every path:
 
-- local MCP `agentpalace_search` and `agentpalace_check_duplicate`;
+- local MCP `agentpalace_search`, `agentpalace_check_duplicate` and `agentpalace_get_drawer`;
 - the HTTP server's `POST /v1/drawers/search` and `POST /v1/drawers/check_duplicate`;
 - combined (local plus remote) results merged by the MCP client;
 - CLI `search`, which prints the attribution lines described below.
@@ -79,7 +79,7 @@ below).
 | `source.date` | Authored or event date (`YYYY-MM-DD`), when one was recorded. Distinct from `filed.at`. |
 | `source.stale` | `true` when a mined source file changed since mining. |
 | `history`, `deleted_by`, `invalidated_by` | Later attribution events, redacted to owner ID, email-at-write, agent and credential. |
-| `upstream` | When the record crossed a hop: the provenance object exactly as the holding palace reported it. Otherwise `null`. |
+| `upstream` | When the record crossed a hop and the holding palace's object says something this one does not: that object exactly as the holding palace reported it. `null` for a local result, and for a remote result whose object was translated without loss (see [Following provenance across hops](#following-provenance-across-hops)). Use `held_by.origin`, not `upstream`, to tell whether a result came through a remote. |
 
 ## Rows written before 0.3
 
@@ -123,13 +123,50 @@ view and keeps the remote's own statement intact:
   statements, not something your palace checked. A remote's `owner.status: "authenticated"` or
   `credential_authenticated` means the remote says its transport authenticated that identity.
   How far to believe it depends on how far you trust that remote.
-- `upstream` holds the remote's object verbatim, so a hop can add context but cannot remove the
-  remote's statement of its sources. The one exception is a chain deeper than four levels: it is
-  cut there, and the cut level gains `truncated: true`.
+- `upstream` holds the remote's object verbatim whenever the translation would otherwise drop
+  something, so a hop can add context but cannot remove the remote's statement of its sources.
+  The one exception is a chain deeper than four levels: it is cut there, and the cut level gains
+  `truncated: true`.
+
+`upstream` is `null` when the remote's object was translated **without loss**, because
+repeating it would add nothing. That is the case only when all of these hold:
+
+- the remote sent a format-1 object, and re-serializing what this build parsed gives back the
+  same JSON value (a member the remote added that this build does not know keeps `upstream`;
+  `history`, `deleted_by`, `invalidated_by`, `upstream` and `truncated` left out compare equal
+  to their empty or `null` defaults);
+- the remote's object has no `upstream` of its own and is not `truncated`;
+- the remote's `held_by.origin` is `local`, and its `held_by.palace_id` is `null` or the palace
+  ID in your `held_by`;
+- the remote's `content_origin` is `local` with `record_id` and `via` `null` and `palace_id`
+  `null` or the holding palace's ID (and the remote returned a drawer ID, which becomes your
+  `record_id`), or `unknown` with every other member `null`.
+
+A remote `content_origin` of kind `federated` always keeps `upstream`: the content crossed a hop
+before it reached the remote, and the remote's own `via` is only in its object.
+
+On a result whose `held_by.origin` is `remote:<name>`, read `upstream` like this:
+
+- `upstream` not `null`: the remote's own object, verbatim.
+- `upstream: null`, `content_origin.kind: "federated"` and a `content_origin.record_id`: the
+  remote reported the record as first filed on itself, and everything it reported is in this
+  object.
+- `upstream: null` and `content_origin.kind: "unknown"`: the remote reported an unknown origin,
+  and everything it reported is in this object.
+- `upstream: null`, `content_origin.kind: "federated"` and no `record_id`: an older remote that
+  reported no provenance at all.
+
+**Changed in 0.3 (issue #213):** earlier 0.3 builds kept every remote's object in `upstream`, so
+a one-hop result carried the object twice. `upstream` is now `null` in the lossless case above.
+No member was removed or renamed and `format` is still `1`: `upstream: null` was already a value
+consumers had to handle. A consumer that took a non-null `upstream` to mean "this came through a
+remote" must read `held_by.origin` instead.
 
 For a chain where C files a drawer, B reads it from C and A reads it from B, A sees
 `content_origin.palace_id` = C's ID and `via: "remote:<A's name for B>"`. B's object is in
-`upstream`, and C's object is inside that.
+`upstream`, because B reports content origin `federated`. B's hop from C was lossless, so B's
+object has `upstream: null`: by the rules above it says everything C reported. Each further hop
+adds one level, starting from B's object.
 
 A remote older than 0.3 sends either no provenance or the earlier redacted `ProvenanceResponse`
 shape. Its results report `content_origin.kind: "federated"` with `palace_id` and `record_id`
@@ -165,13 +202,45 @@ Older servers would silently drop these fields. So when the drawer is routed to 
 or `write: both`), that remote must advertise `provenance_v1`, or the add fails and the drawer is
 not stored. See [Federation.md](Federation.md).
 
+## Corrections
+
+`agentpalace_correct_drawer` (issue #156, local palace only in this release) marks authored or
+diary drawers superseded, corrected or retracted, and can withdraw such a correction. A
+correction never edits or deletes its targets. Its replacement, when it has one, is an ordinary
+drawer filed exactly as `agentpalace_add_drawer` files one, so its `provenance` has the same
+shape: owner `local`, `added_by` as the caller-asserted agent, this palace's ID.
+
+The correction itself records who made it in a `by` object, which uses the same actor form as
+`filed` above, without `at` and `mode`:
+
+```jsonc
+"by": {
+  "owner": { "id": null, "email_at_write": null, "status": "local" },
+  "credential": null,
+  "agent": { "name": "claude", "assurance": "caller_asserted" }
+}
+```
+
+`by` appears on the `agentpalace_correct_drawer` response, on each `replaces` entry and
+`correction` member in `agentpalace_search`, on the `correction` member of
+`agentpalace_check_duplicate` and add-path matches, and on every correction and withdrawal that
+`agentpalace_get_drawer` lists. As with `filed`, `agent` is the name the caller claimed
+(`added_by`, default `mcp`) and grants nothing. A correction says someone disputed a drawer; it
+does not prove the drawer false, and its replacement's claims are no more checked than any other
+drawer's.
+
+CLI `search` prints `replaces <id> (<kind>)` under a result that stands in for corrected drawers;
+see [CLI-Surface.md](CLI-Surface.md).
+
 ## Host responsibilities
 
 The format records what was known when a record was written. These stay with the host:
 
 - authorization: deciding which actions retrieved content may influence;
 - handling untrusted content, including prompt-injection attempts in quoted material;
-- verifying claims; evidence status and corrections are later work (#157 phase B, #156);
+- verifying claims; evidence status is later work (#157 phase B, proposed in
+  [design/157-provenance-phase-b.md](design/157-provenance-phase-b.md)), and a
+  [correction](#corrections) records a dispute, not a verdict;
 - authenticating agents. `agent` is always a caller assertion, and `credential` identifies only a
   token holder.
 

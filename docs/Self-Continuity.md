@@ -59,6 +59,10 @@ apart. `provisional_observations` contains:
 | `expired_without_review_count` | How many provisional observations reached `expires_at` without being promoted or retired. When it is not zero, `expired_note` says so and how to list them, so forgotten experiments are noticed. |
 | `expired_observations` | Present only when `agentpalace_identity_packet` is called with `include_expired: true`: the expired ones, each labelled `expired` with `effective_status: "expired"`. They are listed for review and never shape the packet. |
 
+Wake-up's response budget never trims the identity or the identity packet. If they alone exceed
+the budget, wake-up still returns them whole and sets `budget.over_budget: true`. See
+[Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
+
 Provisional observations are in the default packet whether or not `include_candidates` is set.
 Plain candidates are excluded by default; set `include_candidates: true` only when reviewing or
 developing the self-model. If no default lineage exists, wake-up still succeeds and returns

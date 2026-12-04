@@ -5,6 +5,7 @@ mod federation;
 mod maintenance;
 mod metrics;
 mod replication;
+mod wake_up_budget;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -23,9 +24,9 @@ use agentpalace_config::{
     WriteTarget,
 };
 use agentpalace_core::{
-    DIARY_HALL, DIARY_ROOM, DIARY_SUMMARY_MAX_CHARS, DIARY_TOPIC_PREFIX, DrawerId, DrawerRecord,
-    EmbeddingProfile, Freshness, PersistedProvenance, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery,
-    WingId,
+    AgentAttribution, DIARY_HALL, DIARY_ROOM, DIARY_SUMMARY_MAX_CHARS, DIARY_TOPIC_PREFIX,
+    DrawerId, DrawerRecord, EmbeddingProfile, Freshness, OwnerIdentity, PersistedProvenance,
+    RecordProvenance, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery, WingId, resolve_records,
 };
 use agentpalace_core::near_duplicate::{DuplicateCandidate, IncomingDrawer, classify_duplicate};
 use agentpalace_embeddings::{
@@ -48,7 +49,17 @@ use agentpalace_mcp_tasks::{
     create_task_result_to_new_task, envelope_artifact as mcp_tasks_envelope_artifact,
     map_inbound_task_status, task_to_detailed_task,
 };
-use agentpalace_search::{SearchRuntime, SearchRuntimePolicy};
+use agentpalace_search::{
+    CorrectedSearch, SearchRuntime, SearchRuntimePolicy, correction_actor_json,
+    correction_markers,
+};
+use agentpalace_storage::{
+    BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionChainEnd, CorrectionKind,
+    CorrectionRecord, CorrectionRejection, CorrectionState, DERIVED_OPERATION_ID_PREFIX,
+    DrawerCorrectionStore, MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES,
+    MAX_CORRECTION_TARGETS, NewCorrection, NewWithdrawal, ProposedReplacement,
+    WithdrawCorrection, derived_correction_operation_id, derived_withdrawal_operation_id,
+};
 use agentpalace_storage::{
     AgentLineageRecord, ChangeEvent, ChangeLogStore, CoordinationCursor, CoordinationStore,
     CoordinationVisibility, DelegationStore, DiaryStore, DrawerFilter, DrawerStore,
@@ -83,6 +94,12 @@ use replication::expect_applied;
 // **Routable — uses `resolve_route()` per wing/room:**
 //   Search, ListWings, ListRooms, GetTaxonomy, Status, CheckDuplicate,
 //   AddDrawer
+//
+// **CorrectDrawer — resolves its targets' route, local writes only (issue #156 PR 2):**
+//   CorrectDrawer resolves the write route of its targets' wing and room. A local route
+//   corrects in the local palace; a route that writes to a remote (`remote`, or
+//   `write: both`) is refused with nothing stored, until PR 3 adds the remote path.
+//   Search swaps corrected local hits only; remote hits pass through unchanged.
 //
 // **DeleteDrawer — ID-based local deletion with remote fallback:**
 //   DeleteDrawer is NOT a dual-write or write-routed operation. It deletes by
@@ -122,7 +139,8 @@ use replication::expect_applied;
 //   DiaryWrite, DiaryRead, DiaryUpdate, WakeUp, GetChangesSince, Traverse, FindTunnels,
 //   GraphStats, IdentityRead, IdentityUpdate, LineageSet,
 //   SelfObservationPropose, SelfObservationReview, IdentityPacket,
-//   MigrationRecord, GetAaaKSpec, CoordinationEventGet. Skill and delegation
+//   MigrationRecord, GetAaaKSpec, CoordinationEventGet, GetDrawer (reads the local
+//   palace's drawer and correction history only, issue #156 PR 2). Skill and delegation
 //   tools (SkillPropose..SkillReviews, DelegationSpanStart..DelegationTrace)
 //   are local-only too — they are not federated in this phase. The A2A and
 //   MCP Tasks protocol-adapter tools (issue #102 Stages 9-10: A2aAgentCard,
@@ -177,6 +195,9 @@ const DUPLICATE_SEARCH_LIMIT: usize = 5;
 // are interleaved across wings, but stops collecting as soon as the limit is met.
 const WAKE_UP_PROJECT_SEARCH_MULTIPLIER: usize = 20;
 const WAKE_UP_PROJECT_MIN_SEARCH_LIMIT: usize = 50;
+/// Default `failure_limit` for `agentpalace_status`: how many of the newest terminal
+/// replication failures `replication.recent_terminal_failures` lists.
+const STATUS_DEFAULT_FAILURE_LIMIT: usize = 10;
 /// Lease granted when `agentpalace_mcp_tasks_update` has to bridge a `Pending` task into
 /// `Running` on the caller's behalf, in seconds. The MCP Tasks extension has no lease concept,
 /// so a caller that never passes `lease_seconds` still needs one; the caller can renew it with
@@ -287,6 +308,8 @@ enum ToolName {
     CheckDuplicate,
     AddDrawer,
     DeleteDrawer,
+    CorrectDrawer,
+    GetDrawer,
     DiaryWrite,
     DiaryRead,
     DiaryUpdate,
@@ -341,7 +364,7 @@ enum ToolName {
 }
 
 impl ToolName {
-    fn all() -> [Self; 72] {
+    fn all() -> [Self; 74] {
         [
             Self::WakeUp,
             Self::Status,
@@ -364,6 +387,8 @@ impl ToolName {
             Self::CheckDuplicate,
             Self::AddDrawer,
             Self::DeleteDrawer,
+            Self::CorrectDrawer,
+            Self::GetDrawer,
             Self::DiaryWrite,
             Self::DiaryRead,
             Self::DiaryUpdate,
@@ -441,6 +466,8 @@ impl ToolName {
             Self::CheckDuplicate => "agentpalace_check_duplicate",
             Self::AddDrawer => "agentpalace_add_drawer",
             Self::DeleteDrawer => "agentpalace_delete_drawer",
+            Self::CorrectDrawer => "agentpalace_correct_drawer",
+            Self::GetDrawer => "agentpalace_get_drawer",
             Self::DiaryWrite => "agentpalace_diary_write",
             Self::DiaryRead => "agentpalace_diary_read",
             Self::DiaryUpdate => "agentpalace_diary_update",
@@ -503,7 +530,7 @@ impl ToolName {
         match self {
             Self::WakeUp => ToolDefinition {
                 name: self.as_str(),
-                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since.",
+                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since. BOUNDED RESPONSE: the whole response targets `budget_bytes` (default 16384, clamped to 4096..262144), measured as the UTF-8 bytes of the pretty-printed JSON text this tool returns, and reported in a top-level `budget` object (`limit_bytes`, `used_bytes`, `mandatory_bytes`, `over_budget`, and per-section `bytes`/`returned`/`omitted`). Identity, identity packet, protocol and AAAK text, and palace_id are never trimmed; if they alone exceed the budget they are returned whole with every other section at its floor and `over_budget: true`. Caps apply first: the diary keeps the newest max(diary_max, diary_limit) entries, status.wings the 30 largest wings, and terminal replication failures are grouped by remote and error (each group is its newest operation plus `count` and `newest_failed_at`, at most 5 groups); a latest change already shown under current_project is not repeated. Then whole entries are dropped, oldest first, from remote_changes, latest_changes, failure groups, status.wings, current_project.changes and finally the diary, never below the floors: the 3 newest current_project.changes, the 10 largest wings, and the diary_limit minimum. Each section that dropped entries carries an omission object (`diary.omitted`, `current_project.omitted`, `latest_changes_omitted`, `remote_changes_omitted`, `status.wings_omitted`, `status.replication.recent_terminal_failures_omitted`) with `count` and `retrieve`: the tool and exact arguments that return what was dropped (a change section's object adds `complete: false` when that call cannot reach every dropped event; page on with agentpalace_get_changes_since). Trimming never changes stored data. Earlier releases returned every diary entry in the window; pass larger `budget_bytes` and `diary_max` for a larger briefing.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -514,8 +541,10 @@ impl ToolName {
                         "include_candidates":{"type":"boolean","description":"Include unreviewed self-observation candidates in a separate section (default false)"},
                         "latest_limit":{"type":"integer","description":"Max recent changes across the whole palace (default 8)"},
                         "project_limit":{"type":"integer","description":"Max recent changes for the current project wing (default 8)"},
-                        "diary_limit":{"type":"integer","description":"Minimum recent diary entries across all agents (default 10; wake-up also includes every entry since diary_since)"},
-                        "diary_since":{"type":"string","description":"Return wake-up diary entries filed at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"}
+                        "diary_limit":{"type":"integer","description":"Minimum recent diary entries across all agents (default 10, at most 25); the window is every entry since diary_since plus older ones up to this minimum, capped by diary_max and the budget but never below this minimum"},
+                        "diary_since":{"type":"string","description":"Return wake-up diary entries filed at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"},
+                        "diary_max":{"type":"integer","description":"Most diary entries returned (default 20, clamped to 1..100); the effective cap is max(diary_max, diary_limit)"},
+                        "budget_bytes":{"type":"integer","description":"Target size of the whole response in bytes of the returned JSON text (default 16384, clamped to 4096..262144)"}
                     }
                 }),
             },
@@ -531,8 +560,13 @@ impl ToolName {
             },
             Self::Status => ToolDefinition {
                 name: self.as_str(),
-                description: "Palace overview — total drawers, wing and room counts. When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
-                input_schema: json!({"type":"object","properties":{}}),
+                description: "Palace overview — total drawers, wing and room counts, and replication state (`replication.recent_terminal_failures` lists the newest `failure_limit` terminal failures). When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "failure_limit":{"type":"integer","description":"Newest terminal replication failures to list in replication.recent_terminal_failures (default 10, clamped to 1..100)"}
+                    }
+                }),
             },
             Self::ListWings => ToolDefinition {
                 name: self.as_str(),
@@ -650,7 +684,7 @@ impl ToolName {
             },
             Self::Search => ToolDefinition {
                 name: self.as_str(),
-                description: "Semantic search. Returns verbatim drawer content with similarity scores. Each result carries `filed_at` (UTC, when the drawer was written to the palace; for mined rows, `ingest_mode` projects/convos, it is the mining time), `date` when an authored or event date was recorded, and `ingest_mode`; the response carries `retrieved_at`. Age is context, not proof: an old drawer can still be true and a newer one is not assumed to supersede it. `stale: true` means a mined source file changed since mining, which is separate from age. `prefer` sets how much age weighs in ranking; `similarity` is never changed by it. Remote results also include the server's redacted `provenance` (authenticated creator/submitter owner ID and email-at-write) when available. Use `view` to scope to a specific branch view (e.g. 'feature-x'), 'canonical' for the default branch, or 'full' for every stored repository view.",
+                description: "Semantic search. Returns verbatim drawer content with similarity scores. Each result carries `filed_at` (UTC, when the drawer was written to the palace; for mined rows, `ingest_mode` projects/convos, it is the mining time), `date` when an authored or event date was recorded, and `ingest_mode`; the response carries `retrieved_at`. Age is context, not proof: an old drawer can still be true and a newer one is not assumed to supersede it. `stale: true` means a mined source file changed since mining, which is separate from age. `prefer` sets how much age weighs in ranking; `similarity` is never changed by it. Remote results also include the server's redacted `provenance` (authenticated creator/submitter owner ID and email-at-write) when available. Use `view` to scope to a specific branch view (e.g. 'feature-x'), 'canonical' for the default branch, or 'full' for every stored repository view. Corrections (agentpalace_correct_drawer) apply to local results: a corrected drawer is replaced by its current account, which carries `replaces` (each matched drawer it stands for, with `similarity`, `kind`, `reason`, `valid_to`, `recorded_at`, `by` and `correction_id`) and, when its `similarity` is the best of those rather than its own, `similarity_source: \"replaced\"`; a current account appears once. Retracted matches are dropped and listed, without bodies, in a top-level `retracted` list. A drawer edited after it was corrected is returned as itself with a `correction` member (`target_changed: true`), and one whose replacement was deleted carries `replacement_missing: true` and `correction_id`. These members are absent when they do not apply. Swaps and drops can make a page shorter than `limit`. Remote results are not corrected in this release.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -666,7 +700,7 @@ impl ToolName {
             },
             Self::CheckDuplicate => ToolDefinition {
                 name: self.as_str(),
-                description: "Check if content already exists in the palace before filing. Each match carries `relation`: `exact` (identical content), `series_update` (same template with changed numbers, such as a new run of a status snapshot; not a duplicate) or `near_duplicate` (a paraphrase or near-copy), plus `filed_at`. `is_duplicate` is true only for exact and near-duplicate matches.",
+                description: "Check if content already exists in the palace before filing. Each match carries `relation`: `exact` (identical content), `series_update` (same template with changed numbers, such as a new run of a status snapshot; not a duplicate) or `near_duplicate` (a paraphrase or near-copy), plus `filed_at`. `is_duplicate` is true only for exact and near-duplicate matches. A local match on a corrected or retracted drawer is still a match and carries a `correction` member (`kind`, `reason`, `recorded_at`, `by`, `correction_id`, `current_drawer_id` and `target_changed`), so re-filing a corrected claim shows why it was corrected.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -678,7 +712,7 @@ impl ToolName {
             },
             Self::AddDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
+                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in agentpalace_check_duplicate. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -703,6 +737,37 @@ impl ToolName {
                     "properties":{
                         "drawer_id":{"type":"string","description":"ID of the drawer to delete"},
                         "operation_id":{"type":"string","description":"Stable idempotency key for a remote or durable dual-write retry (optional)"}
+                    },
+                    "required":["drawer_id"]
+                }),
+            },
+            Self::CorrectDrawer => ToolDefinition {
+                name: self.as_str(),
+                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. Only an explicit `operation_id` replays after the first target was deleted (a derived one needs the target's wing). `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Local palace only in this release: a wing routed to write to a remote palace (`remote` or `write: both`) is refused and nothing is stored.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "action":{"type":"string","enum":["correct","withdraw"],"description":"`correct` (default) files a correction; `withdraw` withdraws the correction named by `correction_id`"},
+                        "targets":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":MAX_CORRECTION_TARGETS,"description":"Drawer IDs to correct, all in one wing (action correct). The replacement is filed in the first target's room."},
+                        "kind":{"type":"string","enum":["superseded","corrected","retracted"],"description":"What the correction says (action correct)"},
+                        "reason":{"type":"string","maxLength":MAX_CORRECTION_REASON_BYTES,"description":"Why, required for both actions (at most 1024 bytes after trimming)"},
+                        "content":{"type":"string","description":"The current account, filed verbatim as the replacement drawer. Required for superseded and corrected; refused for retracted."},
+                        "valid_to":{"type":"string","description":"superseded only: when the old account stopped being true (YYYY-MM-DD)"},
+                        "expected_heads":{"type":"object","additionalProperties":{"type":"string"},"description":"For each target that is already corrected, the correction ID you believe is its head. Omit headless targets; omitting the map means none is corrected."},
+                        "correction_id":{"type":"string","description":"The correction to withdraw (action withdraw)"},
+                        "added_by":{"type":"string","description":"Who is correcting (default: mcp); recorded as a caller-asserted agent on the correction and the replacement"},
+                        "operation_id":{"type":"string","maxLength":MAX_CORRECTION_OPERATION_ID_BYTES,"description":"Idempotency key, unique per agent (optional; derived from the request when omitted). Must not start with `derived:`."}
+                    },
+                    "required":["reason"]
+                }),
+            },
+            Self::GetDrawer => ToolDefinition {
+                name: self.as_str(),
+                description: "Read one drawer by exact ID, read-only. Returns the drawer (text, wing, room, provenance) with its correction history: every committed correction naming it (each with its withdrawal, if any), the correction that introduced it when it is a replacement, its current head (`head_correction_id`), the chain from it through replacements, and `target_changed: true` when its body changed after its head pinned it (the correction then no longer applies to it in search). Corrected and retracted drawers stay readable here. A locator-backed mined drawer's `text` is resolved from its source file as in search, and `stale: true` (also in its provenance) means the file changed since mining. A missing ID returns `found: false`. Reads the local palace only in this release.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "drawer_id":{"type":"string","description":"ID of the drawer to read"}
                     },
                     "required":["drawer_id"]
                 }),
@@ -748,6 +813,7 @@ impl ToolName {
                         "topic":{"type":"string","description":"Filter by topic tag (optional, default: all topics)"},
                         "entry_id":{"type":"string","description":"Retrieve the complete entry for this wake-up entry identifier"},
                         "since":{"type":"string","description":"Return entries last written (filed or updated) at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"},
+                        "until":{"type":"string","description":"Return entries last written (filed or updated) at or before this RFC 3339 timestamp (optional, default: no upper bound)"},
                         "last_n":{"type":"integer","description":"Number of recent entries to read (default: 10)"}
                     }
                 }),
@@ -1180,7 +1246,8 @@ impl ToolName {
             | Self::McpTasksGet
             | Self::McpTasksUpdate
             | Self::McpTasksCancel
-            | Self::McpTasksImport => ToolRoutingCategory::LocalOnly,
+            | Self::McpTasksImport
+            | Self::GetDrawer => ToolRoutingCategory::LocalOnly,
             Self::TaskCreate
             | Self::TaskList
             | Self::TaskGet
@@ -1203,7 +1270,8 @@ impl ToolName {
             | Self::Status
             | Self::CheckDuplicate
             | Self::AddDrawer
-            | Self::DeleteDrawer => ToolRoutingCategory::RoutableDrawer,
+            | Self::DeleteDrawer
+            | Self::CorrectDrawer => ToolRoutingCategory::RoutableDrawer,
             Self::KgQuery | Self::KgAdd | Self::KgInvalidate | Self::KgTimeline | Self::KgStats => {
                 ToolRoutingCategory::RoutableKg
             }
@@ -1613,6 +1681,8 @@ where
                     ToolName::MigrationRecord => {
                         runtime.tool_migration_record(&arguments).await
                     }
+                    // Exact-ID read of the local palace only in this release (issue #156 PR 2).
+                    ToolName::GetDrawer => runtime.tool_get_drawer(&arguments).await,
                     // Not federated in this phase (skills/delegation), or has no wire counterpart
                     // at all (a single coordination event has no `GET .../events/{id}` route — only
                     // the paginated feed does; see `tool_coordination_event_get`'s doc comment).
@@ -1680,10 +1750,11 @@ where
                 ToolName::ListWings => runtime.tool_list_wings().await,
                 ToolName::ListRooms => runtime.tool_list_rooms(&arguments).await,
                 ToolName::GetTaxonomy => runtime.tool_get_taxonomy().await,
-                ToolName::Status => runtime.tool_status().await,
+                ToolName::Status => runtime.tool_status(&arguments).await,
                 ToolName::CheckDuplicate => runtime.tool_check_duplicate(&arguments).await,
                 ToolName::AddDrawer => runtime.tool_add_drawer(&arguments).await,
                 ToolName::DeleteDrawer => runtime.tool_delete_drawer(&arguments).await,
+                ToolName::CorrectDrawer => runtime.tool_correct_drawer(&arguments).await,
                 other => unreachable!(
                     "ToolName::routing() classified {other:?} as RoutableDrawer, \
                      but dispatch_tool's RoutableDrawer arm does not handle it"
@@ -2368,12 +2439,21 @@ where
             .as_deref()
             .map(parse_since_timestamp)
             .transpose()?
-            .unwrap_or_else(|| OffsetDateTime::now_utc() - Duration::days(1));
+            .unwrap_or_else(wake_up_window_start);
+        let budget_bytes = optional_usize(arguments, "budget_bytes")?
+            .unwrap_or(wake_up_budget::DEFAULT_BUDGET_BYTES)
+            .clamp(wake_up_budget::MIN_BUDGET_BYTES, wake_up_budget::MAX_BUDGET_BYTES);
+        let diary_max = optional_usize(arguments, "diary_max")?
+            .unwrap_or(wake_up_budget::DEFAULT_DIARY_MAX)
+            .clamp(1, wake_up_budget::MAX_DIARY_MAX);
+        // `diary_limit` stays a minimum: the cap never goes below it.
+        let diary_cap = diary_max.max(diary_limit);
 
         let identity = self.read_identity_text()?;
         let identity_packet =
             self.compile_identity_packet(arguments, &identity, Some("$.identity"))?;
-        let status = self.status_payload(false).await?;
+        let mut status =
+            self.status_payload(false, wake_up_budget::FAILURE_SCAN_LIMIT).await?;
         let latest_events = self
             .storage
             .operational_store()
@@ -2405,42 +2485,171 @@ where
         } else {
             Vec::new()
         };
-        let diary =
-            self.wake_up_diary_payload(agent_name.as_deref(), diary_since, diary_limit).await?;
+        let diary = self
+            .wake_up_diary_payload(agent_name.as_deref(), diary_since, diary_limit, diary_cap)
+            .await?;
 
-        let mut payload = json!({
+        // Section caps. The trimmable lists move out of the base response; the budget pass
+        // puts back what fits.
+        let failures = status["replication"]["recent_terminal_failures"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let failures_scanned = failures.len();
+        let mut groups = wake_up_budget::group_failures(&failures);
+        let capped_groups =
+            groups.split_off(groups.len().min(wake_up_budget::FAILURE_GROUPS_CAP));
+        let failure_operations = groups.iter().map(|(_, operations)| *operations).collect();
+        let failures = wake_up_budget::Entries::descending(
+            groups.into_iter().map(|(group, _)| group).collect(),
+            0,
+        );
+
+        let mut wings = status["wings"]
+            .as_object_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, count)| (name, count.as_u64().unwrap_or(0)))
+            .collect::<Vec<_>>();
+        wings.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let capped_wings = wings.split_off(wings.len().min(wake_up_budget::WINGS_CAP));
+        let wings = wake_up_budget::Entries::descending(
+            wings.into_iter().map(|(name, count)| json!([name, count])).collect(),
+            wake_up_budget::WINGS_FLOOR,
+        );
+
+        // An event already shown under the current project is not repeated in latest changes.
+        let latest_count = latest_changes.len();
+        let latest_changes = latest_changes
+            .into_iter()
+            .filter(|event| !project_changes.contains(event))
+            .collect::<Vec<_>>();
+        let latest_repeated = latest_count - latest_changes.len();
+
+        let mut base = json!({
             "identity_path": self.identity_path(),
             "identity": identity,
             "identity_packet": identity_packet,
             "status": status,
-            "latest_changes": latest_changes,
+            "latest_changes": [],
             "current_project": {
                 "wing": wing.as_ref().map(|wing| wing.as_str()).unwrap_or("unspecified"),
-                "changes": project_changes,
+                "changes": [],
                 "message": if wing.is_some() {
                     Value::Null
                 } else {
                     json!("Pass `wing` to include current project history.")
                 },
             },
-            "diary": diary,
+            "diary": diary.header,
         });
 
-        if let Some(router) = &self.federation {
-            if router.has_remotes() {
-                let fan_since = format_rfc3339(OffsetDateTime::now_utc() - Duration::days(1))?;
-                let cursors = BTreeMap::new();
-                let remote_changes =
-                    router.changes_fanout(Some(fan_since), Some(latest_limit), &cursors).await;
-                payload["remote_changes"] = json!(remote_changes);
-            }
+        let fan_since = format_rfc3339(wake_up_window_start())?;
+        let mut remote_names = Vec::new();
+        let mut remote = wake_up_budget::Entries::default();
+        if let Some(router) = self.federation.as_ref().filter(|router| router.has_remotes()) {
+            let cursors = BTreeMap::new();
+            let remote_changes = router
+                .changes_fanout(Some(fan_since.clone()), Some(latest_limit), &cursors)
+                .await;
+            let mut remote_changes = json!(remote_changes);
+            (remote_names, remote) = wake_up_budget::flatten_remote_events(&mut remote_changes);
+            base["remote_changes"] = remote_changes;
         }
 
-        Ok(payload)
+        let diary_floor = diary_limit.min(diary.entries.len());
+        let mut draft = wake_up_budget::WakeUpDraft {
+            base,
+            limit_bytes: budget_bytes,
+            remote,
+            remote_names,
+            remote_since: fan_since,
+            remote_limit: latest_limit,
+            latest: wake_up_budget::Entries::ascending(latest_changes, 0),
+            latest_repeated,
+            latest_feed: None,
+            failures,
+            failure_operations,
+            failure_cap_groups: capped_groups.len(),
+            failure_cap_operations: capped_groups.iter().map(|(_, operations)| operations).sum(),
+            failures_scanned,
+            wings,
+            wings_cap_count: capped_wings.len(),
+            wings_cap_drawers: capped_wings
+                .iter()
+                .map(|(_, count)| usize::try_from(*count).unwrap_or(usize::MAX))
+                .sum(),
+            project: wake_up_budget::Entries::ascending(
+                project_changes,
+                wake_up_budget::PROJECT_CHANGES_FLOOR,
+            ),
+            project_wing: wing.as_ref().map(|wing| wing.as_str().to_owned()),
+            project_feed: None,
+            diary: wake_up_budget::Entries::descending(diary.entries, diary_floor),
+            diary_updated: diary.updated,
+            diary_since: format_rfc3339(diary_since)?,
+        };
+        self.apply_wake_up_budget(&mut draft)
     }
 
-    async fn tool_status(&mut self) -> ToolResult<Value> {
-        let mut payload = self.status_payload(true).await?;
+    /// The budget pass: drop whole entries until the response fits `draft.limit_bytes` or every
+    /// section is at its floor.
+    fn apply_wake_up_budget(
+        &self,
+        draft: &mut wake_up_budget::WakeUpDraft,
+    ) -> ToolResult<Value> {
+        let mandatory_bytes = draft.mandatory_bytes()?;
+        if mandatory_bytes > draft.limit_bytes {
+            draft.trim_to_floors();
+            self.load_wake_up_change_feeds(draft)?;
+            return Ok(draft.render(mandatory_bytes, true)?.payload);
+        }
+        loop {
+            let rendered = draft.render(mandatory_bytes, false)?;
+            if rendered.measured <= draft.limit_bytes {
+                return Ok(rendered.payload);
+            }
+            if draft.trim_one().is_none() {
+                return Ok(draft.render(mandatory_bytes, true)?.payload);
+            }
+            self.load_wake_up_change_feeds(draft)?;
+        }
+    }
+
+    /// Read the change feed a trimmed change section's `retrieve` arguments are computed from.
+    fn load_wake_up_change_feeds(
+        &self,
+        draft: &mut wake_up_budget::WakeUpDraft,
+    ) -> ToolResult<()> {
+        for section in
+            [wake_up_budget::Section::LatestChanges, wake_up_budget::Section::ProjectChanges]
+        {
+            let Some(since) = draft.feed_needed(section)? else {
+                continue;
+            };
+            let events = self
+                .storage
+                .operational_store()
+                .get_changes_since(since, wake_up_budget::CHANGE_FEED_SCAN_LIMIT)
+                .map_tool_internal()?;
+            let feed = wake_up_budget::ChangeFeed {
+                since: format_rfc3339(since)?,
+                events: render_change_events(events)?,
+            };
+            match section {
+                wake_up_budget::Section::LatestChanges => draft.latest_feed = Some(feed),
+                _ => draft.project_feed = Some(feed),
+            }
+        }
+        Ok(())
+    }
+
+    async fn tool_status(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let failure_limit = optional_usize(arguments, "failure_limit")?
+            .unwrap_or(STATUS_DEFAULT_FAILURE_LIMIT)
+            .clamp(1, wake_up_budget::FAILURE_SCAN_LIMIT);
+        let mut payload = self.status_payload(true, failure_limit).await?;
         if let Some(router) = &self.federation {
             payload = router.status_merge(payload).await?;
             let local_wings: BTreeMap<String, usize> = payload["wings"]
@@ -2460,7 +2669,12 @@ where
         Ok(payload)
     }
 
-    async fn status_payload(&mut self, include_rooms: bool) -> ToolResult<Value> {
+    /// `failure_limit` bounds `replication.recent_terminal_failures` (newest first).
+    async fn status_payload(
+        &mut self,
+        include_rooms: bool,
+        failure_limit: usize,
+    ) -> ToolResult<Value> {
         let counts = self
             .storage
             .drawer_store()
@@ -2492,7 +2706,7 @@ where
         let backlog = self.outbox.backlog(None).map_tool()?;
         let failures = self
             .outbox
-            .list_failed(10)
+            .list_failed(failure_limit)
             .map_tool()?
             .into_iter()
             .map(|operation| {
@@ -3334,48 +3548,42 @@ where
                 loop {
                     // Fan out with a wider bounded window when local branch rows
                     // shadow remote candidates, matching local overlay semantics.
-                    let local_values: Vec<Value> = if include_local {
-                        self.search
-                            .search(
-                                self.storage.drawer_store(),
-                                &SearchQuery {
-                                    text: query.clone(),
-                                    wing: wing.clone(),
-                                    room: room.clone(),
-                                    limit: candidate_limit,
-                                    profile: self.config.embedding_profile,
-                                    view: view.clone(),
-                                    freshness: Some(freshness),
-                                },
-                            )
-                            .await
-                            .map_tool()?
-                            .into_iter()
-                            .map(|result| {
-                                let mut obj = json!({
-                                    "drawer_id": result.drawer_id,
-                                    "wing": result.wing,
-                                    "room": result.room,
-                                    "similarity": round_similarity(result.score),
-                                    "text": result.content,
-                                    "source_file": result.source_file,
-                                    "content_hash": hash_text(&result.content),
-                                    "origin": "local",
-                                });
-                                if result.stale {
-                                    obj["stale"] = json!(true);
-                                }
-                                if let Some(ref v) = result.view {
-                                    obj["view"] = json!(v);
-                                }
-                                insert_temporal_fields(&mut obj, &result);
-                                insert_local_provenance(&mut obj, &result, &palace_id);
-                                obj
-                            })
-                            .collect()
-                    } else {
-                        vec![]
-                    };
+                    // Corrections apply to local hits only; remote hits pass through as the
+                    // remote returned them (issue #156 PR 2).
+                    let (local_values, local_retracted): (Vec<Value>, Option<Value>) =
+                        if include_local {
+                            let page = self
+                                .search
+                                .search_corrected(
+                                    self.storage.drawer_store(),
+                                    self.storage.operational_store(),
+                                    &SearchQuery {
+                                        text: query.clone(),
+                                        wing: wing.clone(),
+                                        room: room.clone(),
+                                        limit: candidate_limit,
+                                        profile: self.config.embedding_profile,
+                                        view: view.clone(),
+                                        freshness: Some(freshness),
+                                    },
+                                )
+                                .await
+                                .map_tool()?;
+                            let values = page
+                                .results
+                                .iter()
+                                .map(|entry| {
+                                    let mut obj = local_search_result_json(&entry.result, &palace_id);
+                                    obj["content_hash"] = json!(hash_text(&entry.result.content));
+                                    obj["origin"] = json!("local");
+                                    entry.annotate_json(&mut obj);
+                                    obj
+                                })
+                                .collect();
+                            (values, page.retracted_json())
+                        } else {
+                            (vec![], None)
+                        };
                     let mut payload = router
                         .search(
                             local_values,
@@ -3403,6 +3611,9 @@ where
                         }
                         payload["prefer"] = json!(freshness.as_str());
                         payload["retrieved_at"] = json!(retrieved_at);
+                        if let Some(retracted) = local_retracted {
+                            payload["retracted"] = retracted;
+                        }
                         return Ok(payload);
                     }
                     candidate_limit = candidate_limit.saturating_mul(2).min(max_candidate_limit);
@@ -3410,10 +3621,11 @@ where
             }
         }
 
-        let results = self
+        let page: CorrectedSearch = self
             .search
-            .search(
+            .search_corrected(
                 self.storage.drawer_store(),
+                self.storage.operational_store(),
                 &SearchQuery {
                     text: query.clone(),
                     wing: wing.clone(),
@@ -3427,7 +3639,7 @@ where
             .await
             .map_tool()?;
 
-        let payload = json!({
+        let mut payload = json!({
             "query": query,
             "filters": {
                 "wing": wing.as_ref().map(|value| value.to_string()),
@@ -3436,26 +3648,15 @@ where
             },
             "prefer": freshness.as_str(),
             "retrieved_at": retrieved_at,
-            "results": results.into_iter().map(|result| {
-                let mut obj = json!({
-                    "drawer_id": result.drawer_id,
-                    "wing": result.wing,
-                    "room": result.room,
-                    "similarity": round_similarity(result.score),
-                    "text": result.content,
-                    "source_file": result.source_file,
-                });
-                if result.stale {
-                    obj["stale"] = json!(true);
-                }
-                if let Some(ref v) = result.view {
-                    obj["view"] = json!(v);
-                }
-                insert_temporal_fields(&mut obj, &result);
-                insert_local_provenance(&mut obj, &result, &palace_id);
+            "results": page.results.iter().map(|entry| {
+                let mut obj = local_search_result_json(&entry.result, &palace_id);
+                entry.annotate_json(&mut obj);
                 obj
             }).collect::<Vec<_>>()
         });
+        if let Some(retracted) = page.retracted_json() {
+            payload["retracted"] = retracted;
+        }
         Ok(payload)
     }
 
@@ -3517,6 +3718,8 @@ where
         let threshold =
             optional_f32(arguments, "threshold")?.unwrap_or(DEFAULT_DUPLICATE_THRESHOLD);
         let mut matches = self.find_duplicates(&content, threshold, None, None).await?;
+        // Local matches only: a remote's drawer IDs mean nothing to this correction store.
+        self.annotate_duplicate_corrections(&mut matches).await?;
 
         // ── Federation path ──
         if let Some(router) = &self.federation {
@@ -3720,6 +3923,8 @@ where
                     return Ok(result);
                 }
             }
+            let mut duplicates = duplicates;
+            self.annotate_duplicate_corrections(&mut duplicates).await?;
             let mut refusal = json!({
                 "success": false,
                 "reason": "duplicate",
@@ -4192,7 +4397,7 @@ where
         drawers.retain(|drawer| diary_entry_matches(drawer, updated_at(drawer), &filters));
 
         if drawers.is_empty() {
-            return Ok(json!({
+            let mut payload = json!({
                 "scope": "all_wings",
                 "agent": filters.agent_name.clone(),
                 "wing": filters.wing.as_ref().map(|wing| wing.as_str()),
@@ -4200,12 +4405,14 @@ where
                 "since": filters.since.map(format_rfc3339).transpose()?,
                 "entries": [],
                 "message": "No diary entries yet.",
-            }));
+            });
+            if let Some(until) = filters.until {
+                payload["until"] = json!(format_rfc3339(until)?);
+            }
+            return Ok(payload);
         }
 
-        drawers.sort_by(|left, right| {
-            updated_at(right).cmp(&updated_at(left)).then_with(|| right.filed_at.cmp(&left.filed_at))
-        });
+        drawers.sort_by(|left, right| diary_recency_order(left, right, &updated_at));
         let total = drawers.len();
         let entries = drawers
             .into_iter()
@@ -4216,7 +4423,7 @@ where
             })
             .collect::<ToolResult<Vec<_>>>()?;
 
-        Ok(json!({
+        let mut payload = json!({
             "scope": "all_wings",
             "agent": filters.agent_name.clone(),
             "wing": filters.wing.as_ref().map(|wing| wing.as_str()),
@@ -4225,7 +4432,11 @@ where
             "entries": entries,
             "total": total,
             "showing": total.min(filters.last_n),
-        }))
+        });
+        if let Some(until) = filters.until {
+            payload["until"] = json!(format_rfc3339(until)?);
+        }
+        Ok(payload)
     }
 
     async fn diary_read_detail(
@@ -4428,12 +4639,17 @@ where
         }))
     }
 
+    /// The wake-up diary window: every entry last written at or after `since`, plus older ones
+    /// until `minimum_entries` are selected, newest first. Only the newest `cap` are rendered;
+    /// `updated` lists the last-update time of every selected entry so the omitted ones can be
+    /// retrieved.
     async fn wake_up_diary_payload(
         &mut self,
         current_agent: Option<&str>,
         since: OffsetDateTime,
         minimum_entries: usize,
-    ) -> ToolResult<Value> {
+        cap: usize,
+    ) -> ToolResult<WakeUpDiary> {
         let room = parse_room_id(DIARY_ROOM)?;
         let mut drawers = self
             .storage
@@ -4448,11 +4664,9 @@ where
         let updated_at = |drawer: &DrawerRecord| {
             last_updated.get(&drawer.id).copied().unwrap_or(drawer.filed_at)
         };
-        drawers.sort_by(|left, right| {
-            updated_at(right).cmp(&updated_at(left)).then_with(|| right.filed_at.cmp(&left.filed_at))
-        });
+        drawers.sort_by(|left, right| diary_recency_order(left, right, &updated_at));
 
-        let entries = drawers
+        let selected = drawers
             .into_iter()
             .scan(0usize, |shown, drawer| {
                 if updated_at(&drawer) < since && *shown >= minimum_entries {
@@ -4463,8 +4677,10 @@ where
                 }
             })
             .collect::<Vec<_>>();
+        let updated = selected.iter().map(&updated_at).collect::<Vec<_>>();
+        let entries = selected.into_iter().take(cap).collect::<Vec<_>>();
 
-        // Bulk-fetch summaries for all entries in a single query.
+        // Bulk-fetch summaries for the rendered entries in a single query.
         let ids: Vec<DrawerId> = entries.iter().map(|d| d.id.clone()).collect();
         let summaries: std::collections::HashMap<DrawerId, String> = self
             .storage
@@ -4487,26 +4703,35 @@ where
             .collect::<ToolResult<Vec<_>>>()?;
 
         if entries.is_empty() {
-            return Ok(json!({
+            return Ok(WakeUpDiary {
+                header: json!({
+                    "scope": "all_wings",
+                    "current_agent": current_agent,
+                    "since": format_rfc3339(since)?,
+                    "minimum_entries": minimum_entries,
+                    "entries": [],
+                    "message": "No diary entries yet.",
+                }),
+                entries,
+                updated,
+            });
+        }
+
+        // `entries` and `showing` are filled in by the budget pass; `total` counts every entry
+        // the window selected.
+        Ok(WakeUpDiary {
+            header: json!({
                 "scope": "all_wings",
                 "current_agent": current_agent,
                 "since": format_rfc3339(since)?,
                 "minimum_entries": minimum_entries,
                 "entries": [],
-                "message": "No diary entries yet.",
-            }));
-        }
-
-        let showing = entries.len();
-        Ok(json!({
-            "scope": "all_wings",
-            "current_agent": current_agent,
-            "since": format_rfc3339(since)?,
-            "minimum_entries": minimum_entries,
-            "entries": entries,
-            "total": showing,
-            "showing": showing,
-        }))
+                "total": updated.len(),
+                "showing": 0,
+            }),
+            entries,
+            updated,
+        })
     }
 
     async fn tool_traverse(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -4987,6 +5212,478 @@ where
     /// `wing` and `source_file` describe the incoming drawer; without them only
     /// the content-based rules apply (as for `check_duplicate`). Freshness never
     /// affects this check: it uses pure semantic search.
+    /// Attach a `correction` member to every local duplicate match on a drawer that has a head
+    /// (issue #156). The match stays a match.
+    async fn annotate_duplicate_corrections(&self, matches: &mut [Value]) -> ToolResult<()> {
+        let drawers = matches
+            .iter()
+            .filter_map(|entry| {
+                let id = DrawerId::new(entry["id"].as_str()?).ok()?;
+                Some((id, entry["content_hash"].as_str()?.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        let markers = correction_markers(
+            &drawers,
+            self.storage.operational_store(),
+            self.storage.drawer_store(),
+        )
+        .await
+        .map_tool()?;
+        for entry in matches.iter_mut() {
+            let marker = entry["id"]
+                .as_str()
+                .and_then(|id| DrawerId::new(id).ok())
+                .and_then(|id| markers.get(&id));
+            if let Some(marker) = marker {
+                entry["correction"] = marker.to_json();
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a correction or withdrawal whose wing is routed to write to a remote palace
+    /// (`remote`, or `write: both`): corrections of remote-routed wings are not supported yet
+    /// (issue #156 PR 3). Diary-shaped places are always written locally, as for adds.
+    fn refuse_remote_routed_correction(&self, places: &[(WingId, RoomId)]) -> ToolResult<()> {
+        let Some(router) = &self.federation else { return Ok(()) };
+        for (wing, room) in places {
+            if wing.as_str() == SHARED_AGENT_DIARY_WING || room.as_str() == DIARY_ROOM {
+                continue;
+            }
+            let route = router.resolve_drawer_route(Some(wing.as_str()), Some(room.as_str()), None);
+            let routing = match router.resolve_write_target(&route) {
+                WriteTarget::Local => continue,
+                WriteTarget::Remote => "remote",
+                WriteTarget::Both => "write: both",
+            };
+            return Err(ToolError::InvalidParams(format!(
+                "wing `{wing}` (room `{room}`) is routed to write to a remote palace \
+                 ({routing}); corrections of remote-routed wings are not supported yet. \
+                 Nothing was stored."
+            )));
+        }
+        Ok(())
+    }
+
+    /// `agentpalace_correct_drawer` (issue #156): file a correction, or withdraw one.
+    async fn tool_correct_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let action = optional_string(arguments, "action")?.unwrap_or_else(|| "correct".to_owned());
+        let reason = required_string(arguments, "reason")?;
+        let added_by = optional_string(arguments, "added_by")?.unwrap_or_else(|| "mcp".to_owned());
+        let requested_operation_id = optional_string(arguments, "operation_id")?;
+        if requested_operation_id
+            .as_deref()
+            .is_some_and(|operation_id| operation_id.starts_with(DERIVED_OPERATION_ID_PREFIX))
+        {
+            return Err(ToolError::InvalidParams(format!(
+                "operation_id must not start with `{DERIVED_OPERATION_ID_PREFIX}`; that prefix is reserved for derived IDs"
+            )));
+        }
+        // The same attribution a local add records: owner `local` and the caller-asserted
+        // `added_by`, left out when it is not a valid agent name (as provenance does).
+        let actor = CorrectionActor {
+            owner: OwnerIdentity::Local,
+            agent: AgentAttribution::caller_asserted(added_by.as_str()).ok(),
+            credential: None,
+        };
+        match action.as_str() {
+            "correct" => {
+                self.correct_drawers(arguments, reason, added_by, actor, requested_operation_id)
+                    .await
+            }
+            "withdraw" => {
+                self.withdraw_drawer_correction(arguments, reason, actor, requested_operation_id)
+                    .await
+            }
+            other => Err(ToolError::InvalidParams(format!(
+                "action must be `correct` or `withdraw`, not `{other}`"
+            ))),
+        }
+    }
+
+    async fn correct_drawers(
+        &mut self,
+        arguments: &Value,
+        reason: String,
+        added_by: String,
+        actor: CorrectionActor,
+        requested_operation_id: Option<String>,
+    ) -> ToolResult<Value> {
+        if arguments.get("correction_id").is_some() {
+            return Err(ToolError::InvalidParams(
+                "`correction_id` applies to action `withdraw` only".to_owned(),
+            ));
+        }
+        let kind_name = required_string(arguments, "kind")?;
+        let kind = CorrectionKind::parse(&kind_name).ok_or_else(|| {
+            ToolError::InvalidParams(format!(
+                "kind must be one of superseded, corrected, retracted; got `{kind_name}`"
+            ))
+        })?;
+        let targets = required_string_array(arguments, "targets", true)?
+            .iter()
+            .map(|id| parse_drawer_id(id))
+            .collect::<ToolResult<Vec<_>>>()?;
+        if targets.len() > MAX_CORRECTION_TARGETS {
+            return Err(ToolError::InvalidParams(format!(
+                "a correction names 1 to {MAX_CORRECTION_TARGETS} targets, not {}",
+                targets.len()
+            )));
+        }
+        let content = optional_string(arguments, "content")?;
+        match (kind, &content) {
+            (CorrectionKind::Retracted, Some(_)) => {
+                return Err(ToolError::InvalidParams(
+                    "a retraction takes no `content`: it withdraws its targets with no replacement"
+                        .to_owned(),
+                ));
+            }
+            (CorrectionKind::Superseded | CorrectionKind::Corrected, None) => {
+                return Err(ToolError::InvalidParams(format!(
+                    "kind `{}` requires `content`, the current account",
+                    kind.as_str()
+                )));
+            }
+            (_, Some(content)) if content.trim().is_empty() => {
+                return Err(ToolError::InvalidParams("`content` cannot be blank".to_owned()));
+            }
+            _ => {}
+        }
+        let valid_to = optional_string(arguments, "valid_to")?
+            .map(|value| parse_date(&value))
+            .transpose()?;
+        let expected_heads = match arguments.get("expected_heads") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Object(map)) => map
+                .iter()
+                .map(|(target, head)| {
+                    let head = head.as_str().ok_or_else(|| {
+                        ToolError::InvalidParams(format!(
+                            "expected_heads[`{target}`] must be a correction ID string"
+                        ))
+                    })?;
+                    Ok((parse_drawer_id(target)?, head.to_owned()))
+                })
+                .collect::<ToolResult<BTreeMap<_, _>>>()?,
+            Some(_) => {
+                return Err(ToolError::InvalidParams(
+                    "expected_heads must be an object mapping target IDs to correction IDs"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        // The wing is the targets' wing; the replacement goes in the first target's room.
+        let found = self
+            .storage
+            .drawer_store()
+            .list_drawers(&DrawerFilter {
+                ids: targets.clone(),
+                include_all_views: true,
+                ..DrawerFilter::default()
+            })
+            .await
+            .map_tool()?;
+        let by_id = found.iter().map(|drawer| (drawer.id.clone(), drawer)).collect::<HashMap<_, _>>();
+        let federated = self.federation.is_some();
+        let (wing, room) = match targets.first().and_then(|id| by_id.get(id)) {
+            Some(first) => (first.wing.clone(), first.room.clone()),
+            None => {
+                // The first target is gone. A retry under an explicit operation_id that already
+                // filed a correction (the target was deleted since) takes the wing and room from
+                // that record, so begin_correction can replay it or report the key reused. A
+                // derived ID cannot be recovered: deriving it needs the wing.
+                let earlier = match &requested_operation_id {
+                    Some(operation_id) => {
+                        self.storage.correction_by_operation(&actor, operation_id).map_tool()?
+                    }
+                    None => None,
+                };
+                match earlier {
+                    Some(record) => (record.wing, record.room),
+                    None => {
+                        let missing =
+                            targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect();
+                        return correction_rejection(
+                            CorrectionRejection::TargetsMissing { target_ids: missing },
+                            federated,
+                        );
+                    }
+                }
+            }
+        };
+        let places = found
+            .iter()
+            .map(|drawer| (drawer.wing.clone(), drawer.room.clone()))
+            .chain(std::iter::once((wing.clone(), room.clone())))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.refuse_remote_routed_correction(&places)?;
+
+        let now = OffsetDateTime::now_utc();
+        let replacement = match &content {
+            Some(content) => Some(ProposedReplacement {
+                drawer_id: generated_drawer_id("drawer", wing.as_str(), room.as_str(), content, now)?,
+                room: room.clone(),
+                content_hash: hash_text(content),
+            }),
+            None => None,
+        };
+        let mut request = NewCorrection {
+            kind,
+            wing: wing.clone(),
+            targets,
+            expected_heads,
+            replacement,
+            reason,
+            valid_to,
+            actor,
+            operation_id: String::new(),
+        };
+        request.operation_id = match requested_operation_id {
+            Some(operation_id) => operation_id,
+            None => derived_correction_operation_id(&request).map_tool()?,
+        };
+
+        // Refuse an exact copy of any drawer, except this operation's own replacement left by
+        // an earlier, uncommitted attempt (a retry resumes it). A committed retry replays.
+        if let Some(content) = &content {
+            let earlier = self
+                .storage
+                .correction_by_operation(&request.actor, &request.operation_id)
+                .map_tool()?;
+            if earlier.as_ref().is_none_or(|record| record.state == CorrectionState::Pending) {
+                let own = earlier.and_then(|record| record.replacement_id);
+                let mut exact = self
+                    .find_duplicates(content, DEFAULT_DUPLICATE_THRESHOLD, Some(wing.as_str()), None)
+                    .await?
+                    .into_iter()
+                    .filter(|entry| entry["relation"] == "exact")
+                    .filter(|entry| {
+                        own.as_ref().is_none_or(|own| entry["id"].as_str() != Some(own.as_str()))
+                    })
+                    .collect::<Vec<_>>();
+                if !exact.is_empty() {
+                    self.annotate_duplicate_corrections(&mut exact).await?;
+                    return Ok(json!({
+                        "success": false,
+                        "reason": "duplicate",
+                        "message": "the replacement content is an exact copy of an existing drawer; nothing was stored",
+                        "matches": exact,
+                    }));
+                }
+            }
+        }
+
+        let record = match self.storage.begin_correction(&request).await.map_tool()? {
+            BeginCorrection::Rejected(rejection) => return correction_rejection(rejection, federated),
+            BeginCorrection::Replay(record) => return Ok(correction_response(&record, true)),
+            BeginCorrection::Fresh(record) | BeginCorrection::Resume(record) => record,
+        };
+        let replacement = match (&record.replacement_id, content) {
+            (Some(drawer_id), Some(content)) => {
+                // Filed exactly as agentpalace_add_drawer files a drawer, under the pinned ID.
+                let drawer = self
+                    .build_drawer_record(
+                        drawer_id.clone(),
+                        record.wing.clone(),
+                        record.room.clone(),
+                        None,
+                        None,
+                        String::new(),
+                        added_by,
+                        "mcp".to_owned(),
+                        content,
+                        now,
+                    )
+                    .await?;
+                Some(IngestCommitRequest {
+                    ingest_kind: "mcp_write".to_owned(),
+                    source_key: format!("mcp:{}", drawer_id.as_str()),
+                    source_file: String::new(),
+                    content_hash: drawer.content_hash.clone(),
+                    drawers: vec![drawer],
+                    duplicate_strategy: DuplicateStrategy::Error,
+                })
+            }
+            _ => None,
+        };
+        let commit_started = std::time::Instant::now();
+        let outcome =
+            self.storage.complete_correction(&record.correction_id, replacement).await.map_tool()?;
+        self.metrics.record("commit", commit_started.elapsed());
+        match outcome {
+            CompleteCorrection::Committed(record) => Ok(correction_response(&record, false)),
+            CompleteCorrection::Rejected(rejection) => correction_rejection(rejection, federated),
+        }
+    }
+
+    async fn withdraw_drawer_correction(
+        &mut self,
+        arguments: &Value,
+        reason: String,
+        actor: CorrectionActor,
+        requested_operation_id: Option<String>,
+    ) -> ToolResult<Value> {
+        for field in ["targets", "kind", "content", "valid_to", "expected_heads"] {
+            if arguments.get(field).is_some() {
+                return Err(ToolError::InvalidParams(format!(
+                    "`{field}` does not apply to action `withdraw`"
+                )));
+            }
+        }
+        let correction_id = required_non_blank_string(arguments, "correction_id")?;
+        let federated = self.federation.is_some();
+        let Some(withdrawn) =
+            self.storage.operational_store().get_correction(&correction_id).map_tool()?
+        else {
+            return correction_rejection(
+                CorrectionRejection::CorrectionNotFound { correction_id },
+                federated,
+            );
+        };
+        self.refuse_remote_routed_correction(&[(withdrawn.wing.clone(), withdrawn.room.clone())])?;
+        let mut request = NewWithdrawal {
+            correction_id,
+            wing: withdrawn.wing.clone(),
+            reason,
+            actor,
+            operation_id: String::new(),
+        };
+        request.operation_id = match requested_operation_id {
+            Some(operation_id) => operation_id,
+            None => derived_withdrawal_operation_id(&request).map_tool()?,
+        };
+        match self.storage.withdraw_correction(&request).await.map_tool()? {
+            WithdrawCorrection::Committed(record) => Ok(withdrawal_response(&record, false)),
+            WithdrawCorrection::Replay(record) => Ok(withdrawal_response(&record, true)),
+            WithdrawCorrection::Rejected(rejection) => correction_rejection(rejection, federated),
+        }
+    }
+
+    /// `agentpalace_get_drawer` (issue #156): one local drawer by ID with its correction history.
+    async fn tool_get_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
+        let Some(mut record) = self
+            .storage
+            .drawer_store()
+            .list_drawers(&DrawerFilter {
+                ids: vec![drawer_id.clone()],
+                include_all_views: true,
+                ..DrawerFilter::default()
+            })
+            .await
+            .map_tool()?
+            .into_iter()
+            .next()
+        else {
+            return Ok(json!({"found": false, "drawer_id": drawer_id.as_str()}));
+        };
+        // A locator-backed mined row stores no body: resolve its snippet from the source file
+        // as search does. `content_hash` stays the stored one, which corrections pin.
+        let stale = resolve_records(std::slice::from_mut(&mut record)).first().copied().unwrap_or(false);
+        let store = self.storage.operational_store();
+        let history = store.correction_history(&drawer_id).map_tool()?;
+        let chain = store.correction_chains(std::slice::from_ref(&drawer_id)).map_tool()?.remove(&drawer_id);
+
+        // Stored bodies of the chain's later links, to say where a link no longer applies.
+        let later = chain
+            .as_ref()
+            .map(|chain| chain.links.iter().skip(1).map(|link| link.target_id.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let stored: HashMap<DrawerId, String> = if later.is_empty() {
+            HashMap::new()
+        } else {
+            self.storage
+                .drawer_store()
+                .list_drawers(&DrawerFilter {
+                    ids: later,
+                    include_all_views: true,
+                    ..DrawerFilter::default()
+                })
+                .await
+                .map_tool()?
+                .into_iter()
+                .map(|drawer| (drawer.id, drawer.content_hash))
+                .collect()
+        };
+        let head = chain.as_ref().and_then(|chain| chain.links.first());
+        let target_changed =
+            head.is_some_and(|link| link.target_content_hash != record.content_hash);
+        let chain_json = chain.as_ref().map(|chain| {
+            let links = chain
+                .links
+                .iter()
+                .enumerate()
+                .map(|(index, link)| {
+                    let stored_hash = if index == 0 {
+                        Some(record.content_hash.as_str())
+                    } else {
+                        stored.get(&link.target_id).map(String::as_str)
+                    };
+                    let mut entry = json!({
+                        "drawer_id": link.target_id.as_str(),
+                        "correction_id": link.correction.correction_id,
+                        "kind": link.correction.kind.map(CorrectionKind::as_str),
+                    });
+                    match stored_hash {
+                        Some(hash) => entry["target_changed"] = json!(hash != link.target_content_hash),
+                        None => entry["missing"] = json!(true),
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>();
+            let end = match &chain.end {
+                CorrectionChainEnd::Current(id) => {
+                    json!({"kind": "current", "drawer_id": id.as_str()})
+                }
+                CorrectionChainEnd::Retracted => json!({"kind": "retracted"}),
+                CorrectionChainEnd::Truncated { next } => {
+                    json!({"kind": "truncated", "drawer_id": next.as_str()})
+                }
+            };
+            json!({"links": links, "end": end})
+        });
+
+        let mut provenance = RecordProvenance::for_local_record(&record, stale);
+        provenance.apply_local_palace_id(self.storage.palace_id());
+        let mut drawer = json!({
+            "drawer_id": record.id.as_str(),
+            "wing": record.wing.as_str(),
+            "room": record.room.as_str(),
+            "text": record.content,
+            "source_file": record.source_file,
+            "content_hash": record.content_hash,
+            "filed_at": format_rfc3339(record.filed_at.to_offset(time::UtcOffset::UTC))?,
+            "date": record.date.map(format_date),
+            "ingest_mode": record.ingest_mode,
+            "added_by": record.added_by,
+            "provenance": provenance.to_value(),
+        });
+        if stale {
+            // As on search results: the mined source changed since mining.
+            drawer["stale"] = json!(true);
+        }
+        let own = Some((&record.id, record.content_hash.as_str()));
+        Ok(json!({
+            "found": true,
+            "drawer": drawer,
+            "head_correction_id": head.map(|link| link.correction.correction_id.as_str()),
+            "target_changed": target_changed,
+            "corrections": history
+                .corrections
+                .iter()
+                .map(|correction| correction_record_json(correction, own))
+                .collect::<Vec<_>>(),
+            "introduced_by": history
+                .introduced_by
+                .as_ref()
+                .map_or(Value::Null, |correction| correction_record_json(correction, None)),
+            "chain": chain_json,
+        }))
+    }
+
     async fn find_duplicates(
         &mut self,
         content: &str,
@@ -6489,6 +7186,40 @@ fn summarize_change_event(event: &ChangeEvent, details: &Value) -> String {
             details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
         ),
         "drawer_deleted" => format!("{actor} deleted drawer {}", event.entity_id),
+        "drawer_corrected" | "drawer_correction_withdrawn" => {
+            let place = format!(
+                "{}/{}",
+                details.get("wing").and_then(Value::as_str).unwrap_or("unknown-wing"),
+                details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
+            );
+            let kind = details.get("kind").and_then(Value::as_str).unwrap_or("unknown-kind");
+            let targets = details
+                .get("targets")
+                .and_then(Value::as_array)
+                .map(|targets| {
+                    targets.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+                })
+                .unwrap_or_default();
+            let replacement = details.get("replacement").and_then(Value::as_str);
+            if event.event_type == "drawer_corrected" {
+                match replacement {
+                    Some(replacement) => format!(
+                        "{actor} marked {targets} in {place} {kind}; current account {replacement}"
+                    ),
+                    None => format!("{actor} marked {targets} in {place} {kind}"),
+                }
+            } else {
+                let withdraws = details.get("withdraws").and_then(Value::as_str).unwrap_or("?");
+                match replacement {
+                    Some(replacement) => format!(
+                        "{actor} withdrew {kind} correction {withdraws} of {targets} in {place}; {replacement} stays an ordinary drawer"
+                    ),
+                    None => format!(
+                        "{actor} withdrew {kind} correction {withdraws} of {targets} in {place}"
+                    ),
+                }
+            }
+        }
         "diary_written" => format!(
             "{actor} wrote diary entry on {}",
             details.get("topic").and_then(Value::as_str).unwrap_or("general")
@@ -6604,6 +7335,198 @@ fn insert_local_provenance(obj: &mut Value, result: &agentpalace_core::SearchRes
         provenance.apply_local_palace_id(palace_id);
         obj["provenance"] = provenance.to_value();
     }
+}
+
+/// One local search result as `agentpalace_search` returns it, before any correction member.
+fn local_search_result_json(result: &agentpalace_core::SearchResult, palace_id: &str) -> Value {
+    let mut obj = json!({
+        "drawer_id": result.drawer_id,
+        "wing": result.wing,
+        "room": result.room,
+        "similarity": round_similarity(result.score),
+        "text": result.content,
+        "source_file": result.source_file,
+    });
+    if result.stale {
+        obj["stale"] = json!(true);
+    }
+    if let Some(ref v) = result.view {
+        obj["view"] = json!(v);
+    }
+    insert_temporal_fields(&mut obj, result);
+    insert_local_provenance(&mut obj, result, palace_id);
+    obj
+}
+
+/// One correction or withdrawal row as `agentpalace_get_drawer` reports it. With `drawer`, the
+/// entry also says whether that drawer's stored body differs from the body the row pinned.
+fn correction_record_json(record: &CorrectionRecord, drawer: Option<(&DrawerId, &str)>) -> Value {
+    let mut value = json!({
+        "correction_id": record.correction_id,
+        "action": record.action.as_str(),
+        "kind": record.kind.map(CorrectionKind::as_str),
+        "wing": record.wing.as_str(),
+        "room": record.room.as_str(),
+        "reason": record.reason,
+        "valid_to": record.valid_to.map(format_date),
+        "recorded_at": record.recorded_at.and_then(|at| format_rfc3339(at).ok()),
+        "by": correction_actor_json(&record.actor),
+        "targets": record.targets.iter().map(|target| json!({
+            "drawer_id": target.target_id.as_str(),
+            "content_hash": target.content_hash,
+        })).collect::<Vec<_>>(),
+        "replacement_drawer_id": record.replacement_id.as_ref().map(DrawerId::as_str),
+    });
+    if record.withdraws_id.is_some() {
+        value["withdraws"] = json!(record.withdraws_id);
+    } else {
+        value["withdrawn"] = record
+            .withdrawal
+            .as_ref()
+            .map_or(Value::Null, |withdrawal| correction_record_json(withdrawal, None));
+    }
+    if let Some((drawer_id, stored_hash)) = drawer {
+        if let Some(target) = record.targets.iter().find(|target| target.target_id == *drawer_id) {
+            value["target_changed"] = json!(target.content_hash != stored_hash);
+        }
+    }
+    value
+}
+
+/// The result of a committed (or replayed) correction.
+fn correction_response(record: &CorrectionRecord, replayed: bool) -> Value {
+    let mut value = json!({
+        "success": true,
+        "action": "correct",
+        "correction_id": record.correction_id,
+        "kind": record.kind.map(CorrectionKind::as_str),
+        "wing": record.wing.as_str(),
+        "room": record.room.as_str(),
+        "targets": record.targets.iter().map(|target| target.target_id.as_str()).collect::<Vec<_>>(),
+        "replacement_drawer_id": record.replacement_id.as_ref().map(DrawerId::as_str),
+        "reason": record.reason,
+        "valid_to": record.valid_to.map(format_date),
+        "recorded_at": record.recorded_at.and_then(|at| format_rfc3339(at).ok()),
+        "by": correction_actor_json(&record.actor),
+        "operation_id": record.operation_id,
+        "replayed": replayed,
+    });
+    if let Some(withdrawal) = &record.withdrawal {
+        value["withdrawn"] = json!({
+            "withdrawal_id": withdrawal.correction_id,
+            "reason": withdrawal.reason,
+            "recorded_at": withdrawal.recorded_at.and_then(|at| format_rfc3339(at).ok()),
+            "by": correction_actor_json(&withdrawal.actor),
+        });
+        value["message"] = json!(
+            "this operation_id already filed this correction, and it has since been withdrawn; nothing was written. Pass a new operation_id to file it again."
+        );
+    }
+    value
+}
+
+/// The result of a committed (or replayed) withdrawal.
+fn withdrawal_response(record: &CorrectionRecord, replayed: bool) -> Value {
+    json!({
+        "success": true,
+        "action": "withdraw",
+        "withdrawal_id": record.correction_id,
+        "correction_id": record.withdraws_id,
+        "wing": record.wing.as_str(),
+        "room": record.room.as_str(),
+        "reason": record.reason,
+        "recorded_at": record.recorded_at.and_then(|at| format_rfc3339(at).ok()),
+        "by": correction_actor_json(&record.actor),
+        "operation_id": record.operation_id,
+        "replayed": replayed,
+    })
+}
+
+/// A storage refusal of a correction or withdrawal as a tool result. Invalid input is a
+/// parameter error; every other refusal is data (`success: false` with a `reason`), and in
+/// every case nothing was stored.
+fn correction_rejection(rejection: CorrectionRejection, federated: bool) -> ToolResult<Value> {
+    let value = match rejection {
+        CorrectionRejection::InvalidInput { message } => {
+            return Err(ToolError::InvalidParams(message));
+        }
+        CorrectionRejection::HeadMismatch { mismatches } => json!({
+            "reason": "head_mismatch",
+            "message": "expected_heads does not match the targets' current heads; nothing was stored. Pass, for each target that is already corrected, its actual head (`actual_head`), and no entry for a target that is not.",
+            "mismatches": mismatches.iter().map(|mismatch| json!({
+                "target_id": mismatch.target_id.as_str(),
+                "expected_head": mismatch.expected,
+                "actual_head": mismatch.actual,
+            })).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::Cycle { replacement_id, target_id } => json!({
+            "reason": "cycle",
+            "message": format!("the replacement `{replacement_id}` already leads back to target `{target_id}`; nothing was stored"),
+            "replacement_drawer_id": replacement_id.as_str(),
+            "target_id": target_id.as_str(),
+        }),
+        CorrectionRejection::TargetsMissing { target_ids } => json!({
+            "reason": "targets_missing",
+            "message": if federated {
+                "these targets are not in the local palace; nothing was stored. Corrections of drawers held by a remote palace are not supported yet."
+            } else {
+                "these targets do not exist; nothing was stored"
+            },
+            "target_ids": target_ids.iter().map(DrawerId::as_str).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::TargetNotCorrectable { targets } => json!({
+            "reason": "target_not_correctable",
+            "message": "only authored and diary drawers can be corrected; mined or imported drawers are fixed at their source. Nothing was stored.",
+            "targets": targets.iter().map(|target| json!({
+                "target_id": target.target_id.as_str(),
+                "ingest_mode": target.ingest_mode,
+            })).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::TargetInAnotherWing { targets } => json!({
+            "reason": "target_in_another_wing",
+            "message": "all targets of one correction must be in one wing; nothing was stored",
+            "targets": targets.iter().map(|target| json!({
+                "target_id": target.target_id.as_str(),
+                "wing": target.wing.as_str(),
+            })).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::ReplacementExists { drawer_id } => json!({
+            "reason": "replacement_exists",
+            "message": "the generated replacement ID is already in use; retry with a new operation_id",
+            "replacement_drawer_id": drawer_id.as_str(),
+        }),
+        CorrectionRejection::ReplacementIdTaken { drawer_id, content_hash } => json!({
+            "reason": "replacement_id_taken",
+            "message": "the replacement ID pinned by this operation holds another body; the correction stays pending and was not committed",
+            "replacement_drawer_id": drawer_id.as_str(),
+            "content_hash": content_hash,
+        }),
+        CorrectionRejection::OperationReused { operation_id, .. } => json!({
+            "reason": "operation_reused",
+            "message": "this operation_id was already used with a different request; nothing was stored",
+            "operation_id": operation_id,
+        }),
+        CorrectionRejection::CorrectionNotFound { correction_id } => json!({
+            "reason": "correction_not_found",
+            "message": "no committed correction has this ID in the local palace; nothing was stored",
+            "correction_id": correction_id,
+        }),
+        CorrectionRejection::CorrectionInAnotherWing { correction_id, wing } => json!({
+            "reason": "correction_in_another_wing",
+            "message": "the correction is in another wing; nothing was stored",
+            "correction_id": correction_id,
+            "wing": wing.as_str(),
+        }),
+        CorrectionRejection::AlreadyWithdrawn { correction_id, withdrawal_id } => json!({
+            "reason": "already_withdrawn",
+            "message": "the correction was already withdrawn; nothing was stored",
+            "correction_id": correction_id,
+            "withdrawal_id": withdrawal_id,
+        }),
+    };
+    let mut value = value;
+    value["success"] = json!(false);
+    Ok(value)
 }
 
 fn insert_temporal_fields(obj: &mut Value, result: &agentpalace_core::SearchResult) {
@@ -7089,6 +8012,8 @@ struct DiaryReadFilters {
     topic: Option<String>,
     entry_id: Option<DrawerId>,
     since: Option<OffsetDateTime>,
+    /// Inclusive upper bound on an entry's last update (filed or updated); `None` is unbounded.
+    until: Option<OffsetDateTime>,
     last_n: usize,
 }
 
@@ -7112,9 +8037,57 @@ impl DiaryReadFilters {
                     .unwrap_or_else(|| now - Duration::days(1)),
             )
         };
+        let until = if entry_id.is_some() {
+            None
+        } else {
+            optional_string(arguments, "until")?
+                .as_deref()
+                .map(|value| parse_rfc3339_argument("until", value))
+                .transpose()?
+        };
         let last_n = optional_usize(arguments, "last_n")?.unwrap_or(10);
-        Ok(Self { agent_name, wing, topic, entry_id, since, last_n })
+        Ok(Self { agent_name, wing, topic, entry_id, since, until, last_n })
     }
+}
+
+fn parse_rfc3339_argument(field: &str, value: &str) -> ToolResult<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339).map_err(|_| {
+        ToolError::InvalidParams(format!(
+            "invalid `{field}` timestamp `{value}`; expected ISO 8601 e.g. 2026-05-08T10:00:00Z"
+        ))
+    })
+}
+
+/// Diary recency: last update newest first, then filing time newest first, then entry id, so
+/// wake-up and `diary_read` list entries in the same, fully determined order.
+fn diary_recency_order(
+    left: &DrawerRecord,
+    right: &DrawerRecord,
+    updated_at: &impl Fn(&DrawerRecord) -> OffsetDateTime,
+) -> std::cmp::Ordering {
+    updated_at(right)
+        .cmp(&updated_at(left))
+        .then_with(|| right.filed_at.cmp(&left.filed_at))
+        .then_with(|| left.id.as_str().cmp(right.id.as_str()))
+}
+
+/// Default start of wake-up's 24-hour windows (diary and remote changes), truncated to the
+/// whole second. The fixed width keeps the response size, and so the budget's selection, the
+/// same across calls on an unchanged palace.
+fn wake_up_window_start() -> OffsetDateTime {
+    let start = OffsetDateTime::now_utc() - Duration::days(1);
+    start.replace_nanosecond(0).unwrap_or(start)
+}
+
+/// The wake-up diary window before the budget pass (see `wake_up_diary_payload`).
+#[derive(Debug)]
+struct WakeUpDiary {
+    /// The `diary` object with an empty `entries` array.
+    header: Value,
+    /// Rendered entries, newest first, at most the diary cap.
+    entries: Vec<Value>,
+    /// Last-update time of every selected entry, newest first.
+    updated: Vec<OffsetDateTime>,
 }
 
 fn parse_since_timestamp(value: &str) -> ToolResult<OffsetDateTime> {
@@ -7137,6 +8110,11 @@ fn diary_entry_matches(
     }
     if let Some(since) = filters.since {
         if updated_at < since {
+            return false;
+        }
+    }
+    if let Some(until) = filters.until {
+        if updated_at > until {
             return false;
         }
     }
@@ -7455,6 +8433,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    mod wake_up_budget;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -9773,18 +10753,25 @@ mod tests {
             latest.iter().any(|event| event["event_type"] == "diary_written"),
             "expected diary_written in latest changes: {payload}"
         );
+        // The drawer event belongs to the current project, so it is shown there and not
+        // repeated in latest changes (#146).
         assert!(
-            latest.iter().any(|event| event["summary"]
+            !latest.iter().any(|event| event["summary"]
                 .as_str()
                 .unwrap()
                 .contains("wakeup-agent added drawer")),
-            "expected drawer summary in latest changes: {payload}"
+            "project event must not be repeated in latest changes: {payload}"
+        );
+        assert_eq!(
+            payload["budget"]["sections"]["latest_changes"]["repeated_in_current_project"],
+            1
         );
 
         let project = payload["current_project"]["changes"].as_array().unwrap();
         assert_eq!(project.len(), 1);
         assert_eq!(project[0]["event_type"], "drawer_added");
         assert_eq!(project[0]["details"]["wing"], "wing_wakeup_project");
+        assert!(project[0]["summary"].as_str().unwrap().contains("wakeup-agent added drawer"));
     }
 
     #[tokio::test]
@@ -14598,6 +15585,8 @@ mod tests {
         assert_eq!(ToolName::CheckDuplicate.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::AddDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::DeleteDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
+        assert_eq!(ToolName::CorrectDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
+        assert_eq!(ToolName::GetDrawer.routing(), ToolRoutingCategory::LocalOnly);
 
         // RoutableKg tools
         assert_eq!(ToolName::KgQuery.routing(), ToolRoutingCategory::RoutableKg);
@@ -17360,4 +18349,7 @@ mod tests {
             search: agentpalace_config::SearchRuntimeConfig::defaults(),
         }
     }
+
+    /// Drawer correction tools and search (issue #156 PR 2): `src/tests/corrections.rs`.
+    mod corrections;
 }
