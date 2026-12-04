@@ -362,6 +362,54 @@ Semantic/content similarity is *not* used as replay detection: a duplicate with
 a different stable `drawer_id` is an authoritative 409 conflict, not
 convergence.
 
+#### The change feed: `GET /v1/changes`
+
+Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
+1–200), `cursor` (optional, opaque). The response is
+`{ "events": [...], "next_cursor": <string|null>, "resume_cursor": <string|null> }`.
+
+- **Order is commit order.** Each change-log row carries a commit sequence
+  (`change_log.seq`, an `AUTOINCREMENT` integer that SQLite assigns in commit
+  order, migration `0013_change_log_commit_sequence`). The feed is ordered by it,
+  and a cursor resumes strictly after it. `occurred_at` is when the write's request
+  started, so a write that commits later can carry an earlier timestamp; it is
+  display data and the `since` filter only. Before this change the feed was ordered
+  by `(occurred_at, rowid)`, so such an event could land behind a follower's cursor
+  and never be delivered (issue #191).
+- **`next_cursor`** is non-null only when more events exist right now, and `null`
+  on the last page, as before. Pass it back as `cursor` to read the next page.
+- **`resume_cursor`** is always set by servers that advertise
+  `changes_commit_order`, including on the last page and on a page whose events
+  were all filtered out for the token. It equals `next_cursor` when there is a next
+  page. On the last page it is the end of the log as that request saw it. With no
+  events and no input cursor it is the current end of the log, so a new follower
+  can start "from now". Pass it back as `cursor` later to receive only events
+  committed afterwards, with no `since` timestamp and so no clock skew or boundary
+  duplicates. Like `next_cursor`, it is computed before diary and wing-visibility
+  filtering, so it moves past events the token cannot see without showing them.
+  Older servers do not send the field; clients read it as `null`.
+- **`since` and `cursor` together.** Both apply: events must come after the cursor
+  *and* have `occurred_at >= since`. (Older servers ignored `since` when a cursor
+  was given.) The MCP client sends the caller's `since` on every page, which is
+  harmless because it does not change between pages.
+- **Cursor format.** Cursors are opaque; pass them back unchanged. Current cursors
+  look like `cs1:<seq>`. A legacy cursor from an older server
+  (`<rfc3339>|<rowid>`) is still accepted, but its rowid is not trusted as a
+  sequence position: it is treated as `since = <its timestamp>` (the later of that
+  and any explicit `since`) with no sequence cursor. That can re-deliver events at
+  or after the timestamp, including the event the cursor pointed at, but it can never
+  skip one. The response then carries a current `cs1:` `resume_cursor` to switch to.
+  Any other cursor string is a **400 `invalid_params`**.
+- **Cursor ahead of the log.** If a cursor's position is past the end of the
+  palace's change log, the log was reset or the palace was restored from an older
+  copy. The server answers **400 `invalid_params`** with a message saying the
+  cursor is ahead of the change log and the caller must discard it and start again
+  from a full read. It does not return an empty page, which would leave the
+  follower waiting forever.
+
+The `"changes_commit_order"` capability means exactly this: the feed is
+commit-ordered and every `GET /v1/changes` response carries `resume_cursor`.
+
 ### 1.5 Authorization scopes
 
 A token with no `scopes` field (§1.1) may do anything any route allows. A scoped
@@ -949,9 +997,17 @@ Through the MCP server, federated wings fan out across reads:
 - **`agentpalace_wake_up`** — when federation is active, the response gains
   `remote_changes`: a per-remote map of the last 24 h of change events (each event
   carries `origin: "remote:<name>"`), with unreachable remotes shown as
-  `{ "unreachable": true, "error": "..." }` and a `next_cursor` per remote.
+  `{ "unreachable": true, "error": "..." }` and a `next_cursor` and
+  `resume_cursor` per remote (the remote's own `GET /v1/changes` fields).
 - **`agentpalace_get_changes_since`** — merges local and remote change feeds,
-  annotates origin, and accepts per-remote `cursors` for continuation.
+  annotates origin, and accepts per-remote `cursors` for continuation. Each entry
+  in `remotes` is `{ next_cursor, resume_cursor, count }`: `next_cursor` is
+  non-null only while that remote has more pages, and `resume_cursor` is its
+  always-present resume position (`null` from a remote without
+  `changes_commit_order`). Either can be passed back in `cursors`. A remote that
+  rejects a cursor as ahead of its log appears as `{ "unreachable": true, "error":
+  "..." }` with that message; drop the cursor for that remote and read again.
+  The local half of the tool still reads by `since` timestamp only.
 
 > **Clock-skew caveat:** persist and pass back the per-origin cursors rather than
 > comparing timestamps across machines. Cross-machine `occurred_at` ordering is
@@ -1175,13 +1231,12 @@ unconditionally.
 `next_cursor` on `GET /v1/coordination/events` and `GET /v1/coordination/inbox` is a
 string that encodes only `coordination_events.sequence` / the message's local
 sequence — an `AUTOINCREMENT` integer, already monotonic per palace. Pass it back
-verbatim; do not parse it, and do not do arithmetic on it. This is deliberately
-**not** the `"{rfc3339}|{rowid}"` shape `encode_cursor` uses for `GET /v1/changes`
-(§1.4): that format carries a timestamp because `/v1/changes` supports a `since`
-parameter and therefore needs time ordering, while the coordination feeds have no
-`since` — a bare sequence satisfies "cursors support restart-safe delivery without
-relying on synchronized clocks" more directly than reusing a timestamp-bearing
-format would. Cursors are per-origin: a cursor from one palace means nothing to
+verbatim; do not parse it, and do not do arithmetic on it. `GET /v1/changes` now
+works the same way, with its own `cs1:<seq>` commit-sequence cursor (§1.4); its
+older `"{rfc3339}|{rowid}"` cursors carried a timestamp and are accepted only as a
+`since` bound. A bare sequence satisfies "cursors support restart-safe delivery
+without relying on synchronized clocks" more directly than a timestamp-bearing
+format. Cursors are per-origin: a cursor from one palace means nothing to
 another, so a client combining several remotes keeps one cursor per remote (as
 `agentpalace_get_changes_since` already does for the generic feed) rather than
 comparing or merge-sorting them.

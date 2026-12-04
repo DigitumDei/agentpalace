@@ -503,7 +503,7 @@ impl ToolName {
         match self {
             Self::WakeUp => ToolDefinition {
                 name: self.as_str(),
-                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` is provided per remote for continuation via agentpalace_get_changes_since.",
+                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -754,13 +754,13 @@ impl ToolName {
             },
             Self::GetChangesSince => ToolDefinition {
                 name: self.as_str(),
-                description: "Get all palace changes since a given timestamp. Call this at session start (or when coordinating with teammates) to catch up on what other agents have written. Returns events in chronological order with operation type, affected entity, actor, and timestamp. When federation is active, remote changes are merged in: each event carries an `origin` field (`\"local\"` or `\"remote:<name>\"`), and a top-level `remotes` object reports per-remote `{ next_cursor, count }` or `{ unreachable: true, error }`. CLOCK-SKEW CAVEAT: timestamps across machines are not directly comparable. Persist the per-origin `next_cursor` values from `remotes` and pass them back via `cursors` rather than reusing a single max-timestamp across origins. `limit` applies per origin (local and each remote each receive `limit` events independently).",
+                description: "Get all palace changes since a given timestamp. Call this at session start (or when coordinating with teammates) to catch up on what other agents have written. Returns events in chronological order with operation type, affected entity, actor, and timestamp. When federation is active, remote changes are merged in: each event carries an `origin` field (`\"local\"` or `\"remote:<name>\"`), and a top-level `remotes` object reports per-remote `{ next_cursor, resume_cursor, count }` or `{ unreachable: true, error }`. `next_cursor` is non-null only while that remote has more pages; `resume_cursor` is the remote's resume position, set on every page including the last (null when the remote does not advertise `changes_commit_order`). CLOCK-SKEW CAVEAT: timestamps across machines are not directly comparable. Persist one cursor per remote from `remotes` (`next_cursor` while it is non-null, otherwise `resume_cursor`) and pass it back via `cursors` rather than reusing a single max-timestamp across origins. `limit` applies per origin (local and each remote each receive `limit` events independently).",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "since":{"type":"string","description":"ISO 8601 timestamp — return only events after this point (optional, default: epoch)"},
                         "limit":{"type":"integer","description":"Max events to return per origin (default 50)"},
-                        "cursors":{"type":"object","description":"Per-remote opaque cursor strings from a previous response's `remotes.<name>.next_cursor`. Pass back to continue pagination for specific remotes without re-fetching already-seen events.","additionalProperties":{"type":"string"}}
+                        "cursors":{"type":"object","description":"Per-remote opaque cursor strings from a previous response's `remotes.<name>.next_cursor` or `remotes.<name>.resume_cursor`. Pass back to continue from that position for specific remotes without re-fetching already-seen events. The remote applies both the cursor and `since`. A remote whose change log was reset or restored rejects a cursor that is ahead of it (reported as `unreachable` with that error); drop the cursor and read again without it.","additionalProperties":{"type":"string"}}
                     }
                 }),
             },
@@ -5109,6 +5109,7 @@ where
                         name.clone(),
                         json!({
                             "next_cursor": result["next_cursor"],
+                            "resume_cursor": result["resume_cursor"],
                             "count": event_count,
                         }),
                     );
@@ -14149,6 +14150,7 @@ mod tests {
     struct LibMockRemote {
         changes_events: Vec<agentpalace_federation::ChangeEventDto>,
         changes_next_cursor: Option<String>,
+        changes_resume_cursor: Option<String>,
         search_results: Vec<agentpalace_federation::RemoteDrawerResult>,
         fail: bool,
         /// Bumped by every `coordination_*` method this mock implements. Lets a test assert a
@@ -14186,6 +14188,7 @@ mod tests {
             Self {
                 changes_events: vec![],
                 changes_next_cursor: None,
+                changes_resume_cursor: None,
                 search_results: vec![],
                 fail: false,
                 coordination_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -14300,6 +14303,7 @@ mod tests {
             Ok(agentpalace_federation::ChangesResponse {
                 events: self.changes_events.clone(),
                 next_cursor: self.changes_next_cursor.clone(),
+                resume_cursor: self.changes_resume_cursor.clone(),
             })
         }
         async fn ingest_batch(
@@ -14532,9 +14536,20 @@ mod tests {
         mock_hub.changes_events =
             vec![make_dto_event("drawer_added", "2026-06-10T12:00:00Z", "remote-entity-1")];
         mock_hub.changes_next_cursor = Some("cursor-hub-1".to_owned());
+        mock_hub.changes_resume_cursor = Some("cursor-hub-1".to_owned());
+        // A second remote that predates `resume_cursor`.
+        let mock_old = LibMockRemote {
+            changes_events: vec![make_dto_event(
+                "drawer_added",
+                "2026-06-10T12:00:01Z",
+                "remote-entity-2",
+            )],
+            ..LibMockRemote::default()
+        };
 
         let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
         remotes.insert("hub".to_owned(), Arc::new(mock_hub));
+        remotes.insert("old".to_owned(), Arc::new(mock_old));
         let router = make_lib_router(remotes);
 
         let harness = test_harness_with_mock_router(router).await;
@@ -14579,7 +14594,12 @@ mod tests {
 
         // remotes.hub should have next_cursor and the stub's event count.
         assert_eq!(payload["remotes"]["hub"]["next_cursor"], "cursor-hub-1");
+        assert_eq!(payload["remotes"]["hub"]["resume_cursor"], "cursor-hub-1");
         assert_eq!(payload["remotes"]["hub"]["count"], 1);
+        // An older remote: resume_cursor is reported, as null.
+        let old = payload["remotes"]["old"].as_object().unwrap();
+        assert_eq!(old.get("resume_cursor"), Some(&Value::Null), "{payload}");
+        assert_eq!(old.get("next_cursor"), Some(&Value::Null), "{payload}");
     }
 
     #[tokio::test]
