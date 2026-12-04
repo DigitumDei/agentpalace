@@ -29,8 +29,9 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 
 - Palace root contains `storage.sqlite3` for operational state.
 - Palace root contains `lancedb/` for drawer vectors and retrieval data.
-- `storage.sqlite3` also contains provider-neutral agent lineages, reviewed self-observations,
-  review history, and model/harness migration records used to compile identity packets.
+- `storage.sqlite3` also contains provider-neutral agent lineages, self-observations
+  (provisional, candidate, and reviewed), review history, and model/harness migration records
+  used to compile identity packets.
 - Mined project files are stored as **locator rows** (byte/line ranges resolved lazily from
   the checkout), tagged with **repository-view metadata** so canonical snapshots and branch
   deltas coexist and compose at search time. See [Mined Storage](Mined-Storage.md).

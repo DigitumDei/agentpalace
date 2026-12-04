@@ -169,8 +169,8 @@ Full index: [docs/README.md](docs/README.md).
 - [CLI surface](docs/CLI-Surface.md) — all commands and flags
 - [Config schema](docs/Config-Schema.md) — `~/.agentpalace/config.json`
 - [Release scope](docs/Release-Scope.md) — what ships, what's deferred, the 75 MCP tools
-- [Self-continuity](docs/Self-Continuity.md) — lineages, reviewed self-observations, identity
-  packets, and model/harness migrations
+- [Self-continuity](docs/Self-Continuity.md) — lineages, provisional and durable self-observations,
+  identity packets, and model/harness migrations
 - [Low-CPU mode](docs/Operator-Low-CPU.md) — constrained environments
 - [Cloud environment](docs/Cloud-Environment.md) — building and testing in a cloud sandbox or CI runner
 - [Mined storage](docs/Mined-Storage.md) — locator model, repository views, stale semantics, discovery rules
