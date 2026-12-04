@@ -1107,6 +1107,12 @@ Through the MCP server, federated wings fan out across reads:
   carries `origin: "remote:<name>"`), with unreachable remotes shown as
   `{ "unreachable": true, "error": "..." }` and a `next_cursor` and
   `resume_cursor` per remote (the remote's own `GET /v1/changes` fields).
+  Remote events are the first section the wake-up budget trims (issue #146): dropped
+  events are counted in a top-level `remote_changes_omitted` object whose `retrieve`
+  is the `agentpalace_get_changes_since` call (`since` and `limit` as wake-up used
+  them) that returns the same remote pages; keep its events whose `origin` is
+  `remote:<name>`. See
+  [Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
 - **`agentpalace_get_changes_since`** — merges local and remote change feeds,
   annotates origin, and accepts per-remote `cursors` for continuation. Each entry
   in `remotes` is `{ next_cursor, resume_cursor, count }`: `next_cursor` is

@@ -832,8 +832,18 @@ async fn wake_up_shows_correction_and_withdrawal_events() {
     let replacement = replacement.unwrap();
     withdraw_ok(&h, &correction).await;
 
+    // With the project wing given, its events are listed under `current_project` and are not
+    // repeated in `latest_changes` (#146). Without it they are in `latest_changes`.
     let woke = call(&h, "agentpalace_wake_up", json!({"wing": "wing_wake"})).await;
-    for changes in [&woke["latest_changes"], &woke["current_project"]["changes"]] {
+    assert!(
+        !woke["latest_changes"].as_array().unwrap().iter().any(|event| {
+            event["event_type"] == "drawer_corrected"
+                || event["event_type"] == "drawer_correction_withdrawn"
+        }),
+        "project events must not be repeated in latest changes: {woke}"
+    );
+    let unscoped = call(&h, "agentpalace_wake_up", json!({})).await;
+    for changes in [&unscoped["latest_changes"], &woke["current_project"]["changes"]] {
         let events = changes.as_array().unwrap();
         let corrected =
             events.iter().find(|event| event["event_type"] == "drawer_corrected").unwrap();
