@@ -425,6 +425,15 @@ Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
 The `"changes_commit_order"` capability means exactly this: the feed is
 commit-ordered and every `GET /v1/changes` response carries `resume_cursor`.
 
+**Drawer moves on the feed.** A local `agentpalace_move_drawer` (issue #88) appends two
+`drawer_moved` events, both with the drawer ID as `entity_id` and the caller-asserted
+`moved_by` as `actor`: one with `details` `{"wing", "room", "direction": "out"}` naming the
+old place, one with `"direction": "in"` naming the new. Each names only its own side, so the
+wing filter shows a token scoped to the old wing the `out` event and a token scoped to the new
+wing the `in` event, and neither learns the other wing's name from the event body. The drawer
+ID itself still spells the wing the drawer was first filed in. No new capability string is
+involved: the events are ordinary change-log rows.
+
 ### 1.5 Authorization scopes
 
 A token with no `scopes` field (§1.1) may do anything any route allows. A scoped
@@ -1020,6 +1029,10 @@ Through the MCP server, federated wings fan out across reads:
   them) that returns the same remote pages; keep its events whose `origin` is
   `remote:<name>`. See
   [Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
+- **`agentpalace_move_drawer` is local-only** — a move whose source or destination wing
+  is routed to write remotely (`remote` or `write: both`) is refused as an invalid argument and
+  stores nothing; there is no REST route for moves and no replication of them. A drawer held
+  only by a remote cannot be moved through this palace.
 - **`agentpalace_get_changes_since`** — merges local and remote change feeds,
   annotates origin, and accepts per-remote `cursors` for continuation. Each entry
   in `remotes` is `{ next_cursor, resume_cursor, count }`: `next_cursor` is

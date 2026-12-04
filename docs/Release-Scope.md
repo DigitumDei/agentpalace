@@ -47,7 +47,7 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 - `balanced`
 - `low_cpu`
 
-### MCP tool surface (74 tools)
+### MCP tool surface (75 tools)
 
 | Tool | MCP profile |
 |---|---|
@@ -72,6 +72,7 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 | `agentpalace_check_duplicate` | memory |
 | `agentpalace_add_drawer` | memory |
 | `agentpalace_delete_drawer` | memory |
+| `agentpalace_move_drawer` | memory |
 | `agentpalace_correct_drawer` | memory |
 | `agentpalace_get_drawer` | memory |
 | `agentpalace_diary_write` | memory |
@@ -131,9 +132,9 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 `agentpalace serve --mcp-profile <memory|coordination|full>` (stdio and HTTP) selects which
 of these tools one server offers. The column above gives each tool's profile:
 
-- `memory`: 33 tools, the 30 marked `memory` plus the 3 marked `memory, coordination`.
+- `memory`: 34 tools, the 31 marked `memory` plus the 3 marked `memory, coordination`.
 - `coordination`: 44 tools, the 41 marked `coordination` plus the same 3 shared tools.
-- `full`: all 74 tools. This is the default and the surface of a server started without the
+- `full`: all 75 tools. This is the default and the surface of a server started without the
   flag.
 
 `tools/list` returns the profile's tools in the order of the table. A `tools/call` for a tool
@@ -200,6 +201,27 @@ including corrected and retracted drawers. Wake-up reports `drawer_corrected` an
 to write remotely (`remote` or `write: both`) is refused and nothing is stored, search swaps
 local hits only, and `agentpalace_get_drawer` reads the local palace. See
 [the design](design/156-correction-supersession.md) and [Provenance.md](Provenance.md).
+
+`agentpalace_move_drawer` (issue #88) moves one drawer to another wing and/or room (`room`
+omitted keeps its room) in one atomic LanceDB write, so the drawer is in exactly one wing at every
+moment; before it, the only way to move content was delete-then-add, which left it in no wing
+between the two calls. The drawer keeps its ID, content, embedding, `filed_at`, `added_by` and
+provenance; nothing is re-embedded, and no provenance history entry is added. A drawer ID is
+opaque: the wing and room inside a generated ID are where the drawer was first filed. The
+response carries `moved`, `wing`, `room`, `from_wing` and `from_room`; a drawer already in the
+requested place returns `moved: false` and writes nothing. Refusals store nothing and return
+`success: false` with `reason` `not_found`, `target_not_movable` (diary entries, and mined or
+source-backed drawers, which the next mining run would recreate in their old place) or
+`drawer_in_correction` (a target or replacement of a pending or unwithdrawn correction, named by
+`correction_id`). Moving into the `diary` room or the `wing_agents` wing is an invalid argument.
+A move records two `drawer_moved` change events, `direction: "out"` in the old wing and room and
+`direction: "in"` in the new, each naming only its own side; wake-up shows them as "moved drawer
+X out of wing/room" and "into wing/room". Moves are local-only: a source or destination wing
+routed to write remotely (`remote` or `write: both`) is refused as an invalid argument. There is
+no HTTP route, CLI command or wing-level rename for moves in this release. When
+`agentpalace_add_drawer` refuses an exact copy held by a local drawer in another wing, the
+refusal's `hint` names `agentpalace_move_drawer`; duplicate detection itself is unchanged and
+stays palace-wide. See [Mined-Storage.md](Mined-Storage.md#moving-a-drawer).
 
 `agentpalace_diary_update` replaces a diary entry's body and/or summary in place,
 keeping its id; diary reads and wake-up order and window entries by their last update

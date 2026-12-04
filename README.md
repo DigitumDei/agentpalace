@@ -26,7 +26,7 @@ It provides:
 
 - Semantic search via local embeddings (no external API calls)
 - A knowledge graph for structured facts, relationships, and timelines
-- An MCP server (`agentpalace serve --stdio`) for agent integration (74 tools)
+- An MCP server (`agentpalace serve --stdio`) for agent integration (75 tools)
 - Durable task coordination for agent workflows: tasks, messages, artifacts, results, leases, and audit events, available locally and optionally through the federation API
 - Provider-neutral agent lineages and reviewed identity packets that preserve a coherent self
   across model and harness changes
@@ -79,7 +79,7 @@ Use `agentpalace serve --stdio` for local MCP clients. Regular commands such as 
 and `search` use the same executable. See [HTTP MCP setup](docs/Federation.md#http-mcp-endpoint).
 
 Both forms take `--mcp-profile <memory|coordination|full>`. The default, `full`, offers all
-74 tools. `memory` offers the 33 memory tools and `coordination` the 44 coordination tools;
+75 tools. `memory` offers the 34 memory tools and `coordination` the 44 coordination tools;
 three tools (`agentpalace_status` and the two remote sign-in tools) are in both.
 `agentpalace setup --mcp-profile <name>` registers `serve --stdio --mcp-profile <name>`.
 See [MCP capability profiles](docs/Release-Scope.md#mcp-capability-profiles).
@@ -168,7 +168,7 @@ Full index: [docs/README.md](docs/README.md).
 - [Operator guide](docs/Operator-Standard.md) — deployment, maintenance, troubleshooting, storage recovery
 - [CLI surface](docs/CLI-Surface.md) — all commands and flags
 - [Config schema](docs/Config-Schema.md) — `~/.agentpalace/config.json`
-- [Release scope](docs/Release-Scope.md) — what ships, what's deferred, the 74 MCP tools
+- [Release scope](docs/Release-Scope.md) — what ships, what's deferred, the 75 MCP tools
 - [Self-continuity](docs/Self-Continuity.md) — lineages, reviewed self-observations, identity
   packets, and model/harness migrations
 - [Low-CPU mode](docs/Operator-Low-CPU.md) — constrained environments

@@ -26,6 +26,7 @@ const EXPECTED_MEMORY: &[&str] = &[
     "agentpalace_check_duplicate",
     "agentpalace_add_drawer",
     "agentpalace_delete_drawer",
+    "agentpalace_move_drawer",
     "agentpalace_correct_drawer",
     "agentpalace_get_drawer",
     "agentpalace_diary_write",
@@ -204,7 +205,7 @@ async fn every_disabled_tool_is_indistinguishable_from_an_unknown_name() {
             checked += 1;
         }
     }
-    // 74 tools: memory hides the 41 coordination-only tools, coordination hides the 30
+    // 75 tools: memory hides the 41 coordination-only tools, coordination hides the 31
     // memory-only tools.
     assert_eq!(checked, (ToolName::all().len() - EXPECTED_MEMORY.len())
         + (ToolName::all().len() - EXPECTED_COORDINATION.len()));

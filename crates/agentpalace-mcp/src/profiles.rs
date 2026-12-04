@@ -106,6 +106,7 @@ impl ToolName {
             | Self::CheckDuplicate
             | Self::AddDrawer
             | Self::DeleteDrawer
+            | Self::MoveDrawer
             | Self::CorrectDrawer
             | Self::GetDrawer
             // Wings, rooms, taxonomy.
