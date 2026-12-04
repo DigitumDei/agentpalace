@@ -60,6 +60,7 @@ use agentpalace_storage::{
     MAX_CORRECTION_TARGETS, NewCorrection, NewWithdrawal, ProposedReplacement,
     WithdrawCorrection, derived_correction_operation_id, derived_withdrawal_operation_id,
 };
+use agentpalace_storage::{DrawerMove, MoveDrawerOutcome, MoveRejection, NotMovableReason};
 use agentpalace_storage::{
     AgentLineageRecord, ChangeEvent, ChangeLogStore, CoordinationCursor, CoordinationStore,
     CoordinationVisibility, DelegationStore, DiaryStore, DrawerFilter, DrawerStore,
@@ -308,6 +309,7 @@ enum ToolName {
     CheckDuplicate,
     AddDrawer,
     DeleteDrawer,
+    MoveDrawer,
     CorrectDrawer,
     GetDrawer,
     DiaryWrite,
@@ -364,7 +366,7 @@ enum ToolName {
 }
 
 impl ToolName {
-    fn all() -> [Self; 74] {
+    fn all() -> [Self; 75] {
         [
             Self::WakeUp,
             Self::Status,
@@ -387,6 +389,7 @@ impl ToolName {
             Self::CheckDuplicate,
             Self::AddDrawer,
             Self::DeleteDrawer,
+            Self::MoveDrawer,
             Self::CorrectDrawer,
             Self::GetDrawer,
             Self::DiaryWrite,
@@ -466,6 +469,7 @@ impl ToolName {
             Self::CheckDuplicate => "agentpalace_check_duplicate",
             Self::AddDrawer => "agentpalace_add_drawer",
             Self::DeleteDrawer => "agentpalace_delete_drawer",
+            Self::MoveDrawer => "agentpalace_move_drawer",
             Self::CorrectDrawer => "agentpalace_correct_drawer",
             Self::GetDrawer => "agentpalace_get_drawer",
             Self::DiaryWrite => "agentpalace_diary_write",
@@ -712,7 +716,7 @@ impl ToolName {
             },
             Self::AddDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in agentpalace_check_duplicate. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
+                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in agentpalace_check_duplicate. When an exact copy is a local drawer in another wing, the refusal's `hint` says to move that drawer with agentpalace_move_drawer instead. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -739,6 +743,20 @@ impl ToolName {
                         "operation_id":{"type":"string","description":"Stable idempotency key for a remote or durable dual-write retry (optional)"}
                     },
                     "required":["drawer_id"]
+                }),
+            },
+            Self::MoveDrawer => ToolDefinition {
+                name: self.as_str(),
+                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. Local palace only: if the drawer's wing or the destination is routed to write to a remote palace (`remote` or `write: both`), the move is refused and nothing is stored. Moves one drawer; there is no wing rename.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "drawer_id":{"type":"string","description":"ID of the drawer to move"},
+                        "wing":{"type":"string","description":"Destination wing"},
+                        "room":{"type":"string","description":"Destination room (optional; omitted keeps the drawer's room)"},
+                        "moved_by":{"type":"string","description":"Who is moving it (default: mcp); recorded as the actor of the change events"}
+                    },
+                    "required":["drawer_id","wing"]
                 }),
             },
             Self::CorrectDrawer => ToolDefinition {
@@ -1271,6 +1289,7 @@ impl ToolName {
             | Self::CheckDuplicate
             | Self::AddDrawer
             | Self::DeleteDrawer
+            | Self::MoveDrawer
             | Self::CorrectDrawer => ToolRoutingCategory::RoutableDrawer,
             Self::KgQuery | Self::KgAdd | Self::KgInvalidate | Self::KgTimeline | Self::KgStats => {
                 ToolRoutingCategory::RoutableKg
@@ -1754,6 +1773,7 @@ where
                 ToolName::CheckDuplicate => runtime.tool_check_duplicate(&arguments).await,
                 ToolName::AddDrawer => runtime.tool_add_drawer(&arguments).await,
                 ToolName::DeleteDrawer => runtime.tool_delete_drawer(&arguments).await,
+                ToolName::MoveDrawer => runtime.tool_move_drawer(&arguments).await,
                 ToolName::CorrectDrawer => runtime.tool_correct_drawer(&arguments).await,
                 other => unreachable!(
                     "ToolName::routing() classified {other:?} as RoutableDrawer, \
@@ -3955,6 +3975,34 @@ where
             {
                 refusal["hint"] = json!("allow_near_duplicate");
             }
+            // An exact copy filed in another wing can be moved rather than copied (issue #88).
+            // These matches come from the local palace's own search, so their IDs are local
+            // drawers; a remote-routed add returned the remote's response above. An exact copy
+            // blocks whatever `allow_near_duplicate` says, so this hint takes precedence. It is
+            // left out when the move itself would be refused as remote-routed.
+            let movable_copy = duplicates.iter().any(|entry| {
+                let (Some(other_wing), Some(other_room)) = (
+                    entry["wing"].as_str().and_then(|value| WingId::new(value).ok()),
+                    entry["room"].as_str().and_then(|value| RoomId::new(value).ok()),
+                ) else {
+                    return false;
+                };
+                entry["relation"] == "exact"
+                    && entry["id"].is_string()
+                    && other_wing != wing
+                    && self
+                        .refuse_remote_routed_move(
+                            &[("source", &other_wing, &other_room), ("destination", &wing, &room)],
+                            "",
+                        )
+                        .is_ok()
+            });
+            if movable_copy {
+                refusal["hint"] = json!(
+                    "agentpalace_move_drawer: an exact copy is already filed in another wing; \
+                     move that drawer (its `id` under `matches`) instead of filing a copy"
+                );
+            }
             return Ok(refusal);
         }
 
@@ -4312,6 +4360,129 @@ where
             }
         }
         Ok(result)
+    }
+
+    /// Refuse a move whose source or destination is routed to write to a remote palace
+    /// (`remote`, or `write: both`): moves are local-only in this release (issue #88).
+    fn refuse_remote_routed_move(
+        &self,
+        places: &[(&str, &WingId, &RoomId)],
+        source_file: &str,
+    ) -> ToolResult<()> {
+        let Some(router) = &self.federation else { return Ok(()) };
+        for (side, wing, room) in places {
+            let route = router.resolve_drawer_route(
+                Some(wing.as_str()),
+                Some(room.as_str()),
+                (!source_file.is_empty()).then_some(source_file),
+            );
+            let routing = match router.resolve_write_target(&route) {
+                WriteTarget::Local => continue,
+                WriteTarget::Remote => "remote",
+                WriteTarget::Both => "write: both",
+            };
+            return Err(ToolError::InvalidParams(format!(
+                "the {side} wing `{wing}` (room `{room}`) is routed to write to a remote palace \
+                 ({routing}); moving drawers in or out of remote-routed wings is not supported. \
+                 Nothing was stored."
+            )));
+        }
+        Ok(())
+    }
+
+    /// `agentpalace_move_drawer` (issue #88): move one local drawer to another wing and/or room
+    /// in one atomic write, keeping its ID.
+    async fn tool_move_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
+        let wing = parse_wing_id(&required_string(arguments, "wing")?)?;
+        let room = optional_string(arguments, "room")?.map(|room| parse_room_id(&room)).transpose()?;
+        let moved_by = optional_string(arguments, "moved_by")?.unwrap_or_else(|| "mcp".to_owned());
+
+        let not_found = || {
+            json!({
+                "success": false,
+                "reason": "not_found",
+                "drawer_id": drawer_id.as_str(),
+                "message": "no such drawer in the local palace; nothing was stored",
+            })
+        };
+        let Some(current) = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()? else {
+            return Ok(not_found());
+        };
+        let destination_room = room.clone().unwrap_or_else(|| current.room.clone());
+        self.refuse_remote_routed_move(
+            &[("source", &current.wing, &current.room), ("destination", &wing, &destination_room)],
+            &current.source_file,
+        )?;
+
+        let request = DrawerMove { drawer_id: drawer_id.clone(), wing, room, moved_by };
+        let commit_started = std::time::Instant::now();
+        let outcome = self.storage.move_drawer(&request).await.map_tool()?;
+        self.metrics.record("commit", commit_started.elapsed());
+        match outcome {
+            MoveDrawerOutcome::Moved { from_wing, from_room, wing, room, event_error } => {
+                let mut result = json!({
+                    "success": true,
+                    "moved": true,
+                    "drawer_id": drawer_id.as_str(),
+                    "wing": wing.as_str(),
+                    "room": room.as_str(),
+                    "from_wing": from_wing.as_str(),
+                    "from_room": from_room.as_str(),
+                });
+                if let Some(error) = event_error {
+                    tracing::warn!(%drawer_id, %error, "drawer moved but its change events were not recorded");
+                    result["warning"] = json!(format!(
+                        "the drawer moved, but its drawer_moved change events could not be recorded: {error}"
+                    ));
+                }
+                Ok(result)
+            }
+            MoveDrawerOutcome::Unchanged { wing, room } => Ok(json!({
+                "success": true,
+                "moved": false,
+                "drawer_id": drawer_id.as_str(),
+                "wing": wing.as_str(),
+                "room": room.as_str(),
+                "from_wing": wing.as_str(),
+                "from_room": room.as_str(),
+            })),
+            MoveDrawerOutcome::Rejected(MoveRejection::NotFound) => Ok(not_found()),
+            MoveDrawerOutcome::Rejected(MoveRejection::NotMovable { reason, ingest_mode }) => {
+                let message = match reason {
+                    NotMovableReason::Diary => {
+                        "diary entries cannot be moved: their summaries are tied to their wing"
+                    }
+                    NotMovableReason::SourceBacked => {
+                        "mined or source-backed drawers cannot be moved: the next mining run would \
+                         recreate them in their old place"
+                    }
+                };
+                Ok(json!({
+                    "success": false,
+                    "reason": "target_not_movable",
+                    "drawer_id": drawer_id.as_str(),
+                    "kind": reason.as_str(),
+                    "ingest_mode": ingest_mode,
+                    "message": format!("{message}; nothing was stored"),
+                }))
+            }
+            MoveDrawerOutcome::Rejected(MoveRejection::InCorrection { correction_id }) => Ok(json!({
+                "success": false,
+                "reason": "drawer_in_correction",
+                "drawer_id": drawer_id.as_str(),
+                "correction_id": correction_id,
+                "message": "the drawer is a target or the replacement of a pending or live correction, \
+                            whose record names its wing and room; withdraw the correction first. \
+                            Nothing was stored",
+            })),
+            MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination) => {
+                Err(ToolError::InvalidParams(format!(
+                    "drawers cannot be moved into the `{DIARY_ROOM}` room or the \
+                     `{SHARED_AGENT_DIARY_WING}` wing, which hold diary entries only. Nothing was stored."
+                )))
+            }
+        }
     }
 
     async fn tool_diary_write(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -7205,6 +7376,19 @@ fn summarize_change_event(event: &ChangeEvent, details: &Value) -> String {
             details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
         ),
         "drawer_deleted" => format!("{actor} deleted drawer {}", event.entity_id),
+        // Each `drawer_moved` event names one side of the move only (issue #88).
+        "drawer_moved" => {
+            let place = format!(
+                "{}/{}",
+                details.get("wing").and_then(Value::as_str).unwrap_or("unknown-wing"),
+                details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
+            );
+            match details.get("direction").and_then(Value::as_str) {
+                Some("out") => format!("{actor} moved drawer {} out of {place}", event.entity_id),
+                Some("in") => format!("{actor} moved drawer {} into {place}", event.entity_id),
+                _ => format!("{actor} moved drawer {} ({place})", event.entity_id),
+            }
+        }
         "drawer_corrected" | "drawer_correction_withdrawn" => {
             let place = format!(
                 "{}/{}",
@@ -13596,6 +13780,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_maintenance_stops_on_transport_error() {
+        use agentpalace_storage::MaintenanceLeaseStore;
         let harness = test_harness().await;
         let storage = {
             let mut runtime = harness.server.runtime.lock().await;
@@ -13613,8 +13798,20 @@ mod tests {
         .await
         .unwrap();
         assert!(result.is_err());
+        // The idle clock starts when storage opens, so when harness setup alone outlasts
+        // `idle_secs` (a loaded machine) a startup pass legitimately runs while the
+        // transport is still live. `serve_transport` joins the worker before returning, so
+        // such a pass is already finished and counted here. The guarantee under test is
+        // that nothing runs after the failed transport returns: sample now, then wait out
+        // more than one scheduling interval (idle_secs plus up to 10% jitter).
+        let completed = completed_maintenance(&probe);
         tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
-        assert_eq!(completed_maintenance(&probe), 0);
+        assert_eq!(completed_maintenance(&probe), completed, "scheduler survived transport error");
+        let lease = storage.operational_store().lease_status().unwrap();
+        assert!(
+            lease.as_ref().is_none_or(|(holder, _)| holder.is_empty()),
+            "maintenance pass in progress after transport error: {lease:?}"
+        );
     }
 
     #[tokio::test]
@@ -15730,6 +15927,7 @@ mod tests {
         assert_eq!(ToolName::CheckDuplicate.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::AddDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::DeleteDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
+        assert_eq!(ToolName::MoveDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::CorrectDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::GetDrawer.routing(), ToolRoutingCategory::LocalOnly);
 
@@ -18497,4 +18695,7 @@ mod tests {
 
     /// Drawer correction tools and search (issue #156 PR 2): `src/tests/corrections.rs`.
     mod corrections;
+
+    /// `agentpalace_move_drawer` (issue #88): `src/tests/move_drawer.rs`.
+    mod move_drawer;
 }

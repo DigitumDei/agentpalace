@@ -69,7 +69,7 @@ semantics.
 ### Change log
 
 The `change_log` SQLite table records one row per write event (`drawer_added`,
-`kg_fact_added`, and so on) and backs `GET /v1/changes`, wake-up's recent changes and
+`drawer_moved`, `kg_fact_added`, and so on) and backs `GET /v1/changes`, wake-up's recent changes and
 `agentpalace_get_changes_since`. Migration `0013_change_log_commit_sequence` rebuilds it
 with `seq INTEGER PRIMARY KEY AUTOINCREMENT`, a commit sequence that SQLite assigns in
 commit order, ahead of the existing columns (`change_id` unique, `event_type`,
@@ -205,6 +205,59 @@ correction ID, its wing and the trimmed reason. An identical retry therefore rep
 filing twice. Callers may not supply an ID with the `derived:` prefix. `correction_by_operation`
 looks a row up by `(actor scope, operation_id)` including pending rows, so a resumed attempt can
 exclude its own pinned replacement from the exact-copy check.
+
+### Moving a drawer
+
+`StorageEngine::move_drawer`, behind the MCP tool `agentpalace_move_drawer` (issue #88), moves
+one drawer to another wing and/or room. It reads the row in every view, sets `wing` and `room`
+and writes the row back with `replace_drawer`, the update-only `merge_insert` on `id` that
+`diary_update` uses: one table version, never an insert and never delete-then-add, so the drawer
+is in exactly one wing at every moment. A row that vanished between the read and the write is
+reported `not_found` and nothing is inserted. A drawer already in the requested wing and room is
+not written at all.
+
+**What a move changes.** Only the `wing` and `room` columns. The drawer keeps its ID, content,
+content hash, embedding, `filed_at`, `added_by`, `source_file`, stored provenance and every other
+column; nothing is re-embedded and no provenance history entry is added (the change events below
+are the record of the move). A drawer ID is opaque: the wing and room spelled inside a generated
+ID (`drawer_<wing>_<room>_...`) are where the drawer was first filed, not where it is now. No code
+derives a drawer's place from its ID; every read uses the row's `wing` and `room` columns.
+
+**What a move does not touch, and why it need not.** Ingest run manifests list drawer IDs,
+source files and content hashes, not places, and reconcile matches committed drawer IDs, so a
+move followed by reconcile leaves the drawer in its new wing. The knowledge graph links facts to
+`source_drawer_id` only, and the palace graph and tunnels are derived from the stored rows at
+read time. Search indexes are maintained by LanceDB on the update. Mutation receipts and outbox
+operations are not rewritten: a completed receipt replays its original response, which names the
+wing at the time of that write, and moves are refused for wings that replicate (below).
+
+**Refusals.** Nothing is written when a move is refused:
+
+- `not_found`: no such drawer in the local palace;
+- `target_not_movable`: a diary entry (`ingest_mode` `diary`, the `diary` room, or the
+  `wing_agents` wing; its `diary_summaries` row belongs to the entry), or a mined, imported or
+  source-backed drawer (an `ingest_mode` other than `mcp` or `federation_write`, which is the
+  correction code's mined-target rule, or any locator or view metadata), which the next mining
+  run would recreate in its old place. Branch-view rows are mined rows and are refused;
+- `drawer_in_correction`: the drawer is a target or the replacement of a pending correction, or of
+  a committed correction with no committed withdrawal. Committed correction records store their
+  wing and room and never change, so moving such a drawer would leave them wrong. A drawer whose
+  correction was withdrawn moves. The check and the LanceDB write are not one transaction; a
+  correction begun between them is not seen;
+- a destination in the `diary` room or the `wing_agents` wing, which hold diary entries only.
+
+**Events.** After the write, one SQLite transaction appends two `drawer_moved` events, both with
+`entity_id` the drawer ID and `actor` the caller-asserted `moved_by` (default `mcp`): one with
+details `{"wing": <old wing>, "room": <old room>, "direction": "out"}` and one, stamped one
+nanosecond later because a change ID is the event time plus the entity, with the new wing and room
+and `"direction": "in"`. Each names only its own side, so a reader scoped to one wing does not
+learn the other wing's name from the change feed (the drawer ID itself still spells the wing it
+was first filed in). If appending the events fails, the move stands and the tool reports success
+with a `warning`; a crash between the LanceDB write and that transaction leaves a moved drawer
+with no events.
+
+Moves are local-only, have no HTTP route or CLI command, and there is no wing-level rename: a
+wing is migrated by moving its drawers one at a time.
 
 ### Diary entry timespans
 
