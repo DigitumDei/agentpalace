@@ -763,9 +763,13 @@ impl StorageEngine {
     ///
     /// On a LanceDB failure the replacement's run is marked failed, the record stays pending
     /// for a retry, and the error is returned. Rejected by the commit-time head or cycle check,
-    /// the pending record is deleted first (so no other attempt can commit it), then the
-    /// replacement drawer, then the run is marked failed. A crash part-way leaves the drawer
-    /// under a still-pending run, which reconcile prunes as an interrupted ingest.
+    /// the same transaction deletes the pending record (so "rejected" and "gone" are one step
+    /// and no other attempt can commit it); only then is the replacement drawer deleted and the
+    /// run marked failed. A crash part-way leaves the drawer under a still-pending run, which
+    /// reconcile prunes as an interrupted ingest. If the record is already gone when the
+    /// committing transaction runs (reaped as stale, or rejected by another attempt), the
+    /// result is [`CorrectionRejection::CorrectionNotFound`] and the drawer is left for
+    /// reconcile, never deleted here.
     pub async fn complete_correction(
         &self,
         correction_id: &str,
@@ -840,14 +844,22 @@ impl StorageEngine {
                 Ok(CompleteCorrection::Committed(committed))
             }
             CommitAttempt::Missing => {
-                // Reaped (or rejected by another attempt) after this call loaded it. The
-                // drawer, if written, stays under its pending run for reconcile to prune.
+                // Reaped, or rejected by another attempt, after this call loaded it. The drawer,
+                // if written, is deliberately left under its pending run for reconcile to prune.
+                // Do not delete it here: once the row is gone its pin on the replacement ID is
+                // released, and a later correction proposing the same ID (replication pins IDs
+                // across palaces) may already have written and committed that drawer. Deleting
+                // it would remove a committed replacement; the stale-run pruning cannot, since
+                // a committed manifest entry protects it.
                 Ok(CompleteCorrection::Rejected(CorrectionRejection::CorrectionNotFound {
                     correction_id: correction_id.to_owned(),
                 }))
             }
             CommitAttempt::Rejected(rejection) => {
-                discard_pending_correction(store, correction_id)?;
+                // The committing transaction deleted the pending row, so no other attempt can
+                // commit it and this attempt's drawer belongs to nobody: delete it, then retire
+                // the run. A crash before that leaves the drawer under a pending run, which
+                // reconcile prunes.
                 if let Some((run_id, request)) = &written {
                     let ids =
                         request.drawers.iter().map(|drawer| drawer.id.clone()).collect::<Vec<_>>();
@@ -1066,11 +1078,13 @@ enum CommitAttempt {
     Committed(CorrectionRecord),
     AlreadyCommitted(CorrectionRecord),
     Missing,
+    /// Rejected by the re-check; this attempt's transaction deleted the pending row.
     Rejected(CorrectionRejection),
 }
 
 /// The committing transaction: re-check against committed rows, commit the run, mark the record
-/// committed, append the change event. All or nothing.
+/// committed, append the change event. All or nothing. When the re-check rejects, the same
+/// transaction deletes the pending row instead and commits that.
 fn commit_pending_correction(
     store: &SqliteOperationalStore,
     loaded: &CorrectionRecord,
@@ -1092,12 +1106,27 @@ fn commit_pending_correction(
         .iter()
         .filter_map(|t| t.expected_head.clone().map(|head| (t.target_id.clone(), head)))
         .collect::<BTreeMap<_, _>>();
-    if let Some(rejection) = check_heads(&transaction, &targets, &expected)? {
-        return Ok(CommitAttempt::Rejected(rejection));
-    }
-    if let Some(replacement_id) = &current.replacement_id
-        && let Some(rejection) = check_cycle(&transaction, &targets, replacement_id)?
+    let mut rejection = check_heads(&transaction, &targets, &expected)?;
+    if rejection.is_none()
+        && let Some(replacement_id) = &current.replacement_id
     {
+        rejection = check_cycle(&transaction, &targets, replacement_id)?;
+    }
+    if let Some(rejection) = rejection {
+        // Rejected: delete the pending row in this same transaction, so "rejected" and "row
+        // gone" are one atomic step and no other attempt can commit the row afterwards. The
+        // write lock is held since the read above, so the row is still pending here.
+        let deleted = transaction.execute(
+            "DELETE FROM drawer_corrections WHERE correction_id = ?1 AND state = 'pending'",
+            [&current.correction_id],
+        )?;
+        if deleted != 1 {
+            return Err(StorageError::Invariant(format!(
+                "pending correction `{}` changed inside its rejecting transaction",
+                current.correction_id
+            )));
+        }
+        transaction.commit()?;
         return Ok(CommitAttempt::Rejected(rejection));
     }
 
@@ -1153,18 +1182,6 @@ fn commit_pending_correction(
         .ok_or_else(|| StorageError::Invariant("committed correction disappeared".into()))?;
     transaction.commit()?;
     Ok(CommitAttempt::Committed(committed))
-}
-
-fn discard_pending_correction(store: &SqliteOperationalStore, correction_id: &str) -> Result<()> {
-    let mut connection = store.open_connection()?;
-    connection.busy_timeout(WRITE_BUSY_TIMEOUT)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute(
-        "DELETE FROM drawer_corrections WHERE correction_id = ?1 AND state = 'pending'",
-        [correction_id],
-    )?;
-    transaction.commit()?;
-    Ok(())
 }
 
 fn idempotent_begin(
@@ -2446,14 +2463,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(failed, 1);
-        assert_eq!(head_of(&engine, "a"), Some(committed.correction_id));
-        // A rejected record cannot be completed later.
+        assert_eq!(head_of(&engine, "a"), Some(committed.correction_id.clone()));
+        // A rejected record cannot be completed later, and the retry deletes and writes
+        // nothing: the committed correction and its replacement are untouched.
         assert_eq!(
             engine.complete_correction(&second.correction_id, Some(ingest(&y))).await.unwrap(),
             CompleteCorrection::Rejected(CorrectionRejection::CorrectionNotFound {
                 correction_id: second.correction_id.clone()
             })
         );
+        assert!(exists(&engine, "x").await);
+        assert!(!exists(&engine, "y").await);
+        assert_eq!(row_count(&engine), 1);
+        assert_eq!(head_of(&engine, "a"), Some(committed.correction_id.clone()));
+    }
+
+    /// A row reaped while an attempt is in flight: completing it reports `CorrectionNotFound`
+    /// and leaves the written drawer under its pending run for reconcile, never deleting it
+    /// (the released ID may since belong to a committed replacement).
+    #[tokio::test]
+    async fn completing_a_reaped_row_leaves_the_drawer_for_reconcile() {
+        let (_dir, engine) = open().await;
+        file(&engine, "a").await;
+        let r = drawer("r", WING, "mcp");
+        let begun =
+            begin_fresh(&engine, &request(CorrectionKind::Corrected, &["a"], Some(&r), "op")).await;
+        // The attempt wrote its replacement under a pending run, then the row was reaped.
+        let run_id = interrupted_attempt(&engine, &r, OffsetDateTime::now_utc()).await;
+        backdate_correction(&engine, &begun.correction_id, Duration::hours(2));
+        let cutoff = OffsetDateTime::now_utc() - Duration::hours(1);
+        assert_eq!(store(&engine).reap_stale_pending_corrections(cutoff).unwrap(), 1);
+
+        // The committing transaction finds no row: the `Missing` branch.
+        let attempt =
+            commit_pending_correction(store(&engine), &begun, Some(&(run_id, ingest(&r)))).unwrap();
+        assert!(matches!(attempt, CommitAttempt::Missing));
+        // Through the public API the retry is refused the same way.
+        assert_eq!(
+            engine.complete_correction(&begun.correction_id, Some(ingest(&r))).await.unwrap(),
+            CompleteCorrection::Rejected(CorrectionRejection::CorrectionNotFound {
+                correction_id: begun.correction_id.clone()
+            })
+        );
+        assert_eq!(row_count(&engine), 0);
+        assert!(exists(&engine, "r").await, "the drawer is left for reconcile");
+        assert_eq!(run_status(&engine, run_id), "pending");
+        assert!(!store(&engine).committed_drawer_ids().unwrap().contains(&did("r")));
+    }
+
+    /// Compile-time check: the write futures are `Send`, so no SQLite connection is held
+    /// across an await. Never run.
+    #[allow(dead_code)]
+    fn write_futures_are_send(
+        engine: &StorageEngine,
+        correction: &NewCorrection,
+        withdrawal: &NewWithdrawal,
+    ) {
+        fn assert_send<T: Send>(_: T) {}
+        assert_send(engine.begin_correction(correction));
+        assert_send(engine.complete_correction("corr_x", None));
+        assert_send(engine.withdraw_correction(withdrawal));
     }
 
     #[tokio::test]
