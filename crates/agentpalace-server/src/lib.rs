@@ -2493,8 +2493,8 @@ where
         BeginCorrection::Replay(record) => {
             // The earlier record is this actor's own, but it lives in the wing it was filed
             // in, which its targets may since have left (issue #88). It is only described to
-            // a token that may still read that wing.
-            if !auth.allows_wing(Operation::Read, record.wing.as_str()) {
+            // a token that may still write that wing, the access filing it needed.
+            if !auth.allows_wing(Operation::Write, record.wing.as_str()) {
                 return correction_rejection_value(CorrectionRejection::OperationReused {
                     idempotency_scope: correction_idempotency_scope(&actor),
                     operation_id: request.operation_id.clone(),
@@ -2603,8 +2603,8 @@ where
             Ok(agentpalace_search::withdrawal_response_json(&record, false))
         }
         WithdrawCorrection::Replay(record) => {
-            // As for a replayed correction: described only to a token that may read its wing.
-            if !auth.allows_wing(Operation::Read, record.wing.as_str()) {
+            // As for a replayed correction: described only to a token that may write its wing.
+            if !auth.allows_wing(Operation::Write, record.wing.as_str()) {
                 return correction_rejection_value(CorrectionRejection::OperationReused {
                     idempotency_scope: correction_idempotency_scope(&request.actor),
                     operation_id: request.operation_id.clone(),

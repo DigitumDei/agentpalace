@@ -328,7 +328,9 @@ corrections and applies them to what it returns:
   `operation_id`, one is derived from the request, so an identical retry replays. A replay
   under an explicit `operation_id` still answers after its first target was deleted. A
   supplied `record_id` or `replacement_drawer_id` that differs from what an earlier
-  attempt of the same operation stored is `operation_reused`.
+  attempt of the same operation stored is `operation_reused`. A replay describes the earlier
+  record only to a token that may still write that record's wing; otherwise it is
+  `operation_reused`.
 - **Authorization masks existence.** A target in a wing the token may not write, or a
   diary drawer, is reported in `targets_missing` exactly as an absent one is, and a
   correction there is `correction_not_found`. An explicit `wing` the token may not write
