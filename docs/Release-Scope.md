@@ -49,80 +49,102 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 
 ### MCP tool surface (74 tools)
 
-- `agentpalace_wake_up`
-- `agentpalace_status`
-- `agentpalace_remote_auth_start`
-- `agentpalace_remote_auth_status`
-- `agentpalace_list_wings`
-- `agentpalace_coordination_wings`
-- `agentpalace_list_rooms`
-- `agentpalace_get_taxonomy`
-- `agentpalace_get_aaak_spec`
-- `agentpalace_kg_query`
-- `agentpalace_kg_add`
-- `agentpalace_kg_invalidate`
-- `agentpalace_kg_timeline`
-- `agentpalace_kg_stats`
-- `agentpalace_traverse`
-- `agentpalace_find_tunnels`
-- `agentpalace_graph_stats`
-- `agentpalace_search`
-- `agentpalace_check_duplicate`
-- `agentpalace_add_drawer`
-- `agentpalace_delete_drawer`
-- `agentpalace_correct_drawer`
-- `agentpalace_get_drawer`
-- `agentpalace_diary_write`
-- `agentpalace_diary_read`
-- `agentpalace_diary_update`
-- `agentpalace_get_changes_since`
-- `agentpalace_identity_read`
-- `agentpalace_identity_update`
-- `agentpalace_task_create`
-- `agentpalace_task_list`
-- `agentpalace_task_get`
-- `agentpalace_task_claim`
-- `agentpalace_task_renew`
-- `agentpalace_task_transition`
-- `agentpalace_message_send`
-- `agentpalace_message_get`
-- `agentpalace_message_acknowledge`
-- `agentpalace_inbox_read`
-- `agentpalace_artifact_put`
-- `agentpalace_artifact_get`
-- `agentpalace_result_put`
-- `agentpalace_result_get`
-- `agentpalace_coordination_event_get`
-- `agentpalace_coordination_events`
-- `agentpalace_skill_propose`
-- `agentpalace_skill_get`
-- `agentpalace_skill_versions`
-- `agentpalace_skill_list`
-- `agentpalace_skill_record_outcome`
-- `agentpalace_skill_promote`
-- `agentpalace_skill_retire`
-- `agentpalace_skill_reviews`
-- `agentpalace_delegation_span_start`
-- `agentpalace_delegation_span_get`
-- `agentpalace_delegation_span_close`
-- `agentpalace_delegation_spans_for_task`
-- `agentpalace_delegation_checkpoint_append`
-- `agentpalace_delegation_checkpoint_get`
-- `agentpalace_delegation_trace`
-- `agentpalace_lineage_set`
-- `agentpalace_self_observation_propose`
-- `agentpalace_self_observation_review`
-- `agentpalace_identity_packet`
-- `agentpalace_migration_record`
-- `agentpalace_a2a_agent_card`
-- `agentpalace_a2a_task_import`
-- `agentpalace_a2a_task_export`
-- `agentpalace_a2a_message_import`
-- `agentpalace_a2a_artifact_import`
-- `agentpalace_mcp_tasks_get`
-- `agentpalace_mcp_tasks_update`
-- `agentpalace_mcp_tasks_cancel`
-- `agentpalace_mcp_tasks_import`
+| Tool | MCP profile |
+|---|---|
+| `agentpalace_wake_up` | memory |
+| `agentpalace_status` | memory, coordination |
+| `agentpalace_remote_auth_start` | memory, coordination |
+| `agentpalace_remote_auth_status` | memory, coordination |
+| `agentpalace_list_wings` | memory |
+| `agentpalace_coordination_wings` | coordination |
+| `agentpalace_list_rooms` | memory |
+| `agentpalace_get_taxonomy` | memory |
+| `agentpalace_get_aaak_spec` | memory |
+| `agentpalace_kg_query` | memory |
+| `agentpalace_kg_add` | memory |
+| `agentpalace_kg_invalidate` | memory |
+| `agentpalace_kg_timeline` | memory |
+| `agentpalace_kg_stats` | memory |
+| `agentpalace_traverse` | memory |
+| `agentpalace_find_tunnels` | memory |
+| `agentpalace_graph_stats` | memory |
+| `agentpalace_search` | memory |
+| `agentpalace_check_duplicate` | memory |
+| `agentpalace_add_drawer` | memory |
+| `agentpalace_delete_drawer` | memory |
+| `agentpalace_correct_drawer` | memory |
+| `agentpalace_get_drawer` | memory |
+| `agentpalace_diary_write` | memory |
+| `agentpalace_diary_read` | memory |
+| `agentpalace_diary_update` | memory |
+| `agentpalace_get_changes_since` | memory |
+| `agentpalace_identity_read` | memory |
+| `agentpalace_identity_update` | memory |
+| `agentpalace_task_create` | coordination |
+| `agentpalace_task_list` | coordination |
+| `agentpalace_task_get` | coordination |
+| `agentpalace_task_claim` | coordination |
+| `agentpalace_task_renew` | coordination |
+| `agentpalace_task_transition` | coordination |
+| `agentpalace_message_send` | coordination |
+| `agentpalace_message_get` | coordination |
+| `agentpalace_message_acknowledge` | coordination |
+| `agentpalace_inbox_read` | coordination |
+| `agentpalace_artifact_put` | coordination |
+| `agentpalace_artifact_get` | coordination |
+| `agentpalace_result_put` | coordination |
+| `agentpalace_result_get` | coordination |
+| `agentpalace_coordination_event_get` | coordination |
+| `agentpalace_coordination_events` | coordination |
+| `agentpalace_skill_propose` | coordination |
+| `agentpalace_skill_get` | coordination |
+| `agentpalace_skill_versions` | coordination |
+| `agentpalace_skill_list` | coordination |
+| `agentpalace_skill_record_outcome` | coordination |
+| `agentpalace_skill_promote` | coordination |
+| `agentpalace_skill_retire` | coordination |
+| `agentpalace_skill_reviews` | coordination |
+| `agentpalace_delegation_span_start` | coordination |
+| `agentpalace_delegation_span_get` | coordination |
+| `agentpalace_delegation_span_close` | coordination |
+| `agentpalace_delegation_spans_for_task` | coordination |
+| `agentpalace_delegation_checkpoint_append` | coordination |
+| `agentpalace_delegation_checkpoint_get` | coordination |
+| `agentpalace_delegation_trace` | coordination |
+| `agentpalace_lineage_set` | memory |
+| `agentpalace_self_observation_propose` | memory |
+| `agentpalace_self_observation_review` | memory |
+| `agentpalace_identity_packet` | memory |
+| `agentpalace_migration_record` | memory |
+| `agentpalace_a2a_agent_card` | coordination |
+| `agentpalace_a2a_task_import` | coordination |
+| `agentpalace_a2a_task_export` | coordination |
+| `agentpalace_a2a_message_import` | coordination |
+| `agentpalace_a2a_artifact_import` | coordination |
+| `agentpalace_mcp_tasks_get` | coordination |
+| `agentpalace_mcp_tasks_update` | coordination |
+| `agentpalace_mcp_tasks_cancel` | coordination |
+| `agentpalace_mcp_tasks_import` | coordination |
+
+#### MCP capability profiles
+
+`agentpalace serve --mcp-profile <memory|coordination|full>` (stdio and HTTP) selects which
+of these tools one server offers. The column above gives each tool's profile:
+
+- `memory`: 33 tools, the 30 marked `memory` plus the 3 marked `memory, coordination`.
+- `coordination`: 44 tools, the 41 marked `coordination` plus the same 3 shared tools.
+- `full`: all 74 tools. This is the default and the surface of a server started without the
+  flag.
+
+`tools/list` returns the profile's tools in the order of the table. A `tools/call` for a tool
+outside the profile gets the same error as a name that is not a tool (`-32601`,
+`Unknown tool: <name>`) and does no work. Descriptions and responses are the same under every
+profile, so some text names a tool that the profile does not offer: under `coordination`, the
+`protocol` text in `agentpalace_status` names memory tools, and the descriptions of
+`agentpalace_inbox_read` and `agentpalace_coordination_events` name
+`agentpalace_get_changes_since`. A new tool must be given a profile in
+`crates/agentpalace-mcp/src/profiles.rs`, or the crate does not compile. See
+[CLI Surface](CLI-Surface.md#serve) for the flag and `agentpalace setup --mcp-profile`.
 
 The nine protocol-adapter tools (`agentpalace_a2a_*`, `agentpalace_mcp_tasks_*`) translate between
 AgentPalace coordination records and the A2A and `io.modelcontextprotocol/tasks` wire models

@@ -153,6 +153,17 @@ claude mcp add agentpalace -- ~/.agentpalace/bin/agentpalace serve --stdio
 
 Point your MCP client at `agentpalace` with arguments `serve --stdio`: the server speaks stdio MCP and exposes all 74 tools during `initialize`/`tools/list`.
 
+### MCP profiles
+
+By default a server offers all 74 tools (the `full` profile). To offer fewer, add
+`--mcp-profile memory` (drawers, search, diary, wake-up, knowledge graph, identity: 33 tools)
+or `--mcp-profile coordination` (tasks, messages, artifacts, skills, delegation, A2A and MCP
+Tasks: 44 tools) after `serve --stdio`. `agentpalace setup --mcp-profile <name>` writes the
+registrations that way. Setup does not change an existing registration, so to switch profile,
+remove the `agentpalace` registration first. A tool outside the profile is not listed and is
+answered as an unknown tool. The per-tool list is in
+[Release Scope](Release-Scope.md#mcp-capability-profiles).
+
 To give different MCP clients distinct persistent selves, set `AGENTPALACE_LINEAGE_ID` in each
 server registration. Lineage selection is then fixed by the host and cannot be overridden by a
 model tool call. If the selected lineage does not exist yet, wake-up uses the palace default and
