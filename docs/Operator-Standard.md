@@ -487,6 +487,20 @@ finalizes it and logs the second warning. Both warnings for the same `run_id` ar
 
 Older binaries ignore `finalized` rows, so downgrading does not require any cleanup.
 
+A failed drawer add leaves one of three traces (issue #218; details in
+[Mined Storage → Ingest runs and failed writes](Mined-Storage.md#ingest-runs-and-failed-writes)):
+
+- `WARN drawer rows were added but index maintenance failed` — the add succeeded and its run
+  committed; only index maintenance failed. The next write or open retries it. No action is
+  needed unless the warning repeats, which points at the LanceDB indexes themselves.
+- `WARN drawer add failed at the write stage; leaving its ingest run pending for reconcile`
+  — the caller got an error and the run stays `pending`. Any drawer the failed add left is
+  removed by the first open more than an hour later, as for an interrupted ingest.
+- A non-diary run in `failed` status with the write's error as `failed_reason` — usually the
+  write failed before anything was added (for example a duplicate ID or wrong embedding
+  dimensions); under `Ignore` or `Overwrite` it can also be a failed `add`. Reconcile leaves
+  failed non-diary runs alone, so a pre-existing drawer with the same ID is never deleted.
+
 ## Durable Replication Recovery
 
 `write: both` federation routes are asynchronous and durable (issue #127): the

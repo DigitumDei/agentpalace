@@ -90,15 +90,56 @@ const DRAWERS_TABLE: &str = "drawers";
 const DISTANCE_COLUMN: &str = "_distance";
 const MIN_VECTOR_INDEX_ROWS: usize = 256;
 
+/// A failed [`LanceDrawerStore::put_drawers_staged`], with the stage it failed at.
+#[derive(Debug)]
+pub(crate) struct PutDrawersError {
+    /// The underlying error, as [`DrawerStore::put_drawers`] reports it.
+    pub(crate) error: StorageError,
+    /// `false` when the failure is known to precede the LanceDB `add` call (embedding
+    /// dimensions, the existing-ID lookup, duplicate IDs, an Overwrite delete, opening the
+    /// table, building the record batch), so no row of this call was written. `true` when it
+    /// happened at the `add` call itself, which may have made rows visible before failing.
+    pub(crate) may_have_written: bool,
+}
+
+impl PutDrawersError {
+    fn before_write(error: impl Into<StorageError>) -> Self {
+        Self { error: error.into(), may_have_written: false }
+    }
+
+    fn during_write(error: impl Into<StorageError>) -> Self {
+        Self { error: error.into(), may_have_written: true }
+    }
+}
+
+/// Test-only fault injected into the next `put_drawers` call.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestFault {
+    /// The `add` call writes its rows, then reports an error (a write-stage failure that
+    /// left rows behind).
+    FailAfterAdd,
+    /// Index maintenance after a successful `add` fails.
+    IndexStep,
+}
+
 #[derive(Debug, Clone)]
 pub struct LanceDrawerStore {
     root: PathBuf,
     profile: EmbeddingProfile,
+    /// Test-only one-shot fault; shared by clones so a test can arm the engine's store.
+    #[cfg(test)]
+    test_fault: Arc<std::sync::Mutex<Option<TestFault>>>,
 }
 
 impl LanceDrawerStore {
     pub fn new(root: impl AsRef<Path>, profile: EmbeddingProfile) -> Self {
-        Self { root: root.as_ref().to_path_buf(), profile }
+        Self {
+            root: root.as_ref().to_path_buf(),
+            profile,
+            #[cfg(test)]
+            test_fault: Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -185,6 +226,103 @@ impl LanceDrawerStore {
         query = query.only_if(compile_filter(&filter));
         let batches = query.execute().await?.try_collect::<Vec<_>>().await?;
         ids_from_batches(&batches)
+    }
+
+    /// [`DrawerStore::put_drawers`], reporting whether a failure may have written rows.
+    ///
+    /// Index maintenance after a successful `add` never fails the call: the rows are
+    /// already written, so an index error is logged and the call returns `Ok`. The next
+    /// write (or `ensure_schema` at open) runs index maintenance again.
+    pub(crate) async fn put_drawers_staged(
+        &self,
+        drawers: &[DrawerRecord],
+        strategy: DuplicateStrategy,
+    ) -> std::result::Result<(), PutDrawersError> {
+        if drawers.is_empty() {
+            return Ok(());
+        }
+
+        let expected_dimensions = self.profile.metadata().dimensions;
+        for drawer in drawers {
+            if drawer.embedding.len() != expected_dimensions {
+                return Err(PutDrawersError::before_write(
+                    StorageError::InvalidEmbeddingDimensions {
+                        drawer_id: drawer.id.as_str().to_owned(),
+                        expected: expected_dimensions,
+                        actual: drawer.embedding.len(),
+                    },
+                ));
+            }
+        }
+
+        let ids = drawers.iter().map(|drawer| drawer.id.clone()).collect::<Vec<_>>();
+        let existing = self.existing_ids(&ids).await.map_err(PutDrawersError::before_write)?;
+        match strategy {
+            DuplicateStrategy::Error if !existing.is_empty() => {
+                let mut duplicates = existing.into_iter().collect::<Vec<_>>();
+                duplicates.sort();
+                return Err(PutDrawersError::before_write(StorageError::DuplicateDrawers(
+                    duplicates,
+                )));
+            }
+            DuplicateStrategy::Ignore => {
+                let filtered = drawers
+                    .iter()
+                    .filter(|drawer| !existing.contains(drawer.id.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if filtered.is_empty() {
+                    return Ok(());
+                }
+                let table = self.table().await.map_err(PutDrawersError::before_write)?;
+                // Ignore has never run index maintenance; it only adds.
+                return self.add_rows(&table, &filtered).await;
+            }
+            DuplicateStrategy::Overwrite => {
+                if !existing.is_empty() {
+                    let existing_ids = existing.into_iter().collect::<Vec<_>>();
+                    let delete_ids = existing_ids
+                        .iter()
+                        .map(|value| DrawerId::new(value.clone()))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(PutDrawersError::before_write)?;
+                    self.delete_drawers(&delete_ids)
+                        .await
+                        .map_err(PutDrawersError::before_write)?;
+                }
+            }
+            DuplicateStrategy::Error => {}
+        }
+
+        let table = self.table().await.map_err(PutDrawersError::before_write)?;
+        self.add_rows(&table, drawers).await?;
+        if let Err(error) = self.ensure_indices_after_add(&table).await {
+            tracing::warn!(
+                error = %error,
+                rows = drawers.len(),
+                "drawer rows were added but index maintenance failed; the next write retries it"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build the record batch (a pre-write step), then `add` it (the write stage).
+    async fn add_rows(
+        &self,
+        table: &lancedb::Table,
+        rows: &[DrawerRecord],
+    ) -> std::result::Result<(), PutDrawersError> {
+        let reader = drawers_to_reader(self.schema(), rows).map_err(PutDrawersError::before_write)?;
+        let added = table.add(reader).execute().await.map(drop).map_err(StorageError::from);
+        #[cfg(test)]
+        let added = added.and_then(|()| self.take_fault(TestFault::FailAfterAdd));
+        added.map_err(PutDrawersError::during_write)
+    }
+
+    async fn ensure_indices_after_add(&self, table: &lancedb::Table) -> Result<()> {
+        #[cfg(test)]
+        self.take_fault(TestFault::IndexStep)?;
+        self.ensure_indices(table).await
     }
 
     async fn ensure_indices(&self, table: &lancedb::Table) -> Result<()> {
@@ -436,6 +574,26 @@ impl LanceDrawerStore {
     pub(crate) async fn table_version(&self) -> Result<u64> {
         Ok(self.table().await?.version().await?)
     }
+
+    /// Arm a one-shot fault for the next `put_drawers` call that reaches it.
+    pub(crate) fn inject_fault(&self, fault: TestFault) {
+        *self.test_fault.lock().expect("test fault lock") = Some(fault);
+    }
+
+    /// Whether an injected fault is still waiting to fire.
+    pub(crate) fn fault_armed(&self) -> bool {
+        self.test_fault.lock().expect("test fault lock").is_some()
+    }
+
+    /// Fail once if `fault` is armed, disarming it.
+    fn take_fault(&self, fault: TestFault) -> Result<()> {
+        let mut armed = self.test_fault.lock().expect("test fault lock");
+        if *armed == Some(fault) {
+            *armed = None;
+            return Err(StorageError::Invariant(format!("injected test fault: {fault:?}")));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -504,59 +662,7 @@ impl DrawerStore for LanceDrawerStore {
         drawers: &[DrawerRecord],
         strategy: DuplicateStrategy,
     ) -> Result<()> {
-        if drawers.is_empty() {
-            return Ok(());
-        }
-
-        let expected_dimensions = self.profile.metadata().dimensions;
-        for drawer in drawers {
-            if drawer.embedding.len() != expected_dimensions {
-                return Err(StorageError::InvalidEmbeddingDimensions {
-                    drawer_id: drawer.id.as_str().to_owned(),
-                    expected: expected_dimensions,
-                    actual: drawer.embedding.len(),
-                });
-            }
-        }
-
-        let ids = drawers.iter().map(|drawer| drawer.id.clone()).collect::<Vec<_>>();
-        let existing = self.existing_ids(&ids).await?;
-        match strategy {
-            DuplicateStrategy::Error if !existing.is_empty() => {
-                let mut duplicates = existing.into_iter().collect::<Vec<_>>();
-                duplicates.sort();
-                return Err(StorageError::DuplicateDrawers(duplicates));
-            }
-            DuplicateStrategy::Ignore => {
-                let filtered = drawers
-                    .iter()
-                    .filter(|drawer| !existing.contains(drawer.id.as_str()))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if filtered.is_empty() {
-                    return Ok(());
-                }
-                let table = self.table().await?;
-                table.add(drawers_to_reader(self.schema(), &filtered)?).execute().await?;
-                return Ok(());
-            }
-            DuplicateStrategy::Overwrite => {
-                if !existing.is_empty() {
-                    let existing_ids = existing.into_iter().collect::<Vec<_>>();
-                    let delete_ids = existing_ids
-                        .iter()
-                        .map(|value| DrawerId::new(value.clone()))
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    self.delete_drawers(&delete_ids).await?;
-                }
-            }
-            DuplicateStrategy::Error => {}
-        }
-
-        let table = self.table().await?;
-        table.add(drawers_to_reader(self.schema(), drawers)?).execute().await?;
-        self.ensure_indices(&table).await?;
-        Ok(())
+        self.put_drawers_staged(drawers, strategy).await.map_err(|failed| failed.error)
     }
 
     async fn replace_drawer(&self, drawer: &DrawerRecord) -> Result<bool> {

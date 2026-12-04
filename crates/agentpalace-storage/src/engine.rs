@@ -11,7 +11,7 @@ use std::time::Instant;
 use tracing::{info, warn};
 
 use crate::error::{Result, StorageError};
-use crate::lance::LanceDrawerStore;
+use crate::lance::{LanceDrawerStore, PutDrawersError};
 use crate::maintenance::{
     MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceRunSummary,
     MaintenanceSettings, MaintenanceSkipReason, MaintenanceTier, MaintenanceTierResult,
@@ -185,7 +185,7 @@ impl StorageEngine {
 
         self.signal_activity();
         let write_result =
-            self.drawer_store.put_drawers(&request.drawers, request.duplicate_strategy).await;
+            self.drawer_store.put_drawers_staged(&request.drawers, request.duplicate_strategy).await;
 
         match write_result {
             Ok(()) => {
@@ -199,7 +199,32 @@ impl StorageEngine {
                 )?;
                 Ok(run.id)
             }
-            Err(error) => {
+            Err(PutDrawersError { error, may_have_written })
+                if may_have_written
+                    && request.duplicate_strategy == DuplicateStrategy::Error =>
+            {
+                // The LanceDB `add` failed, and may have made rows visible first. Leave the
+                // run pending: reconcile prunes a stale pending run's drawers that no
+                // committed run lists, so whatever the add left is removed at a later open.
+                // A failed non-diary run is never pruned.
+                //
+                // Only after the add, and only under `Error`. `put_drawers`' duplicate check
+                // found none of these IDs stored, so a row with them is this call's (or a
+                // racing writer's, which survives if its run commits).
+                // A failure before the add (embedding dimensions, the existing-ID lookup,
+                // duplicate IDs, building the record batch) wrote nothing and still marks
+                // the run failed. It must not stay pending: a duplicate-ID failure names a
+                // drawer that already existed, possibly a legacy or imported drawer that no
+                // committed run lists, and pruning by this run would delete it. That is
+                // also why stale failed runs in general are not pruned.
+                warn!(
+                    run_id = run.id,
+                    error = %error,
+                    "drawer add failed at the write stage; leaving its ingest run pending for reconcile"
+                );
+                Err(error)
+            }
+            Err(PutDrawersError { error, .. }) => {
                 self.operational_store.mark_run_failed(
                     run.id,
                     &error.to_string(),
@@ -1162,7 +1187,7 @@ mod tests {
 
     use super::StorageEngine;
     use crate::error::StorageError;
-    use crate::lance::LanceDrawerStore;
+    use crate::lance::{LanceDrawerStore, TestFault};
     use crate::maintenance::{
         MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceSettings,
         MaintenanceSkipReason, MaintenanceTier,
@@ -1391,6 +1416,164 @@ mod tests {
             LanceDrawerStore::new(tempdir.path().join("unused_lance"), EmbeddingProfile::Balanced);
 
         engine.reconcile().await.unwrap();
+    }
+
+    fn run_status(engine: &StorageEngine, run_id: i64) -> String {
+        engine
+            .operational_store()
+            .open_connection()
+            .unwrap()
+            .query_row("SELECT status FROM ingest_runs WHERE id = ?1", [run_id], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn only_run_id(engine: &StorageEngine, source_key: &str) -> i64 {
+        engine
+            .operational_store()
+            .open_connection()
+            .unwrap()
+            .query_row("SELECT id FROM ingest_runs WHERE source_key = ?1", [source_key], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn ingest_request(drawer: DrawerRecord, strategy: DuplicateStrategy) -> IngestCommitRequest {
+        IngestCommitRequest {
+            ingest_kind: "mcp".to_owned(),
+            source_key: format!("mcp:{}", drawer.id),
+            source_file: drawer.source_file.clone(),
+            content_hash: drawer.content_hash.clone(),
+            drawers: vec![drawer],
+            duplicate_strategy: strategy,
+        }
+    }
+
+    async fn drawer_exists(engine: &StorageEngine, id: &str) -> bool {
+        engine.drawer_store().get_drawer(&DrawerId::new(id).unwrap()).await.unwrap().is_some()
+    }
+
+    /// Make every run stale for the next `reconcile`.
+    fn make_all_runs_stale(engine: &mut StorageEngine) {
+        engine.stale_after = time::Duration::seconds(-60);
+    }
+
+    /// #218: index maintenance failing after the rows were added does not fail the add.
+    #[tokio::test]
+    async fn an_index_failure_after_the_add_commits_the_run() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::IndexStep);
+
+        let run_id = engine
+            .commit_ingest(ingest_request(
+                record("idx_fail/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await
+            .unwrap();
+
+        assert!(!engine.drawer_store().fault_armed(), "the injected index failure must fire");
+        assert_eq!(run_status(&engine, run_id), "committed");
+        assert!(drawer_exists(&engine, "idx_fail/0001").await);
+        let committed = engine.operational_store().committed_drawer_ids().unwrap();
+        assert_eq!(committed, vec![DrawerId::new("idx_fail/0001").unwrap()]);
+    }
+
+    /// #218: a write-stage failure under `Error` leaves the run pending, so reconcile prunes
+    /// the row the failed add left.
+    #[tokio::test]
+    async fn a_write_stage_failure_leaves_the_run_pending_for_reconcile() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailAfterAdd);
+
+        let drawer = record("write_fail/0001", "a.md", [1.0, 0.0, 0.0, 0.0]);
+        let source_key = format!("mcp:{}", drawer.id);
+        let result = engine.commit_ingest(ingest_request(drawer, DuplicateStrategy::Error)).await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        let run_id = only_run_id(&engine, &source_key);
+        assert_eq!(run_status(&engine, run_id), "pending");
+        assert!(drawer_exists(&engine, "write_fail/0001").await, "the add left its row");
+
+        // Not yet stale: a reconcile within the window keeps it.
+        engine.reconcile().await.unwrap();
+        assert!(drawer_exists(&engine, "write_fail/0001").await);
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        assert!(!drawer_exists(&engine, "write_fail/0001").await, "reconcile prunes it");
+        assert_eq!(run_status(&engine, run_id), "failed");
+    }
+
+    /// #218: `Ignore` and `Overwrite` keep marking a write-stage failure failed.
+    #[tokio::test]
+    async fn a_write_stage_failure_under_ignore_or_overwrite_still_marks_the_run_failed() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        for (id, strategy) in [
+            ("ignore_fail/0001", DuplicateStrategy::Ignore),
+            ("overwrite_fail/0001", DuplicateStrategy::Overwrite),
+        ] {
+            engine.drawer_store().inject_fault(TestFault::FailAfterAdd);
+            let result = engine
+                .commit_ingest(ingest_request(record(id, "a.md", [1.0, 0.0, 0.0, 0.0]), strategy))
+                .await;
+            assert!(result.is_err(), "{strategy:?}");
+            let run_id = only_run_id(&engine, &format!("mcp:{id}"));
+            assert_eq!(run_status(&engine, run_id), "failed", "{strategy:?}");
+        }
+    }
+
+    /// #218: a failure before the write marks the run failed, and reconcile never deletes the
+    /// pre-existing drawer it named, even one that no committed run lists.
+    #[tokio::test]
+    async fn a_pre_write_failure_marks_the_run_failed_and_keeps_the_existing_drawer() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        // Legacy drawers: in LanceDB, listed by no ingest run.
+        for id in ["legacy_dup/0001", "legacy_dims/0001"] {
+            engine
+                .drawer_store()
+                .put_drawers(&[record(id, "a.md", [1.0, 0.0, 0.0, 0.0])], DuplicateStrategy::Error)
+                .await
+                .unwrap();
+        }
+        assert!(engine.operational_store().committed_drawer_ids().unwrap().is_empty());
+
+        let duplicate = engine
+            .commit_ingest(ingest_request(
+                record("legacy_dup/0001", "b.md", [0.0, 1.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await;
+        assert!(matches!(duplicate, Err(StorageError::DuplicateDrawers(_))), "{duplicate:?}");
+
+        let mut wrong_dims = record("legacy_dims/0001", "b.md", [0.0, 1.0, 0.0, 0.0]);
+        wrong_dims.embedding.truncate(3);
+        let dims =
+            engine.commit_ingest(ingest_request(wrong_dims, DuplicateStrategy::Error)).await;
+        assert!(matches!(dims, Err(StorageError::InvalidEmbeddingDimensions { .. })), "{dims:?}");
+
+        let dup_run = only_run_id(&engine, "mcp:legacy_dup/0001");
+        let dims_run = only_run_id(&engine, "mcp:legacy_dims/0001");
+        assert_eq!(run_status(&engine, dup_run), "failed");
+        assert_eq!(run_status(&engine, dims_run), "failed");
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        let legacy_dup = engine
+            .drawer_store()
+            .get_drawer(&DrawerId::new("legacy_dup/0001").unwrap())
+            .await
+            .unwrap()
+            .expect("the pre-existing duplicate-ID drawer survives reconcile");
+        assert_eq!(legacy_dup.source_file, "a.md", "the original row, not the refused one");
+        assert!(drawer_exists(&engine, "legacy_dims/0001").await);
+        assert_eq!(run_status(&engine, dup_run), "failed");
+        assert_eq!(run_status(&engine, dims_run), "failed");
     }
 
     #[tokio::test]

@@ -68,6 +68,36 @@ their old implicit `rowid` as `seq`, so their order is unchanged, and both index
 federated feed pages by `seq`; `occurred_at` is when the write's request started and is
 used for display and `since` filters only. Nothing deletes from the table.
 
+### Ingest runs and failed writes
+
+Every drawer write that goes through `StorageEngine::commit_ingest` (MCP add, hub writes,
+replicated ingest, `mine`) first records a `pending` row in `ingest_runs` with one manifest
+entry per drawer, then writes the drawers to LanceDB, then marks the run `committed`. A
+committed run's manifest is what reconcile treats as the drawer's owner.
+
+A LanceDB write has three steps: checks (embedding dimensions, the existing-ID lookup, the
+duplicate check, an `Overwrite` delete, building the record batch), the `add` call, and index
+maintenance on the scalar and vector indexes. What a failure does depends on the step
+(issue #218):
+
+- **Index maintenance fails after the `add`.** The rows are written, so the write succeeds
+  and the run commits. The error is logged as a warning (`drawer rows were added but index
+  maintenance failed`); the next write, or `ensure_schema` at the next open, retries it.
+  `DuplicateStrategy::Ignore` runs no index maintenance.
+- **The `add` call fails under `DuplicateStrategy::Error`.** The `add` may have made rows
+  visible before failing, so the run is left `pending` (`drawer add failed at the write stage;
+  leaving its ingest run pending for reconcile`) and the caller gets the error. Reconcile
+  removes the run's uncommitted drawers once it is stale.
+- **A check fails before the `add`, or the `add` fails under `Ignore` or `Overwrite`.** The
+  run is marked `failed` with the error as `failed_reason`, as before.
+
+Reconcile, at open, prunes only the drawers of stale `pending` runs and of stale `failed`
+diary runs, and never a drawer that a committed run lists. It does not prune other failed
+runs: a run that failed its duplicate check names a drawer that already existed, possibly a
+legacy or imported drawer that no committed run lists, and pruning by that run would delete
+it. For the same reason a failure before the `add` never leaves its run pending. See
+[Operator Standard](Operator-Standard.md) for the stale cutoff and the log lines.
+
 ### Drawer corrections
 
 Correction, supersession and retraction of authored and diary drawers (issue #156; design in
