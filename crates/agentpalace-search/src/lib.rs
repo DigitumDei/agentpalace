@@ -6,7 +6,8 @@ pub use corrections::{
     CORRECTION_FETCH_FACTOR, CorrectedResult, CorrectedSearch, CorrectionMarker, CorrectionNote,
     RejectionWording, ReplacedHit, RetractedHit, apply_corrections, correction_actor_json,
     correction_markers, correction_record_json, correction_rejection_json,
-    correction_response_json, drawer_correction_members, withdrawal_response_json,
+    correction_response_json, drawer_correction_members, drawer_correction_members_visible,
+    withdrawal_response_json,
 };
 
 use std::cmp::Ordering;

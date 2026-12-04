@@ -351,7 +351,11 @@ corrections and applies them to what it returns:
   carry a `correction` member when the matched drawer is corrected.
 - **Reads.** `GET /v1/drawers/{id}` adds the correction members of
   `agentpalace_get_drawer` (`head_correction_id`, `target_changed`, `corrections`,
-  `introduced_by`, `chain`) when the drawer has a correction history.
+  `introduced_by`, `chain`) when the drawer has a correction history. Each correction
+  record is included only if the token may read that record's own wing, which is where
+  the correction was filed and need not be the drawer's current wing: a drawer can be
+  moved once its corrections are withdrawn, and its history keeps them. When nothing is
+  left, the answer is the plain drawer.
 
 The client (`RemoteApi::correct_drawer`) refuses a remote that does not advertise
 `drawer_corrections_v1` with `CapabilityMissing` before sending anything. Search against

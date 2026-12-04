@@ -2161,12 +2161,16 @@ where
     let mut response = drawer_record_to_json_with_stale(&drawer, stale);
     // The correction members of `agentpalace_get_drawer` (issue #156), added only when the
     // drawer has a correction history, is a replacement, or heads a chain, so an uncorrected
-    // drawer reads exactly as it did before. Every correction of a drawer lives in the
-    // drawer's wing, which this caller was just authorized to read.
-    let members = agentpalace_search::drawer_correction_members(
+    // drawer reads exactly as it did before. A correction lives in the wing it was filed in,
+    // which is not always the drawer's current wing: a drawer can move (issue #88) once its
+    // corrections are withdrawn, and its history keeps them. So each correction record is
+    // shown only if this caller may read that record's own wing; with none left the drawer
+    // reads as one with no history.
+    let members = agentpalace_search::drawer_correction_members_visible(
         &drawer,
         state.storage.operational_store(),
         state.storage.drawer_store(),
+        |wing| auth.0.allows_wing(Operation::Read, wing.as_str()),
     )
     .await?;
     let has_history = members.get("corrections").and_then(Value::as_array).is_some_and(|c| !c.is_empty())
@@ -2487,6 +2491,15 @@ where
         }
         BeginCorrection::Rejected(rejection) => return correction_rejection_value(rejection),
         BeginCorrection::Replay(record) => {
+            // The earlier record is this actor's own, but it lives in the wing it was filed
+            // in, which its targets may since have left (issue #88). It is only described to
+            // a token that may still read that wing.
+            if !auth.allows_wing(Operation::Read, record.wing.as_str()) {
+                return correction_rejection_value(CorrectionRejection::OperationReused {
+                    idempotency_scope: correction_idempotency_scope(&actor),
+                    operation_id: request.operation_id.clone(),
+                });
+            }
             return Ok(agentpalace_search::correction_response_json(&record, true));
         }
         BeginCorrection::Fresh(record) | BeginCorrection::Resume(record) => record,
@@ -2590,6 +2603,13 @@ where
             Ok(agentpalace_search::withdrawal_response_json(&record, false))
         }
         WithdrawCorrection::Replay(record) => {
+            // As for a replayed correction: described only to a token that may read its wing.
+            if !auth.allows_wing(Operation::Read, record.wing.as_str()) {
+                return correction_rejection_value(CorrectionRejection::OperationReused {
+                    idempotency_scope: correction_idempotency_scope(&request.actor),
+                    operation_id: request.operation_id.clone(),
+                });
+            }
             Ok(agentpalace_search::withdrawal_response_json(&record, true))
         }
         WithdrawCorrection::Rejected(rejection) => correction_rejection_value(rejection),
@@ -16038,5 +16058,103 @@ mod tests {
             .find(|entry| entry["id"] == target.as_str())
             .unwrap_or_else(|| panic!("{body}"));
         assert_eq!(entry["correction"]["kind"], "retracted", "{body}");
+    }
+
+    /// Move a drawer with the storage move (the server has no move route).
+    async fn move_to(harness: &Harness, drawer_id: &str, wing: &str) {
+        let outcome = harness
+            .state
+            .storage
+            .move_drawer(&agentpalace_storage::DrawerMove {
+                drawer_id: DrawerId::new(drawer_id).unwrap(),
+                wing: WingId::new(wing).unwrap(),
+                room: None,
+                moved_by: "test".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, agentpalace_storage::MoveDrawerOutcome::Moved { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_targets_old_wing_correction_history_is_hidden_from_a_token_scoped_elsewhere() {
+        let harness = make_harness().await;
+        let moved = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "auth beta fact one").await;
+        let stays = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "auth beta fact two").await;
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "reason": "beta-only reason", "targets": [moved, stays],
+                   "content": "the beta account that replaces both"}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let correction_id = filed["correction_id"].as_str().unwrap().to_owned();
+        let replacement = filed["replacement_drawer_id"].as_str().unwrap().to_owned();
+        let (_, withdrawn) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"action": "withdraw", "correction_id": correction_id, "reason": "undo"}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true, "{withdrawn}");
+        move_to(&harness, &moved, "wing_alpha").await;
+
+        // A token that may read only wing_alpha sees the plain drawer.
+        let (status, body) = get_drawer_as(&harness, READONLY_ALPHA_TOKEN, &moved).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["wing"], "wing_alpha", "{body}");
+        for member in ["corrections", "introduced_by", "chain", "head_correction_id", "target_changed"] {
+            assert!(body.get(member).is_none(), "`{member}` leaked: {body}");
+        }
+        let text = body.to_string();
+        for hidden in [correction_id.as_str(), stays.as_str(), replacement.as_str(), "beta-only reason"] {
+            assert!(!text.contains(hidden), "`{hidden}` leaked: {text}");
+        }
+
+        // An unscoped token still gets the history.
+        let (_, body) = get_drawer_as(&harness, ALICE_TOKEN, &moved).await;
+        assert_eq!(body["corrections"][0]["correction_id"], correction_id.as_str(), "{body}");
+        assert!(!body["corrections"][0]["withdrawn"].is_null(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_moved_former_replacements_introduced_by_is_hidden_from_a_token_scoped_elsewhere() {
+        let harness = make_harness().await;
+        let target = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "session beta fact").await;
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "superseded", "reason": "beta-only reason", "targets": [target],
+                   "content": "the newer beta account"}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let correction_id = filed["correction_id"].as_str().unwrap().to_owned();
+        let replacement = filed["replacement_drawer_id"].as_str().unwrap().to_owned();
+        let (_, withdrawn) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"action": "withdraw", "correction_id": correction_id, "reason": "undo"}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true, "{withdrawn}");
+        move_to(&harness, &replacement, "wing_alpha").await;
+
+        let (status, body) = get_drawer_as(&harness, READONLY_ALPHA_TOKEN, &replacement).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for member in ["corrections", "introduced_by", "chain", "head_correction_id", "target_changed"] {
+            assert!(body.get(member).is_none(), "`{member}` leaked: {body}");
+        }
+        let text = body.to_string();
+        for hidden in [correction_id.as_str(), target.as_str(), "beta-only reason"] {
+            assert!(!text.contains(hidden), "`{hidden}` leaked: {text}");
+        }
+
+        let (_, body) = get_drawer_as(&harness, ALICE_TOKEN, &replacement).await;
+        assert_eq!(body["introduced_by"]["correction_id"], correction_id.as_str(), "{body}");
     }
 }

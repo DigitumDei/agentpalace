@@ -745,9 +745,36 @@ where
     C: DrawerCorrectionStore,
     S: DrawerStore,
 {
+    drawer_correction_members_visible(record, corrections, store, |_| true).await
+}
+
+/// [`drawer_correction_members`], keeping only correction records whose own wing satisfies
+/// `visible`. A correction's wing is where it was filed, which is not always the drawer's
+/// current wing: a drawer may move (issue #88) once its corrections are withdrawn, and its
+/// history keeps them. A hidden record is left out of `corrections` and `introduced_by`,
+/// and a chain with any hidden link is left out whole (with its head); what is left then
+/// reads as a drawer with less, or no, history.
+pub async fn drawer_correction_members_visible<C, S, F>(
+    record: &DrawerRecord,
+    corrections: &C,
+    store: &S,
+    visible: F,
+) -> Result<Map<String, Value>>
+where
+    C: DrawerCorrectionStore,
+    S: DrawerStore,
+    F: Fn(&WingId) -> bool,
+{
     let drawer_id = &record.id;
-    let history = corrections.correction_history(drawer_id)?;
-    let chain = corrections.correction_chains(std::slice::from_ref(drawer_id))?.remove(drawer_id);
+    let mut history = corrections.correction_history(drawer_id)?;
+    history.corrections.retain(|correction| visible(&correction.wing));
+    if history.introduced_by.as_ref().is_some_and(|correction| !visible(&correction.wing)) {
+        history.introduced_by = None;
+    }
+    let chain = corrections
+        .correction_chains(std::slice::from_ref(drawer_id))?
+        .remove(drawer_id)
+        .filter(|chain| chain.links.iter().all(|link| visible(&link.correction.wing)));
     // Stored bodies of the chain's later links, to say where a link no longer applies.
     let later = chain
         .as_ref()
