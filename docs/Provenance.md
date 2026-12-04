@@ -201,7 +201,8 @@ The format records what was known when a record was written. These stay with the
 
 - authorization: deciding which actions retrieved content may influence;
 - handling untrusted content, including prompt-injection attempts in quoted material;
-- verifying claims; evidence status is later work (#157 phase B), and a
+- verifying claims; evidence status is later work (#157 phase B, proposed in
+  [design/157-provenance-phase-b.md](design/157-provenance-phase-b.md)), and a
   [correction](#corrections) records a dispute, not a verdict;
 - authenticating agents. `agent` is always a caller assertion, and `credential` identifies only a
   token holder.
