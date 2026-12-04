@@ -42,6 +42,10 @@ Inside the wake-up response, the packet's constitution uses `identity_ref: "$.id
 to the existing top-level identity instead of repeating the complete text. A standalone
 `agentpalace_identity_packet` response includes the constitution text directly.
 
+Wake-up's response budget never trims the identity or the identity packet. If they alone exceed
+the budget, wake-up still returns them whole and sets `budget.over_budget: true`. See
+[Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
+
 Candidates are excluded by default. Set `include_candidates: true` only when reviewing or
 developing the self-model. If no default lineage exists, wake-up still succeeds and returns
 `configured: false` with guidance and any available lineages.

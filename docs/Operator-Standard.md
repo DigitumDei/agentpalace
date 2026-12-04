@@ -523,7 +523,10 @@ embedded in `agentpalace_wake_up`):
 - `replication.recent_terminal_failures` — the newest operations that hit an
   authoritative permanent error (e.g. HTTP 401, or a semantic/content duplicate
   with a different remote `drawer_id`). Each entry carries the `operation_id`,
-  remote, mutation kind, attempt count, and `last_error`.
+  remote, mutation kind, attempt count, and `last_error`. `agentpalace_status` lists the
+  newest `failure_limit` operations (default 10, at most 100). Wake-up instead groups the
+  newest 100 by remote and `last_error` and reports each group once (see
+  [Wake-up response budget](#wake-up-response-budget)).
 - `replication.ingestion` — pending/retryable/failed/total batch counts, per-file state
   counts, oldest pending timestamp and `oldest_pending_age_seconds`. A partially failed
   batch can also be pending. Terminal entries additionally identify the batch, record
@@ -557,6 +560,131 @@ Operational rules:
   do not need to intervene for a clean shutdown, but a hard power loss mid-write
   leaves exactly this two-step recovery to the next `McpServer` start.
 
+## Wake-up response budget
+
+`agentpalace_wake_up` bounds its whole response (issue #146). Before this change, each section
+was sized on its own and the diary had no entry ceiling, so a busy day produced a response of
+about 158 KB.
+
+### Arguments
+
+| Argument | Default | Range | Meaning |
+|---|---|---|---|
+| `budget_bytes` | 16384 | 4096–262144 (clamped) | Target size of the response text |
+| `diary_max` | 20 | 1–100 (clamped) | Most diary entries; the cap is `max(diary_max, diary_limit)` |
+| `diary_limit` | 10 | at most 25 | Unchanged: a **minimum**, and the diary's floor under the budget |
+
+Size is the UTF-8 byte length of the pretty-printed JSON text the tool returns. The top-level
+`budget` object reports `limit_bytes`, `used_bytes` (the actual size, `budget` included),
+`mandatory_bytes`, `over_budget`, and per section (`remote_changes`, `latest_changes`,
+`replication_failures`, `status_wings`, `current_project_changes`, `diary`) the `bytes` of that
+section's list, the entries `returned`, and the entries `omitted`. `latest_changes` also
+reports `repeated_in_current_project`.
+
+### Policy
+
+1. **Mandatory content is never trimmed:** `identity_path`, `identity`, `identity_packet`, the
+   `status` protocol and AAAK text, `palace_id`, and `budget`. The remaining fixed members
+   (`total_drawers`, `palace_path`, replication backlog and metrics, diary header fields) are
+   not trimmed either. `mandatory_bytes` is the response size with every trimmable section
+   empty. If it exceeds the budget, wake-up returns everything mandatory whole, puts every
+   other section at its floor, and sets `over_budget: true`. No value is ever cut mid-text.
+2. **Caps, applied first:**
+   - Diary: the newest `max(diary_max, diary_limit)` entries of the window. The window is
+     unchanged: every entry last written since `diary_since`, plus older entries up to
+     `diary_limit`. `diary.total` counts the whole window and `diary.showing` counts what was
+     returned.
+   - `status.wings`: the 30 wings with the most drawers (ties by name). `total_drawers` stays
+     exact.
+   - Terminal replication failures: wake-up reads the newest 100 and groups them by remote and
+     `last_error`. Each group appears once in `replication.recent_terminal_failures`: it is the
+     group's newest operation plus `count` and `newest_failed_at`. At most 5 groups are kept,
+     newest first.
+   - `latest_changes`, `current_project.changes` and `remote_changes` keep their existing
+     limits. An event shown in `current_project.changes` is not repeated in `latest_changes`.
+3. **Budget pass:** while the response is larger than `budget_bytes`, wake-up drops whole
+   entries in this section order, oldest first within each section: `remote_changes`,
+   `latest_changes`, failure groups, `status.wings` (smallest first), `current_project.changes`,
+   then the diary. It stops when the response fits or every section is at its floor. The
+   diary's floor is the entries the `diary_limit` minimum guarantees; every other section can
+   go to zero. If the response is still too large at the floors, `over_budget` is `true`.
+4. **Determinism:** the same palace state and arguments select the same entries. The default
+   24-hour windows start on a whole second, and the budget measures the clock-generated
+   `identity_packet.compiled_at` at its full width, so the time of the call does not move the
+   cut-off. Trimming changes only the response; it never deletes or rewrites stored data.
+
+### Retrieving what was omitted
+
+Every section that dropped entries carries an omission object with `count` and `retrieve`.
+`retrieve` holds `{tool, arguments}`: call that tool with exactly those arguments.
+
+| Section | Omission object | `retrieve` |
+|---|---|---|
+| Diary | `diary.omitted` | `agentpalace_diary_read` with `since` (the wake-up window), `until` (newest omitted entry's last update, inclusive) and `last_n`. Entries already shown that share the `until` time are returned again; deduplicate them by `entry_id`. |
+| Latest changes | `latest_changes_omitted` | `agentpalace_get_changes_since` with `since` (one nanosecond before the oldest dropped event) and the `limit` that reaches the newest dropped event. The result may also contain events shown under `current_project`. |
+| Current project | `current_project.omitted` (also `filter_wing`) | The same call shape. The feed covers every wing, so keep events whose `details.wing` equals `filter_wing`. |
+| Remote changes | `remote_changes_omitted` (also `by_remote`) | `agentpalace_get_changes_since` with the `since` and `limit` wake-up used for its fan-out. This returns the same remote pages; keep events whose `origin` is `remote:<name>`. |
+| Wings | `status.wings_omitted` (also `drawers`) | `agentpalace_status` (lists every wing). |
+| Failure groups | `status.replication.recent_terminal_failures_omitted` (also `operations`) | `agentpalace_status` with `failure_limit` set to the number of failures wake-up grouped. |
+
+When federation is active, `agentpalace_get_changes_since` also merges remote events. Keep
+`origin: "local"` events for the local sections. `replication.backlog` remains the exact count
+of failed operations, including any beyond the 100 that wake-up groups.
+
+### Compatibility
+
+Existing arguments keep their meaning and existing response members keep their names and
+shapes. Every new member is additive. There are two intentional behaviour changes:
+
+- The default response is now bounded, so a busy day no longer returns every diary entry in the
+  window. Pass larger `budget_bytes` and `diary_max` (up to 262144 and 100) for a larger
+  briefing.
+- `latest_changes` no longer repeats events already shown under `current_project`.
+
+Inside wake-up, `recent_terminal_failures` holds one entry per group instead of one per
+operation. `agentpalace_status` still lists individual operations.
+
+### Measured baseline
+
+These numbers come from the `wake_up_budget_measurement` test in
+`crates/agentpalace-mcp/src/tests/wake_up_budget.rs`. Bytes are the size of the pretty-printed
+response text. Token counts are a rough **approximation**, bytes / 4; the real count depends on
+the model's tokenizer.
+
+Fixtures:
+
+- **Quiet:** the seeded test palace, 2 diary entries and 3 project changes.
+- **Busy day:** 300 diary entries in the 24-hour window across 5 agents, plus project changes.
+- **Many wings:** 60 extra wings.
+- **Remotes:** 3 mock remotes with 8 change events each, 43 terminal failures in 7
+  remote/error groups, and 10 diary entries.
+
+The identity is the 181-byte placeholder. Status protocol and AAAK text are always
+3,033 bytes.
+
+Before this change (no total budget):
+
+| Fixture | Total bytes | ~tokens | Diary entries (bytes) | Changes latest / project | Wings | Failures listed | Remote events (bytes) |
+|---|---:|---:|---|---|---:|---:|---|
+| Quiet | 9,094 | 2,273 | 2 (1,109) | 3 / 3 | 4 | 0 | – |
+| Busy day | 157,689 | 39,422 | 300 (140,577) | 8 / 8 | 4 | 0 | – |
+| Many wings | 9,605 | 2,401 | 0 | 3 / 3 | 63 (1,324 B) | 0 | – |
+| Remotes | 26,951 | 6,737 | 10 (4,855) | 3 / 3 | 4 | 10 (4,508 B) | 24 (7,541) |
+
+With the default budget (16384):
+
+| Fixture | Total bytes | ~tokens | Diary entries | Changes latest / project | Wings | Failure groups | Remote events |
+|---|---:|---:|---|---|---:|---:|---|
+| Quiet | 8,788 | 2,197 | 2 | 0 / 3 (3 not repeated) | 4 | 0 | – |
+| Busy day | 16,005 | 4,001 | 18 of 300 | 0 / 0 (8 omitted) | 0 (4 omitted) | 0 | – |
+| Many wings | 8,635 | 2,158 | 0 | 0 / 3 | 30 (33 summed) | 0 | – |
+| Remotes | 16,030 | 4,007 | 10 | 0 / 3 | 4 | 3 of 7 | 0 of 24 |
+
+On a quiet palace the response, including the ~715-byte `budget` object, is about half the
+default budget, so 16384 trims nothing there. With `budget_bytes: 262144, diary_max: 100`, the
+busy day returns 100 diary entries in 58,634 bytes and the remotes fixture returns all 24
+remote events and 5 failure groups in 25,150 bytes.
+
 ## Troubleshooting
 
 ### `No palace found at ...`
@@ -588,6 +716,10 @@ Response:
 Cause:
 - Wing or room filters may be narrowing the search.
 - Low-CPU mode may be clamping result counts.
+- Wake-up's response budget may have dropped entries (look for `omitted` objects and the
+  `budget` object).
 
 Response:
 - Check the resolved profile and low-CPU settings in `config.json`.
+- For wake-up, follow each omission object's `retrieve` call, or pass larger `budget_bytes` and
+  `diary_max` (see [Wake-up response budget](#wake-up-response-budget)).
