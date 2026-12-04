@@ -88,14 +88,19 @@ the fixed-width nine-digit-fraction encoding, and order is always `commit_seq`, 
 **Pending, then committed.** A correction is inserted `pending`, with its targets and the
 replacement's drawer ID pinned, after the targets are checked in LanceDB (they must exist, be in
 the request's wing, and have `ingest_mode` `mcp`, `federation_write` or `diary`). The replacement
-is then written to LanceDB under its own ingest run. One SQLite transaction then re-checks heads
-and cycles against committed rows, commits the ingest run, sets `state = 'committed'`, the next
-`commit_seq` and `recorded_at`, and appends the change event. Rejected at that point, the same
-transaction deletes the pending row instead; only after it commits is the replacement drawer
-deleted and its run marked failed. If the row is already gone when that transaction runs (reaped,
-or rejected by another attempt), the drawer is left under its pending run for the stale-run
-pruning, because the released ID may since belong to another correction's committed replacement. The only update a row
-ever receives is pending to committed; triggers refuse any update or delete of a committed row.
+is then written to LanceDB under its own pending ingest run. The write never deletes or rewrites a
+row: a drawer already stored under the pinned ID with the pinned content hash (an earlier
+attempt's write) is reused, and one with another hash is refused untouched while the correction
+stays pending. If the LanceDB write fails, the run stays pending too, so a retry uses a new run
+and the stale-run pruning removes anything the failed write left. One SQLite transaction then
+re-checks heads and cycles against committed rows, commits the ingest run, sets
+`state = 'committed'`, the next `commit_seq` and `recorded_at`, and appends the change event.
+Rejected at that point, the same transaction deletes the pending row instead; only after it
+commits is the replacement drawer deleted and its run marked failed. If the row is already gone
+when that transaction runs (reaped, or rejected by another attempt), the drawer is left under its
+pending run for the stale-run pruning, because the released ID may since belong to another
+correction's committed replacement. The only update a row ever receives is pending to committed;
+triggers refuse any update or delete of a committed row.
 A withdrawal is a new row, inserted committed in one transaction with its event; it writes
 nothing to LanceDB, and the withdrawn correction's replacement stays an ordinary drawer.
 

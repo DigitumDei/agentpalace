@@ -395,6 +395,15 @@ pub enum CorrectionRejection {
         /// The proposed ID.
         drawer_id: DrawerId,
     },
+    /// At completion, the pinned replacement ID already holds a drawer with a different
+    /// content hash. Nothing was written or deleted and the correction stays pending.
+    #[error("replacement drawer `{drawer_id}` holds another body (content hash `{content_hash}`)")]
+    ReplacementIdTaken {
+        /// The pinned ID.
+        drawer_id: DrawerId,
+        /// The stored drawer's content hash.
+        content_hash: String,
+    },
     /// The idempotency key was used before with a different request.
     #[error("operation `{operation_id}` was already used with a different request")]
     OperationReused {
@@ -757,12 +766,15 @@ impl StorageEngine {
     ///
     /// `replacement` must be present exactly when the record has a `replacement_id`, hold
     /// exactly that one drawer, in the record's wing and room, with the pinned content hash.
-    /// It is written with [`DuplicateStrategy::Overwrite`]: the ID was absent when the record
-    /// was begun and is pinned to it, so the only row it can meet is this correction's own
-    /// earlier attempt. A committed record is returned unchanged without writing anything.
+    /// A committed record is returned unchanged without writing anything. Otherwise the write
+    /// never deletes or rewrites a row: see [`Self::write_replacement`]. A drawer already
+    /// stored under the pinned ID with the pinned content hash (an earlier attempt's write) is
+    /// reused; one with another hash is refused with
+    /// [`CorrectionRejection::ReplacementIdTaken`], untouched, and the record stays pending.
     ///
-    /// On a LanceDB failure the replacement's run is marked failed, the record stays pending
-    /// for a retry, and the error is returned. Rejected by the commit-time head or cycle check,
+    /// On a LanceDB write error the record and the replacement's run both stay pending and the
+    /// error is returned: a retry creates its own run, and if nobody retries, the stale-run
+    /// pruning removes whatever the failed write left. Rejected by the commit-time head or cycle check,
     /// the same transaction deletes the pending record (so "rejected" and "gone" are one step
     /// and no other attempt can commit it); only then is the replacement drawer deleted and the
     /// run marked failed. A crash part-way leaves the drawer under a still-pending run, which
@@ -799,34 +811,14 @@ impl StorageEngine {
 
         let mut written: Option<(i64, IngestCommitRequest)> = None;
         if let Some(request) = replacement {
-            let now = OffsetDateTime::now_utc();
-            let manifests = request
-                .drawers
-                .iter()
-                .map(|drawer| IngestManifestEntry {
-                    run_id: 0,
-                    drawer_id: drawer.id.clone(),
-                    source_file: request.source_file.clone(),
-                    content_hash: drawer.content_hash.clone(),
-                    status: IngestRunStatus::Pending,
-                })
-                .collect::<Vec<_>>();
-            let run = store.create_pending_run(
-                &request.ingest_kind,
-                &request.source_key,
-                &manifests,
-                now,
-            )?;
-            self.signal_activity();
-            if let Err(error) = self
-                .drawer_store()
-                .put_drawers(&request.drawers, DuplicateStrategy::Overwrite)
-                .await
-            {
-                store.mark_run_failed(run.id, &error.to_string(), OffsetDateTime::now_utc())?;
-                return Err(error);
+            match self.write_replacement(&record, &request).await? {
+                ReplacementWrite::Ready { run_id } => written = Some((run_id, request)),
+                ReplacementWrite::Taken { drawer_id, content_hash } => {
+                    return Ok(CompleteCorrection::Rejected(
+                        CorrectionRejection::ReplacementIdTaken { drawer_id, content_hash },
+                    ));
+                }
             }
-            written = Some((run.id, request));
         }
 
         match commit_pending_correction(store, &record, written.as_ref())? {
@@ -874,6 +866,90 @@ impl StorageEngine {
                 Ok(CompleteCorrection::Rejected(rejection))
             }
         }
+    }
+
+    /// Write (or find) a pending correction's replacement drawer under a new pending ingest run.
+    ///
+    /// If a drawer with the pinned ID exists with another content hash it is not this
+    /// correction's: nothing is written, deleted or recorded ([`ReplacementWrite::Taken`]).
+    /// Otherwise a pending run is created first, so whatever LanceDB holds afterwards is
+    /// covered by a run that either commits with the correction or is pruned once stale. A
+    /// drawer already stored with the pinned hash is this correction's own earlier write and is
+    /// not rewritten; the commit gives it a committed manifest through this run. An absent
+    /// drawer is added with [`DuplicateStrategy::Error`]; a duplicate error then means another
+    /// attempt added it meanwhile, and the hash check is repeated. Two attempts that both see
+    /// the ID absent in the same instant can still both add a row; that check-then-add window
+    /// is how `LanceDrawerStore` behaves for every strategy.
+    ///
+    /// On a LanceDB error the run is left pending, never marked failed: the write may have
+    /// added the row before failing (for example in index maintenance), and only a pending run
+    /// lets reconcile prune it.
+    pub(crate) async fn write_replacement(
+        &self,
+        record: &CorrectionRecord,
+        request: &IngestCommitRequest,
+    ) -> Result<ReplacementWrite> {
+        let store = self.operational_store();
+        let [drawer] = request.drawers.as_slice() else {
+            return Err(StorageError::Invariant(
+                "a correction's replacement request holds exactly one drawer".into(),
+            ));
+        };
+        let pinned_hash = record.replacement_content_hash.as_deref();
+        let existing = self.drawer_store().get_drawer(&drawer.id).await?;
+        if let Some(existing) = &existing
+            && pinned_hash != Some(existing.content_hash.as_str())
+        {
+            return Ok(ReplacementWrite::Taken {
+                drawer_id: existing.id.clone(),
+                content_hash: existing.content_hash.clone(),
+            });
+        }
+
+        let manifests = [IngestManifestEntry {
+            run_id: 0,
+            drawer_id: drawer.id.clone(),
+            source_file: request.source_file.clone(),
+            content_hash: drawer.content_hash.clone(),
+            status: IngestRunStatus::Pending,
+        }];
+        let run = store.create_pending_run(
+            &request.ingest_kind,
+            &request.source_key,
+            &manifests,
+            OffsetDateTime::now_utc(),
+        )?;
+        if existing.is_none() {
+            self.signal_activity();
+            match self
+                .drawer_store()
+                .put_drawers(std::slice::from_ref(drawer), DuplicateStrategy::Error)
+                .await
+            {
+                Ok(()) => {}
+                Err(StorageError::DuplicateDrawers(_)) => {
+                    // Another attempt added it after the check above: accept it only if it is
+                    // this correction's body. Either way this run stays pending.
+                    match self.drawer_store().get_drawer(&drawer.id).await? {
+                        Some(found) if pinned_hash == Some(found.content_hash.as_str()) => {}
+                        Some(found) => {
+                            return Ok(ReplacementWrite::Taken {
+                                drawer_id: found.id,
+                                content_hash: found.content_hash,
+                            });
+                        }
+                        None => {
+                            return Err(StorageError::Invariant(format!(
+                                "replacement `{}` was reported duplicate but is absent",
+                                drawer.id
+                            )));
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(ReplacementWrite::Ready { run_id: run.id })
     }
 
     /// Withdraw a committed correction: one `BEGIN IMMEDIATE` transaction, no LanceDB write.
@@ -1072,6 +1148,23 @@ fn insert_pending_correction(
         .ok_or_else(|| StorageError::Invariant("inserted correction disappeared".into()))?;
     transaction.commit()?;
     Ok(BeginCorrection::Fresh(record))
+}
+
+/// Result of [`StorageEngine::write_replacement`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplacementWrite {
+    /// The drawer is stored with the pinned hash, covered by pending run `run_id`.
+    Ready {
+        /// The run the commit will mark committed.
+        run_id: i64,
+    },
+    /// The pinned ID holds a drawer with another content hash; nothing was written.
+    Taken {
+        /// The pinned ID.
+        drawer_id: DrawerId,
+        /// The stored drawer's content hash.
+        content_hash: String,
+    },
 }
 
 enum CommitAttempt {
@@ -2409,16 +2502,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_after_an_interrupted_write_overwrites_its_own_drawer() {
+    async fn resume_after_an_interrupted_write_reuses_its_own_drawer() {
         let (_dir, engine) = open().await;
         file(&engine, "a").await;
         let r = drawer("r", WING, "mcp");
         let begun =
             begin_fresh(&engine, &request(CorrectionKind::Corrected, &["a"], Some(&r), "op")).await;
         let first_run = interrupted_attempt(&engine, &r, OffsetDateTime::now_utc()).await;
+        let version = engine.drawer_store().table_version().await.unwrap();
         let committed = complete(&engine, &begun, Some(&r)).await;
+        assert_eq!(
+            engine.drawer_store().table_version().await.unwrap(),
+            version,
+            "the earlier attempt's drawer is not rewritten"
+        );
         assert_ne!(committed.ingest_run_id, Some(first_run));
         assert_eq!(run_status(&engine, first_run), "pending");
+        assert!(exists(&engine, "r").await);
+        assert!(store(&engine).committed_drawer_ids().unwrap().contains(&did("r")));
+    }
+
+    /// A late attempt that loaded the row while it was pending must not touch the replacement
+    /// another attempt has since committed.
+    #[tokio::test]
+    async fn a_late_write_never_rewrites_a_committed_replacement() {
+        let (_dir, engine) = open().await;
+        file(&engine, "a").await;
+        let r = drawer("r", WING, "mcp");
+        let begun =
+            begin_fresh(&engine, &request(CorrectionKind::Corrected, &["a"], Some(&r), "op")).await;
+        let committed = complete(&engine, &begun, Some(&r)).await;
+
+        // The late attempt still holds the pending copy of the record.
+        let version = engine.drawer_store().table_version().await.unwrap();
+        let outcome = engine.write_replacement(&begun, &ingest(&r)).await.unwrap();
+        assert!(matches!(outcome, ReplacementWrite::Ready { .. }), "{outcome:?}");
+        assert_eq!(engine.drawer_store().table_version().await.unwrap(), version);
+        assert!(exists(&engine, "r").await);
+        // The public result is still the committed record, and nothing was written.
+        assert_eq!(complete(&engine, &begun, Some(&r)).await, committed);
+        assert_eq!(engine.drawer_store().table_version().await.unwrap(), version);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_id_holding_another_body_is_refused_and_left_untouched() {
+        let (_dir, engine) = open().await;
+        file(&engine, "a").await;
+        let r = drawer("r", WING, "mcp");
+        let begun =
+            begin_fresh(&engine, &request(CorrectionKind::Corrected, &["a"], Some(&r), "op")).await;
+        // Something else stored a different body under the pinned ID meanwhile.
+        let mut foreign = r.clone();
+        foreign.content = "someone else's body".to_owned();
+        foreign.content_hash = "hash-foreign".to_owned();
+        engine.commit_ingest(ingest(&foreign)).await.unwrap();
+        let version = engine.drawer_store().table_version().await.unwrap();
+
+        assert_eq!(
+            engine.complete_correction(&begun.correction_id, Some(ingest(&r))).await.unwrap(),
+            CompleteCorrection::Rejected(CorrectionRejection::ReplacementIdTaken {
+                drawer_id: did("r"),
+                content_hash: "hash-foreign".to_owned(),
+            })
+        );
+        assert_eq!(engine.drawer_store().table_version().await.unwrap(), version);
+        let stored = engine.drawer_store().get_drawer(&did("r")).await.unwrap().unwrap();
+        assert_eq!(stored.content_hash, "hash-foreign");
+        assert_eq!(
+            any_state(&engine, &begun.correction_id).unwrap().state,
+            CorrectionState::Pending
+        );
+        let runs: i64 = store(&engine)
+            .open_connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM ingest_runs WHERE source_key = 'mcp:r'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(runs, 1, "only the foreign drawer's own run; the refusal created none");
+    }
+
+    /// A failed replacement write leaves both the correction and its run pending, so reconcile
+    /// can still prune anything the write left, and a retry commits.
+    #[tokio::test]
+    async fn a_failed_replacement_write_leaves_the_run_pending() {
+        let (_dir, engine) = open().await;
+        file(&engine, "a").await;
+        let r = drawer("r", WING, "mcp");
+        let begun =
+            begin_fresh(&engine, &request(CorrectionKind::Corrected, &["a"], Some(&r), "op")).await;
+        let mut broken = r.clone();
+        broken.embedding.truncate(3);
+        let error = engine.complete_correction(&begun.correction_id, Some(ingest(&broken))).await;
+        assert!(matches!(error, Err(StorageError::InvalidEmbeddingDimensions { .. })), "{error:?}");
+        assert_eq!(
+            any_state(&engine, &begun.correction_id).unwrap().state,
+            CorrectionState::Pending
+        );
+        let statuses = {
+            let connection = store(&engine).open_connection().unwrap();
+            let mut statement = connection
+                .prepare("SELECT status FROM ingest_runs WHERE source_key = 'mcp:r'")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(statuses, vec!["pending".to_owned()]);
+        assert!(!exists(&engine, "r").await);
+
+        let committed = complete(&engine, &begun, Some(&r)).await;
+        assert_eq!(committed.state, CorrectionState::Committed);
         assert!(exists(&engine, "r").await);
     }
 
