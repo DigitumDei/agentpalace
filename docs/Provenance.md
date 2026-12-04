@@ -167,7 +167,7 @@ not stored. See [Federation.md](Federation.md).
 
 ## Corrections
 
-`agentpalace_correct_drawer` (issue #156, local palace only in this release) marks authored or
+`agentpalace_correct_drawer` (issue #156) marks authored or
 diary drawers superseded, corrected or retracted, and can withdraw such a correction. A
 correction never edits or deletes its targets. Its replacement, when it has one, is an ordinary
 drawer filed exactly as `agentpalace_add_drawer` files one, so its `provenance` has the same
@@ -191,6 +191,14 @@ The correction itself records who made it in a `by` object, which uses the same 
 (`added_by`, default `mcp`) and grants nothing. A correction says someone disputed a drawer; it
 does not prove the drawer false, and its replacement's claims are no more checked than any other
 drawer's.
+
+A correction filed through a remote palace (`POST /v1/drawers/corrections`, for a
+`remote`-routed wing or a `write: both` replica) is attributed by that server: `by.owner` is the
+token's authenticated owner, `by.credential` the token's name, and `by.agent` the caller's
+`added_by` as a caller-asserted agent when it differs from the token name. Its replacement gets
+the provenance of a drawer added through `POST /v1/drawers`. A `write: both` correction is
+therefore attributed to `local` in the local palace and to the replication token's owner on the
+remote, under one correction ID. See [Federation.md](Federation.md#drawer-corrections-drawer_corrections_v1).
 
 CLI `search` prints `replaces <id> (<kind>)` under a result that stands in for corrected drawers;
 see [CLI-Surface.md](CLI-Surface.md).

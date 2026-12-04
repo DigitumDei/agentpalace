@@ -5012,3 +5012,482 @@ async fn coordination_result_get_fallback_returns_correct_payload() {
     assert_eq!(response["value"]["payload"]["value"], 42);
     assert_eq!(response["value"]["origin"], "remote:hub");
 }
+
+
+// ─── Drawer corrections across palaces (issue #156) ──────────────────────────
+
+/// The hub's own answer for one drawer, or `None` while it does not hold it.
+async fn hub_drawer_state(hub_url: &str, drawer_id: &str) -> Option<Value> {
+    hub_client(hub_url).get_drawer(drawer_id).await.ok()
+}
+
+/// Poll the hub until `check` holds for its answer about `drawer_id`.
+async fn wait_for_hub_drawer_state<F>(hub_url: &str, drawer_id: &str, what: &str, check: F) -> Value
+where
+    F: Fn(&Value) -> bool,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(state) = hub_drawer_state(hub_url, drawer_id).await
+            && check(&state)
+        {
+            return state;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what} on the hub");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A `write: both` wing files a correction locally and replicates it under the same
+/// correction ID and replacement ID; combined search then shows the current account once,
+/// with the matched drawers it stands for, and a withdrawal replicates the same way.
+#[tokio::test]
+async fn correction_in_a_both_wing_replicates_with_the_same_ids() {
+    let hub_dir = TempDir::new().unwrap();
+    let local_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let wing_rules = BTreeMap::from([("wing_cboth".to_owned(), combined_wing_rule_both_write())]);
+    let server = mcp_server_with_hub(&local_dir, &hub_url, wing_rules, RouteMode::Local, None).await;
+
+    let original = "the auth migration parity check runs nightly";
+    let add = call_tool(
+        &server,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_cboth", "room": "facts", "content": original, "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let target = add["drawer_id"].as_str().unwrap().to_owned();
+
+    let corrected = call_tool(
+        &server,
+        2,
+        "agentpalace_correct_drawer",
+        json!({
+            "targets": [target], "kind": "corrected", "reason": "it runs hourly",
+            "content": "the parity job runs every hour on the hour", "added_by": "e2e",
+        }),
+    )
+    .await;
+    assert_eq!(corrected["success"], true, "{corrected}");
+    assert_eq!(corrected["replication"]["remote"], "hub", "{corrected}");
+    assert_eq!(corrected["replication"]["status"], "queued", "{corrected}");
+    let correction_id = corrected["correction_id"].as_str().unwrap().to_owned();
+    let replacement = corrected["replacement_drawer_id"].as_str().unwrap().to_owned();
+
+    // The hub holds the same correction under the same IDs.
+    let hub_replacement =
+        wait_for_hub_drawer_state(&hub_url, &replacement, "the replicated replacement", |state| {
+            state["introduced_by"]["correction_id"] == correction_id.as_str()
+        })
+        .await;
+    assert_eq!(hub_replacement["content"], "the parity job runs every hour on the hour");
+    let hub_target = hub_drawer_state(&hub_url, &target).await.unwrap();
+    assert_eq!(hub_target["head_correction_id"], correction_id.as_str(), "{hub_target}");
+
+    // Combined search: one result for the current account, standing for the target once.
+    let search = call_tool(
+        &server,
+        3,
+        "agentpalace_search",
+        json!({"query": original, "wing": "wing_cboth", "limit": 5}),
+    )
+    .await;
+    let results = search["results"].as_array().unwrap();
+    assert!(results.iter().all(|item| item["drawer_id"] != target.as_str()), "{search}");
+    let shown = results
+        .iter()
+        .filter(|item| item["drawer_id"] == replacement.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(shown.len(), 1, "the current account appears once: {search}");
+    let replaces = shown[0]["replaces"].as_array().unwrap();
+    assert_eq!(replaces.len(), 1, "the union keeps one entry per target and correction: {search}");
+    assert_eq!(replaces[0]["drawer_id"], target.as_str());
+    assert_eq!(replaces[0]["correction_id"], correction_id.as_str());
+
+    // A withdrawal replicates under the same withdrawal ID.
+    let withdrawn = call_tool(
+        &server,
+        4,
+        "agentpalace_correct_drawer",
+        json!({"action": "withdraw", "correction_id": correction_id, "reason": "hourly was wrong"}),
+    )
+    .await;
+    assert_eq!(withdrawn["success"], true, "{withdrawn}");
+    assert_eq!(withdrawn["replication"]["remote"], "hub", "{withdrawn}");
+    let withdrawal_id = withdrawn["withdrawal_id"].as_str().unwrap().to_owned();
+    wait_for_hub_drawer_state(&hub_url, &target, "the replicated withdrawal", |state| {
+        state["corrections"][0]["withdrawn"]["correction_id"] == withdrawal_id.as_str()
+    })
+    .await;
+}
+
+/// A wing written to a remote palace sends corrections and withdrawals there. Search through
+/// the client shows the remote's own swap, and `agentpalace_get_drawer` reads drawers the
+/// local palace does not hold from the remote, saying so.
+#[tokio::test]
+async fn corrections_of_a_remote_routed_wing_are_filed_on_the_remote() {
+    let hub_dir = TempDir::new().unwrap();
+    let local_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let wing_rules = BTreeMap::from([("wing_cremote".to_owned(), combined_wing_rule_remote_write())]);
+    let server = mcp_server_with_hub(&local_dir, &hub_url, wing_rules, RouteMode::Local, None).await;
+
+    let original = "the rust cli ships a doctor subcommand";
+    let add = call_tool(
+        &server,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_cremote", "room": "facts", "content": original, "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let target = add["drawer_id"].as_str().unwrap().to_owned();
+
+    // No `wing`: the remote that holds the target says which wing it is in.
+    let corrected = call_tool(
+        &server,
+        2,
+        "agentpalace_correct_drawer",
+        json!({
+            "targets": [target], "kind": "superseded", "reason": "renamed",
+            "content": "the doctor subcommand is now called check", "added_by": "e2e",
+        }),
+    )
+    .await;
+    assert_eq!(corrected["success"], true, "{corrected}");
+    assert_eq!(corrected["applied_to"], "remote:hub", "{corrected}");
+    assert!(corrected.get("replication").is_none(), "{corrected}");
+    let correction_id = corrected["correction_id"].as_str().unwrap().to_owned();
+    let replacement = corrected["replacement_drawer_id"].as_str().unwrap().to_owned();
+    assert!(
+        hub_drawer_state(&hub_url, &replacement).await.is_some(),
+        "the replacement is filed on the remote"
+    );
+
+    // Search through the client: the remote swapped its corrected hit for the replacement.
+    let search = call_tool(
+        &server,
+        3,
+        "agentpalace_search",
+        json!({"query": original, "wing": "wing_cremote", "limit": 5}),
+    )
+    .await;
+    let results = search["results"].as_array().unwrap();
+    assert!(results.iter().all(|item| item["drawer_id"] != target.as_str()), "{search}");
+    let shown = results.iter().find(|item| item["drawer_id"] == replacement.as_str()).unwrap();
+    assert_eq!(shown["replaces"][0]["drawer_id"], target.as_str(), "{search}");
+    assert_eq!(shown["replaces"][0]["origin"], "remote:hub", "{search}");
+
+    // get_drawer of a drawer held only by the remote.
+    let read = call_tool(&server, 4, "agentpalace_get_drawer", json!({"drawer_id": target})).await;
+    assert_eq!(read["found"], true, "{read}");
+    assert_eq!(read["origin"], "remote:hub", "{read}");
+    assert_eq!(read["drawer"]["wing"], "wing_cremote", "{read}");
+    assert_eq!(read["drawer"]["text"], original, "{read}");
+    assert_eq!(read["head_correction_id"], correction_id.as_str(), "{read}");
+    assert_eq!(read["corrections"][0]["correction_id"], correction_id.as_str(), "{read}");
+
+    // A withdrawal of a remote correction names the wing.
+    let without_wing = call_tool(
+        &server,
+        5,
+        "agentpalace_correct_drawer",
+        json!({"action": "withdraw", "correction_id": correction_id, "reason": "not renamed"}),
+    )
+    .await;
+    assert_eq!(without_wing["success"], false, "{without_wing}");
+    assert_eq!(without_wing["reason"], "correction_not_found", "{without_wing}");
+    assert!(without_wing["hint"].as_str().unwrap().contains("wing"), "{without_wing}");
+    let withdrawn = call_tool(
+        &server,
+        6,
+        "agentpalace_correct_drawer",
+        json!({
+            "action": "withdraw", "correction_id": correction_id, "reason": "not renamed",
+            "wing": "wing_cremote",
+        }),
+    )
+    .await;
+    assert_eq!(withdrawn["success"], true, "{withdrawn}");
+    assert_eq!(withdrawn["applied_to"], "remote:hub", "{withdrawn}");
+    let search = call_tool(
+        &server,
+        7,
+        "agentpalace_search",
+        json!({"query": original, "wing": "wing_cremote", "limit": 5}),
+    )
+    .await;
+    assert!(
+        search["results"].as_array().unwrap().iter().any(|item| item["drawer_id"] == target.as_str()),
+        "a withdrawn correction's target returns to search: {search}"
+    );
+}
+
+/// A remote without `drawer_corrections_v1`: its search results pass through uncorrected,
+/// and a correction routed to it is refused before anything is sent.
+#[tokio::test]
+async fn an_older_remote_passes_search_through_and_refuses_corrections() {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/info",
+            axum::routing::get(|| async {
+                axum::Json(json!({"server_version": "old", "federation_api_version": 1,
+                    "embedding_profile": "balanced",
+                    "capabilities": ["drawers", "idempotent_mutations"]}))
+            }),
+        )
+        .route(
+            "/v1/drawers/search",
+            axum::routing::post(|| async {
+                axum::Json(json!({"results": [{
+                    "drawer_id": "drawer_wing_cold_facts_0001", "wing": "wing_cold",
+                    "room": "facts", "rank": 1, "score": 0.9,
+                    "content": "an old remote drawer about the session diary ops"
+                }]}))
+            }),
+        )
+        .route(
+            "/v1/drawers/corrections",
+            axum::routing::post(move || {
+                let route_hits = route_hits.clone();
+                async move {
+                    route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({"success": true}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let local_dir = TempDir::new().unwrap();
+    let wing_rules = BTreeMap::from([("wing_cold".to_owned(), combined_wing_rule_remote_write())]);
+    let server =
+        mcp_server_with_hub(&local_dir, &format!("http://{addr}"), wing_rules, RouteMode::Local, None)
+            .await;
+
+    let search = call_tool(
+        &server,
+        1,
+        "agentpalace_search",
+        json!({"query": "session diary ops", "wing": "wing_cold", "limit": 5}),
+    )
+    .await;
+    let results = search["results"].as_array().unwrap();
+    let old = results
+        .iter()
+        .find(|item| item["drawer_id"] == "drawer_wing_cold_facts_0001")
+        .unwrap_or_else(|| panic!("the older remote's result passes through: {search}"));
+    assert!(old.get("replaces").is_none(), "{search}");
+    assert!(search["retracted"].as_array().is_none_or(Vec::is_empty), "{search}");
+
+    let response = server
+        .handle_request(tool_call(
+            2,
+            "agentpalace_correct_drawer",
+            json!({
+                "targets": ["drawer_wing_cold_facts_0001"], "kind": "retracted",
+                "reason": "wrong", "wing": "wing_cold",
+            }),
+        ))
+        .await;
+    let text = response.to_string();
+    assert!(text.contains("does not support drawer corrections"), "{text}");
+    assert!(text.contains("nothing was stored"), "{text}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
+fn correction_config(
+    local_dir: &TempDir,
+    hub_url: &str,
+    wing_rules: BTreeMap<String, ResolvedRouteRule>,
+) -> AgentPalaceConfig {
+    AgentPalaceConfig {
+        schema_version: 1,
+        collection_name: "agentpalace_drawers".to_owned(),
+        palace_path: local_dir.path().join("palace"),
+        embedding_profile: EmbeddingProfile::Balanced,
+        low_cpu: LowCpuRuntimeConfig::defaults_for_profile(EmbeddingProfile::Balanced),
+        server: ServerRuntimeConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            token_file: local_dir.path().join("server_tokens.json"),
+            checkouts: BTreeMap::new(),
+        },
+        maintenance: MaintenanceRuntimeConfig::defaults(),
+        search: agentpalace_config::SearchRuntimeConfig::defaults(),
+        federation: FederationRuntimeConfig {
+            remotes: BTreeMap::from([(
+                "hub".to_owned(),
+                ResolvedRemote {
+                    name: "hub".to_owned(),
+                    url: hub_url.to_owned(),
+                    token: Some(TEST_TOKEN.to_owned()),
+                    oauth: None,
+                    timeout: Duration::from_secs(5),
+                },
+            )]),
+            default_mode: RouteMode::Local,
+            default_remote: None,
+            wings: wing_rules,
+            kg: None,
+            coordination: BTreeMap::new(),
+            coordination_default_wing: None,
+        },
+    }
+}
+
+/// An undelivered replicated correction survives a restart and is delivered by the
+/// reopened palace.
+#[tokio::test]
+async fn an_undelivered_correction_survives_a_restart_and_is_delivered() {
+    // One address for the whole test: nothing listens on it at first, the hub later. The
+    // first palace's worker task outlives its `McpServer`, so both palaces must see the
+    // same remote, or the stale worker would keep failing the queued operations.
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let hub_url = format!("http://{addr}");
+    let local_dir = TempDir::new().unwrap();
+    let rules = || BTreeMap::from([("wing_crestart".to_owned(), combined_wing_rule_both_write())]);
+
+    // The palace first points at an unreachable remote: both writes stay queued.
+    let first = McpServer::from_parts(
+        correction_config(&local_dir, &hub_url, rules()),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let add = call_tool(
+        &first,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_crestart", "room": "facts",
+               "content": "the auth migration parity window is two weeks", "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let target = add["drawer_id"].as_str().unwrap().to_owned();
+    let corrected = call_tool(
+        &first,
+        2,
+        "agentpalace_correct_drawer",
+        json!({"targets": [target], "kind": "retracted", "reason": "no window was agreed"}),
+    )
+    .await;
+    assert_eq!(corrected["success"], true, "{corrected}");
+    assert_eq!(corrected["replication"]["status"], "queued", "{corrected}");
+    let correction_id = corrected["correction_id"].as_str().unwrap().to_owned();
+    drop(first);
+
+    // The hub comes up on the reserved address. The queued retries are made due now rather
+    // than after their backoff, as the outbox worker tests do.
+    let hub_dir = TempDir::new().unwrap();
+    let (router, _state) = build_router(
+        server_config(&hub_dir),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+        TokenRegistry::load(write_token_file(&hub_dir)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let outbox_path = local_dir.path().join("palace").join("storage.sqlite3");
+    let make_retries_due = || {
+        rusqlite::Connection::open(&outbox_path)
+            .unwrap()
+            .execute(
+                "UPDATE replication_outbox SET retry_after='2000-01-01T00:00:00Z' WHERE state='retryable'",
+                [],
+            )
+            .unwrap();
+    };
+
+    // Reopened, the palace delivers both. A retry scheduled by an attempt still in flight
+    // when the hub came up is made due again on each poll.
+    let second = McpServer::from_parts(
+        correction_config(&local_dir, &hub_url, rules()),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        make_retries_due();
+        if hub_drawer_state(&hub_url, &target)
+            .await
+            .is_some_and(|state| state["head_correction_id"] == correction_id.as_str())
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the correction queued before the restart; status: {}",
+            status_of(&second).await["replication"]
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(second);
+}
+
+/// A replicated correction whose target never reaches the remote, with nothing queued that
+/// would create it, fails permanently and shows as a dead letter in `agentpalace_status`.
+#[tokio::test]
+async fn a_correction_whose_target_never_arrives_is_a_dead_letter_in_status() {
+    let hub_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let local_dir = TempDir::new().unwrap();
+
+    // Filed while the wing was local, so the drawer was never replicated.
+    let before = McpServer::from_parts(
+        correction_config(&local_dir, &hub_url, BTreeMap::new()),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let add = call_tool(
+        &before,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_cdead", "room": "facts",
+               "content": "the rust cli reads config from the home directory", "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let target = add["drawer_id"].as_str().unwrap().to_owned();
+    drop(before);
+
+    let server = McpServer::from_parts(
+        correction_config(
+            &local_dir,
+            &hub_url,
+            BTreeMap::from([("wing_cdead".to_owned(), combined_wing_rule_both_write())]),
+        ),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let corrected = call_tool(
+        &server,
+        2,
+        "agentpalace_correct_drawer",
+        json!({"targets": [target], "kind": "retracted", "reason": "it reads XDG paths"}),
+    )
+    .await;
+    assert_eq!(corrected["success"], true, "the local correction stands: {corrected}");
+    let operation_id = corrected["replication"]["operation_id"].as_str().unwrap().to_owned();
+    wait_for_status(&server, "the correction to be a dead letter", |status| {
+        status_has_terminal_failure(status, &operation_id)
+    })
+    .await;
+    assert!(hub_drawer_state(&hub_url, &target).await.is_none());
+}

@@ -245,6 +245,7 @@ read-only/write failures and hard-delete refusal.
 | `GET /v1/drawers` | List drawers (paginated) |
 | `GET /v1/drawers/{id}` | Get one drawer |
 | `DELETE /v1/drawers/{id}` | Delete a drawer |
+| `POST /v1/drawers/corrections` | File a drawer correction, or withdraw one (issue #156; `drawer_corrections_v1`) |
 | `POST /v1/kg/query` | Knowledge-graph query |
 | `POST /v1/kg/facts` | Add a KG fact |
 | `POST /v1/kg/facts/invalidate` | Invalidate a KG fact |
@@ -297,6 +298,92 @@ them to any other remote fails with `InvalidParams`. A `write: both` add fails u
 when the remote is already known to lack the capability. Otherwise the durable
 replication worker re-checks before delivery and records `CapabilityMissing` as a
 terminal failure, rather than storing a replica without its attribution.
+
+#### Drawer corrections: `drawer_corrections_v1`
+
+The `"drawer_corrections_v1"` capability (issue #156) means the server takes drawer
+corrections and applies them to what it returns:
+
+- **`POST /v1/drawers/corrections`** (`write` on the targets' wing) takes a
+  `DrawerCorrectionRequest` with the members of the `agentpalace_correct_drawer` MCP tool:
+  `action` (`correct`, the default, or `withdraw`), `reason`, `kind`, `targets`, `content`,
+  `valid_to`, `expected_heads`, `correction_id` (withdraw), and the optional `wing`,
+  `added_by` and `operation_id`. Two members are for replication only: `record_id` (the ID
+  to store the new correction or withdrawal under, `corr_` and 32 lowercase hex digits)
+  and `replacement_drawer_id` (the ID to file the replacement under). The rules are the
+  local tool's: 1 to 32 targets in one wing, authored or diary drawers only, the
+  `expected_heads` check, and the exact-duplicate refusal of the replacement.
+- **Answers.** Invalid input (a malformed request, an `operation_id` starting with
+  `derived:`, a malformed `record_id`) is HTTP 400. Every other refusal is HTTP 200 with
+  `success: false` and a `reason`, as the MCP tool returns it: `targets_missing` (with
+  `target_ids`), `head_mismatch`, `target_not_correctable`, `cycle`, `correction_not_found`,
+  `operation_reused`, `replacement_id_taken`, `duplicate` (with `matches`, each carrying
+  its `correction` member when corrected), and so on. Nothing is stored on a refusal. A
+  stored correction answers `success: true` with the same members as the MCP tool's
+  response; a withdrawal answers with `withdrawal_id`.
+- **Idempotency.** The server uses the correction store's own operation keys instead of
+  the receipt table. The key is scoped to the authenticated owner and token; absent an
+  `operation_id`, one is derived from the request, so an identical retry replays. A replay
+  under an explicit `operation_id` still answers after its first target was deleted. A
+  supplied `record_id` or `replacement_drawer_id` that differs from what an earlier
+  attempt of the same operation stored is `operation_reused`.
+- **Authorization masks existence.** A target in a wing the token may not write, or a
+  diary drawer, is reported in `targets_missing` exactly as an absent one is, and a
+  correction there is `correction_not_found`. An explicit `wing` the token may not write
+  is a 403, and an explicit diary wing is the 422 `diary_not_federated`.
+- **Attribution.** The correction's `by` records the authenticated owner, the token's name
+  as the credential, and `added_by` as the caller-asserted agent when it differs from the
+  token name (the rule `POST /v1/drawers` follows). The replacement drawer gets the
+  provenance a drawer added through `POST /v1/drawers` gets.
+- **Search.** `POST /v1/drawers/search` applies the server's corrections before it
+  answers. It ranks `2 × limit` hits, shows a correction's current account in place of
+  its targets, and drops retracted hits; the page can therefore hold fewer than `limit`
+  results. Each `RemoteDrawerResult` may carry `replaces` (one entry per matched drawer
+  it stands for, best first), `similarity_source: "replaced"` (when `score` is the best
+  replaced hit's), `correction` (a hit returned as itself because its body changed after
+  its correction pinned it), or `replacement_missing: true` with `correction_id`. The
+  response may carry `retracted`, the dropped hits without bodies. Every member is
+  omitted when empty. A token sees neither a replacement nor a `retracted` entry in a
+  wing it may not read, and diary drawers never appear.
+- **Duplicates.** Matches from `POST /v1/drawers/check_duplicate` and the add route's 409
+  carry a `correction` member when the matched drawer is corrected.
+- **Reads.** `GET /v1/drawers/{id}` adds the correction members of
+  `agentpalace_get_drawer` (`head_correction_id`, `target_changed`, `corrections`,
+  `introduced_by`, `chain`) when the drawer has a correction history.
+
+The client (`RemoteApi::correct_drawer`) refuses a remote that does not advertise
+`drawer_corrections_v1` with `CapabilityMissing` before sending anything. Search against
+such a remote still works: its results pass through uncorrected.
+
+On the MCP side, corrections follow the wing's write routing:
+
+- **`remote`-routed wings** send the correction or withdrawal to the remote, and the
+  remote's answer is returned, with `applied_to: "remote:<name>"`. When the local palace
+  holds none of the targets and no `wing` is given, the wing is taken from the remote that
+  holds the first target. A withdrawal of a correction the local palace does not hold
+  needs `wing`.
+- **`write: both` wings** file the correction locally, then queue a `drawer_correction`
+  outbox operation carrying the whole request, the local correction's ID as `record_id`
+  and the pinned replacement ID, with the first target as the ordering key. Both palaces
+  then hold one correction under one identity. A remote known to lack the capability is
+  refused before anything is stored; an unreachable one does not block the local write.
+  Withdrawals replicate the same way, under a withdrawal ID chosen before the local write.
+- **Diary drawers** are always corrected locally.
+
+A replicated correction can reach the remote before one of its targets does, because its
+ordering key orders it only after writes to its first target. When the remote answers
+`targets_missing`, the worker retries while the outbox still holds an undelivered write
+that creates a missing target: the add of that drawer, or a correction whose pinned
+replacement it is. Otherwise the operation fails permanently and is listed under
+`replication.recent_terminal_failures` in `agentpalace_status`; the local correction
+stands. Any other refusal (for example `head_mismatch`) is also permanent.
+
+Combined search unions both sides: when several palaces return the same drawer, its
+`replaces` lists are merged (an entry per drawer and correction, each tagged with its
+`origin`), and the response-level `retracted` lists every palace's entries, local first,
+each with its `origin`. `agentpalace_get_drawer` reads an ID the local palace does not hold
+from each configured remote in name order and reports `origin: "remote:<name>"`; an
+unreachable remote is listed under `degradations`.
 
 `GET /v1/info` advertises a `capabilities` list; the `"ingest"` capability is what
 a client checks before attempting federated mining, and the `"coordination"`
@@ -691,6 +778,10 @@ This applies to all federated write paths that go through the MCP tools:
   remote delivery.
 - **KG fact invalidations** (`agentpalace_kg_invalidate`) — durable intent, local
   invalidation, queued remote delivery.
+- **Drawer corrections and withdrawals** (`agentpalace_correct_drawer`, issue #156) —
+  durable intent, local commit, queued remote delivery under the same correction,
+  withdrawal and replacement IDs, with the "target missing" retry rule described in
+  [Drawer corrections](#drawer-corrections-drawer_corrections_v1).
 
 > **DeleteDrawer's remote fallback is unchanged.** Unknown drawer IDs are not
 > `write: both`-routed: `agentpalace_delete_drawer` first deletes a *known* local

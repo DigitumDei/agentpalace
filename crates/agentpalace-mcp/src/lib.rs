@@ -54,7 +54,7 @@ use agentpalace_search::{
     withdrawal_response_json,
 };
 use agentpalace_storage::{
-    BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionChainEnd, CorrectionKind,
+    BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionKind,
     CorrectionRecord, CorrectionRejection, CorrectionState, DERIVED_OPERATION_ID_PREFIX,
     DrawerCorrectionStore, MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES,
     MAX_CORRECTION_TARGETS, NewCorrection, NewWithdrawal, ProposedReplacement,
@@ -674,7 +674,7 @@ impl ToolName {
             },
             Self::Search => ToolDefinition {
                 name: self.as_str(),
-                description: "Semantic search. Returns verbatim drawer content with similarity scores. Each result carries `filed_at` (UTC, when the drawer was written to the palace; for mined rows, `ingest_mode` projects/convos, it is the mining time), `date` when an authored or event date was recorded, and `ingest_mode`; the response carries `retrieved_at`. Age is context, not proof: an old drawer can still be true and a newer one is not assumed to supersede it. `stale: true` means a mined source file changed since mining, which is separate from age. `prefer` sets how much age weighs in ranking; `similarity` is never changed by it. Remote results also include the server's redacted `provenance` (authenticated creator/submitter owner ID and email-at-write) when available. Use `view` to scope to a specific branch view (e.g. 'feature-x'), 'canonical' for the default branch, or 'full' for every stored repository view. Corrections (agentpalace_correct_drawer) apply to local results: a corrected drawer is replaced by its current account, which carries `replaces` (each matched drawer it stands for, with `similarity`, `kind`, `reason`, `valid_to`, `recorded_at`, `by` and `correction_id`) and, when its `similarity` is the best of those rather than its own, `similarity_source: \"replaced\"`; a current account appears once. Retracted matches are dropped and listed, without bodies, in a top-level `retracted` list. A drawer edited after it was corrected is returned as itself with a `correction` member (`target_changed: true`), and one whose replacement was deleted carries `replacement_missing: true` and `correction_id`. These members are absent when they do not apply. Swaps and drops can make a page shorter than `limit`. Remote results are not corrected in this release.",
+                description: "Semantic search. Returns verbatim drawer content with similarity scores. Each result carries `filed_at` (UTC, when the drawer was written to the palace; for mined rows, `ingest_mode` projects/convos, it is the mining time), `date` when an authored or event date was recorded, and `ingest_mode`; the response carries `retrieved_at`. Age is context, not proof: an old drawer can still be true and a newer one is not assumed to supersede it. `stale: true` means a mined source file changed since mining, which is separate from age. `prefer` sets how much age weighs in ranking; `similarity` is never changed by it. Remote results also include the server's redacted `provenance` (authenticated creator/submitter owner ID and email-at-write) when available. Use `view` to scope to a specific branch view (e.g. 'feature-x'), 'canonical' for the default branch, or 'full' for every stored repository view. Corrections (agentpalace_correct_drawer) apply to local results: a corrected drawer is replaced by its current account, which carries `replaces` (each matched drawer it stands for, with `similarity`, `kind`, `reason`, `valid_to`, `recorded_at`, `by` and `correction_id`) and, when its `similarity` is the best of those rather than its own, `similarity_source: \"replaced\"`; a current account appears once. Retracted matches are dropped and listed, without bodies, in a top-level `retracted` list. A drawer edited after it was corrected is returned as itself with a `correction` member (`target_changed: true`), and one whose replacement was deleted carries `replacement_missing: true` and `correction_id`. These members are absent when they do not apply. Swaps and drops can make a page shorter than `limit`. A remote that advertises `drawer_corrections_v1` applies its own corrections before answering, with the same members; when several palaces return the same drawer their `replaces` lists are merged, each entry tagged with its `origin`, and `retracted` lists matches from every palace, each with its `origin`. Results from an older remote pass through uncorrected.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -733,7 +733,7 @@ impl ToolName {
             },
             Self::CorrectDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. Only an explicit `operation_id` replays after the first target was deleted (a derived one needs the target's wing). `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Local palace only in this release: a wing routed to write to a remote palace (`remote` or `write: both`) is refused and nothing is stored.",
+                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. Only an explicit `operation_id` replays after the first target was deleted (a derived one needs the target's wing). `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Corrections follow the wing's write routing: a wing that writes to a remote palace sends the correction (or withdrawal) to that remote, which must advertise `drawer_corrections_v1` or nothing is stored; a `write: both` wing files it locally and replicates the same correction ID and replacement ID to the remote through the outbox (reported under `replication`). Diary drawers are always corrected locally. A target or correction held only by a remote needs `wing`.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -746,6 +746,7 @@ impl ToolName {
                         "expected_heads":{"type":"object","additionalProperties":{"type":"string"},"description":"For each target that is already corrected, the correction ID you believe is its head. Omit headless targets; omitting the map means none is corrected."},
                         "correction_id":{"type":"string","description":"The correction to withdraw (action withdraw)"},
                         "added_by":{"type":"string","description":"Who is correcting (default: mcp); recorded as a caller-asserted agent on the correction and the replacement"},
+                        "wing":{"type":"string","description":"Wing of the targets (or of the correction to withdraw), used to route to a remote palace when the local palace does not hold them (optional)"},
                         "operation_id":{"type":"string","maxLength":MAX_CORRECTION_OPERATION_ID_BYTES,"description":"Idempotency key, unique per agent (optional; derived from the request when omitted). Must not start with `derived:`."}
                     },
                     "required":["reason"]
@@ -753,7 +754,7 @@ impl ToolName {
             },
             Self::GetDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Read one drawer by exact ID, read-only. Returns the drawer (text, wing, room, provenance) with its correction history: every committed correction naming it (each with its withdrawal, if any), the correction that introduced it when it is a replacement, its current head (`head_correction_id`), the chain from it through replacements, and `target_changed: true` when its body changed after its head pinned it (the correction then no longer applies to it in search). Corrected and retracted drawers stay readable here. A locator-backed mined drawer's `text` is resolved from its source file as in search, and `stale: true` (also in its provenance) means the file changed since mining. A missing ID returns `found: false`. Reads the local palace only in this release.",
+                description: "Read one drawer by exact ID, read-only. Returns the drawer (text, wing, room, provenance) with its correction history: every committed correction naming it (each with its withdrawal, if any), the correction that introduced it when it is a replacement, its current head (`head_correction_id`), the chain from it through replacements, and `target_changed: true` when its body changed after its head pinned it (the correction then no longer applies to it in search). Corrected and retracted drawers stay readable here. A locator-backed mined drawer's `text` is resolved from its source file as in search, and `stale: true` (also in its provenance) means the file changed since mining. A missing ID returns `found: false`. In a federated palace an ID the local palace does not hold is looked up on each configured remote in name order: the answer carries `origin` (`local` or `remote:<name>`) and the correction history the answering palace reports, and an unreachable remote is listed under `degradations`.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -1667,7 +1668,8 @@ where
                     ToolName::MigrationRecord => {
                         runtime.tool_migration_record(&arguments).await
                     }
-                    // Exact-ID read of the local palace only in this release (issue #156 PR 2).
+                    // Exact-ID read: the local palace first, then each configured remote
+                    // (issue #156).
                     ToolName::GetDrawer => runtime.tool_get_drawer(&arguments).await,
                     // Not federated in this phase (skills/delegation), or has no wire counterpart
                     // at all (a single coordination event has no `GET .../events/{id}` route — only
@@ -2120,6 +2122,17 @@ where
                 &request.predicate,
                 &request.object,
             )? == Some(true)),
+            // The local correction or withdrawal committed exactly when its row is readable
+            // (pending rows are invisible to `get_correction`).
+            ReplicationMutation::DrawerCorrection { request } => match request.record_id {
+                Some(record_id) => {
+                    Ok(storage.operational_store().get_correction(&record_id)?.is_some())
+                }
+                None => Err(McpError::Replication(format!(
+                    "staged drawer correction {} has no record id",
+                    operation.operation_id
+                ))),
+            },
             ReplicationMutation::KgInvalidate { request } => {
                 // An already-inactive fact is a committed no-op for invalidation, but an
                 // unknown entity means the local mutation could not have committed. Keep those
@@ -3277,8 +3290,8 @@ where
                 loop {
                     // Fan out with a wider bounded window when local branch rows
                     // shadow remote candidates, matching local overlay semantics.
-                    // Corrections apply to local hits only; remote hits pass through as the
-                    // remote returned them (issue #156 PR 2).
+                    // Corrections apply to local hits here; each remote applies its own to its
+                    // own hits, and that swap is trusted (an older remote's hits pass through).
                     let (local_values, local_retracted): (Vec<Value>, Option<Value>) =
                         if include_local {
                             let page = self
@@ -3340,8 +3353,24 @@ where
                         }
                         payload["prefer"] = json!(freshness.as_str());
                         payload["retrieved_at"] = json!(retrieved_at);
-                        if let Some(retracted) = local_retracted {
-                            payload["retracted"] = retracted;
+                        // Local retractions first, then each remote's (already tagged with
+                        // its origin); one replicated correction is listed once.
+                        let local_list =
+                            local_retracted.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                        let remote_list = payload
+                            .get("retracted")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let retracted = crate::federation::merge_retracted(vec![
+                            ("local".to_owned(), local_list),
+                            (String::new(), remote_list),
+                        ]);
+                        if let Some(object) = payload.as_object_mut() {
+                            object.remove("retracted");
+                            if !retracted.is_empty() {
+                                object.insert("retracted".to_owned(), Value::Array(retracted));
+                            }
                         }
                         return Ok(payload);
                     }
@@ -4950,28 +4979,96 @@ where
         Ok(())
     }
 
-    /// Refuse a correction or withdrawal whose wing is routed to write to a remote palace
-    /// (`remote`, or `write: both`): corrections of remote-routed wings are not supported yet
-    /// (issue #156 PR 3). Diary-shaped places are always written locally, as for adds.
-    fn refuse_remote_routed_correction(&self, places: &[(WingId, RoomId)]) -> ToolResult<()> {
+    /// Where a correction or withdrawal in `wing` (`room`, when known) is written, following
+    /// the drawer write routing of that wing (issue #156): the local palace, a remote palace
+    /// (`remote`, or `combined` with `write: remote`), or both (`write: both`: local first,
+    /// then replicated through the durable outbox). Diary-shaped places are always local, as
+    /// for adds.
+    fn correction_route(&self, wing: &WingId, room: Option<&RoomId>) -> ToolResult<CorrectionRoute> {
+        let Some(router) = &self.federation else { return Ok(CorrectionRoute::Local) };
+        if wing.as_str() == SHARED_AGENT_DIARY_WING
+            || room.is_some_and(|room| room.as_str() == DIARY_ROOM)
+        {
+            return Ok(CorrectionRoute::Local);
+        }
+        let route =
+            router.resolve_drawer_route(Some(wing.as_str()), room.map(RoomId::as_str), None);
+        let target = router.resolve_write_target(&route);
+        let remote = || {
+            route.remote.clone().ok_or_else(|| {
+                ToolError::InvalidParams(format!(
+                    "wing `{wing}` is routed to write to a remote palace, but no remote is \
+                     configured for it; nothing was stored"
+                ))
+            })
+        };
+        Ok(match target {
+            WriteTarget::Local => CorrectionRoute::Local,
+            WriteTarget::Remote => CorrectionRoute::Remote(remote()?),
+            WriteTarget::Both => CorrectionRoute::Both(remote()?),
+        })
+    }
+
+    /// Refuse a `write: both` correction up front when its remote says it cannot take
+    /// corrections, so nothing is filed locally that could never replicate. An unreachable
+    /// remote (capability unknown) does not block the local write: the outbox retries.
+    async fn refuse_unreplicable_correction(&self, remote: &str) -> ToolResult<()> {
         let Some(router) = &self.federation else { return Ok(()) };
-        for (wing, room) in places {
-            if wing.as_str() == SHARED_AGENT_DIARY_WING || room.as_str() == DIARY_ROOM {
-                continue;
-            }
-            let route = router.resolve_drawer_route(Some(wing.as_str()), Some(room.as_str()), None);
-            let routing = match router.resolve_write_target(&route) {
-                WriteTarget::Local => continue,
-                WriteTarget::Remote => "remote",
-                WriteTarget::Both => "write: both",
-            };
+        if router
+            .remote_has_capability(remote, agentpalace_federation::DRAWER_CORRECTIONS_V1_CAPABILITY)
+            .await
+            == Some(false)
+        {
             return Err(ToolError::InvalidParams(format!(
-                "wing `{wing}` (room `{room}`) is routed to write to a remote palace \
-                 ({routing}); corrections of remote-routed wings are not supported yet. \
-                 Nothing was stored."
+                "this wing is written to both palaces (`write: both`), and remote `{remote}` does \
+                 not support drawer corrections (it does not advertise `{}`); nothing was stored",
+                agentpalace_federation::DRAWER_CORRECTIONS_V1_CAPABILITY
             )));
         }
         Ok(())
+    }
+
+    /// Send a correction or withdrawal to the remote palace a `remote`-routed wing writes to.
+    async fn correct_on_remote(
+        &self,
+        remote: &str,
+        request: agentpalace_federation::DrawerCorrectionRequest,
+    ) -> ToolResult<Value> {
+        let Some(router) = &self.federation else {
+            return Err(ToolError::InvalidParams("federation is not configured".to_owned()));
+        };
+        router.correct_drawer_remote(remote, request).await
+    }
+
+    /// Stage the durable replication of a correction or withdrawal committed (or about to
+    /// commit) locally under `record_id`, for a `write: both` wing. The idempotency key is the
+    /// local record's ID, so a resumed attempt reuses (or revives) the same outbox row.
+    fn stage_correction_replication(
+        &self,
+        remote: &str,
+        record_id: &str,
+        ordering_key: &str,
+        request: agentpalace_federation::DrawerCorrectionRequest,
+    ) -> ToolResult<OutboxOperation> {
+        self.stage_replication(
+            format!("drawer_correction:{record_id}"),
+            "drawer_correction",
+            record_id.to_owned(),
+            remote.to_owned(),
+            ordering_key.to_owned(),
+            ReplicationMutation::DrawerCorrection { request },
+        )
+        .map_err(ToolError::Internal)
+    }
+
+    /// The replication state of an already-committed local correction or withdrawal, for a
+    /// replayed `write: both` request.
+    fn correction_replication_state(&self, record_id: &str) -> ToolResult<Option<Value>> {
+        Ok(self
+            .outbox
+            .find_by_key(OUTBOX_ACTOR, &format!("drawer_correction:{record_id}"))
+            .map_err(|error| ToolError::Internal(error.into()))?
+            .map(|operation| replication_status_for_operation(&operation)))
     }
 
     /// `agentpalace_correct_drawer` (issue #156): file a correction, or withdraw one.
@@ -5001,8 +5098,14 @@ where
                     .await
             }
             "withdraw" => {
-                self.withdraw_drawer_correction(arguments, reason, actor, requested_operation_id)
-                    .await
+                self.withdraw_drawer_correction(
+                    arguments,
+                    reason,
+                    added_by,
+                    actor,
+                    requested_operation_id,
+                )
+                .await
             }
             other => Err(ToolError::InvalidParams(format!(
                 "action must be `correct` or `withdraw`, not `{other}`"
@@ -5095,40 +5198,92 @@ where
             .map_tool()?;
         let by_id = found.iter().map(|drawer| (drawer.id.clone(), drawer)).collect::<HashMap<_, _>>();
         let federated = self.federation.is_some();
-        let (wing, room) = match targets.first().and_then(|id| by_id.get(id)) {
-            Some(first) => (first.wing.clone(), first.room.clone()),
-            None => {
-                // The first target is gone. A retry under an explicit operation_id that already
-                // filed a correction (the target was deleted since) takes the wing and room from
-                // that record, so begin_correction can replay it or report the key reused. A
-                // derived ID cannot be recovered: deriving it needs the wing.
-                let earlier = match &requested_operation_id {
-                    Some(operation_id) => {
-                        self.storage.correction_by_operation(&actor, operation_id).map_tool()?
-                    }
-                    None => None,
+        let requested_wing = optional_string(arguments, "wing")?
+            .map(|wing| WingId::new(wing).map_err(|error| ToolError::InvalidParams(error.to_string())))
+            .transpose()?;
+        // The same request, for a remote palace. Replication-only members stay unset.
+        let remote_request = || agentpalace_federation::DrawerCorrectionRequest {
+            action: Some("correct".to_owned()),
+            reason: reason.clone(),
+            kind: Some(kind.as_str().to_owned()),
+            targets: targets.iter().map(|id| id.as_str().to_owned()).collect(),
+            content: content.clone(),
+            valid_to: valid_to.map(|date| date.to_string()),
+            expected_heads: expected_heads
+                .iter()
+                .map(|(target, head)| (target.as_str().to_owned(), head.clone()))
+                .collect(),
+            added_by: Some(added_by.clone()),
+            operation_id: requested_operation_id.clone(),
+            ..Default::default()
+        };
+        let earlier_local = match &requested_operation_id {
+            Some(operation_id) => {
+                self.storage.correction_by_operation(&actor, operation_id).map_tool()?
+            }
+            None => None,
+        };
+        let (wing, room) = match (targets.first().and_then(|id| by_id.get(id)), earlier_local) {
+            (Some(first), _) => (first.wing.clone(), first.room.clone()),
+            // The first target is gone. A retry under an explicit operation_id that already
+            // filed a correction (the target was deleted since) takes the wing and room from
+            // that record, so begin_correction can replay it or report the key reused. A
+            // derived ID cannot be recovered: deriving it needs the wing.
+            (None, Some(record)) => (record.wing, record.room),
+            (None, None) => {
+                // Not in the local palace. A wing routed to write to a remote palace (named
+                // with `wing`, or learned from the remote that holds the first target) sends
+                // the correction there; the remote answers for its own drawers.
+                let routing = match &requested_wing {
+                    Some(wing) => Some((wing.clone(), None)),
+                    None => match (&self.federation, targets.first()) {
+                        (Some(router), Some(first)) => {
+                            let (held, _) = router.get_drawer_from_remotes(first.as_str()).await;
+                            held.and_then(|(_, drawer)| {
+                                let wing = WingId::new(drawer["wing"].as_str()?).ok()?;
+                                let room = RoomId::new(drawer["room"].as_str()?).ok();
+                                Some((wing, room))
+                            })
+                        }
+                        _ => None,
+                    },
                 };
-                match earlier {
-                    Some(record) => (record.wing, record.room),
-                    None => {
-                        let missing =
-                            targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect();
-                        return correction_rejection(
-                            CorrectionRejection::TargetsMissing { target_ids: missing },
-                            federated,
-                        );
-                    }
+                if let Some((wing, room)) = routing
+                    && let CorrectionRoute::Remote(remote) = self.correction_route(&wing, room.as_ref())?
+                {
+                    let mut request = remote_request();
+                    request.wing = Some(wing.as_str().to_owned());
+                    return self.correct_on_remote(&remote, request).await;
                 }
+                let missing = targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect();
+                return correction_rejection(
+                    CorrectionRejection::TargetsMissing { target_ids: missing },
+                    federated,
+                );
             }
         };
-        let places = found
-            .iter()
-            .map(|drawer| (drawer.wing.clone(), drawer.room.clone()))
-            .chain(std::iter::once((wing.clone(), room.clone())))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        self.refuse_remote_routed_correction(&places)?;
+        let wing = requested_wing.unwrap_or(wing);
+        let replicate_to = match self.correction_route(&wing, Some(&room))? {
+            CorrectionRoute::Local => None,
+            CorrectionRoute::Remote(remote) => {
+                // A `remote`-routed wing is written on the remote, even when stale local copies
+                // of its drawers exist; the remote answers for the drawers it holds.
+                let mut request = remote_request();
+                request.wing = Some(wing.as_str().to_owned());
+                return self.correct_on_remote(&remote, request).await;
+            }
+            CorrectionRoute::Both(remote) => {
+                self.refuse_unreplicable_correction(&remote).await?;
+                Some(remote)
+            }
+        };
+        let replication_request = replicate_to.as_ref().map(|_| {
+            let mut request = remote_request();
+            request.wing = Some(wing.as_str().to_owned());
+            // Delivery sends the outbox operation's own ID as the remote operation_id.
+            request.operation_id = None;
+            request
+        });
 
         let now = OffsetDateTime::now_utc();
         let replacement = match &content {
@@ -5149,6 +5304,8 @@ where
             valid_to,
             actor,
             operation_id: String::new(),
+            // The local palace always mints its own ID; replication then carries it.
+            correction_id: None,
         };
         request.operation_id = match requested_operation_id {
             Some(operation_id) => operation_id,
@@ -5185,10 +5342,37 @@ where
             }
         }
 
+        let ordering_key =
+            request.targets.first().map(|id| id.as_str().to_owned()).unwrap_or_default();
         let record = match self.storage.begin_correction(&request).await.map_tool()? {
             BeginCorrection::Rejected(rejection) => return correction_rejection(rejection, federated),
-            BeginCorrection::Replay(record) => return Ok(correction_response(&record, true)),
+            BeginCorrection::Replay(record) => {
+                let mut response = correction_response(&record, true);
+                if replicate_to.is_some()
+                    && let Some(state) = self.correction_replication_state(&record.correction_id)?
+                {
+                    response["replication"] = state;
+                }
+                return Ok(response);
+            }
             BeginCorrection::Fresh(record) | BeginCorrection::Resume(record) => record,
+        };
+        // `write: both`: stage the replication before the local commit (activated after it,
+        // cancelled if it is refused), carrying the local correction ID and the pinned
+        // replacement ID so both palaces hold one correction under one identity.
+        let staged = match (&replicate_to, replication_request) {
+            (Some(remote), Some(mut payload)) => {
+                payload.record_id = Some(record.correction_id.clone());
+                payload.replacement_drawer_id =
+                    record.replacement_id.as_ref().map(|id| id.as_str().to_owned());
+                Some(self.stage_correction_replication(
+                    remote,
+                    &record.correction_id,
+                    &ordering_key,
+                    payload,
+                )?)
+            }
+            _ => None,
         };
         let replacement = match (&record.replacement_id, content) {
             (Some(drawer_id), Some(content)) => {
@@ -5219,12 +5403,28 @@ where
             _ => None,
         };
         let commit_started = std::time::Instant::now();
+        // On an error the commit's outcome is unknown, so a staged intent is left staged: a
+        // retry of this operation reuses it, and startup reconciliation activates it if the
+        // correction committed and cancels it if not.
         let outcome =
             self.storage.complete_correction(&record.correction_id, replacement).await.map_tool()?;
         self.metrics.record("commit", commit_started.elapsed());
         match outcome {
-            CompleteCorrection::Committed(record) => Ok(correction_response(&record, false)),
-            CompleteCorrection::Rejected(rejection) => correction_rejection(rejection, federated),
+            CompleteCorrection::Committed(record) => {
+                let mut response = correction_response(&record, false);
+                if let Some(operation) = &staged {
+                    let operation =
+                        self.activate_replication(operation).map_err(ToolError::Internal)?;
+                    response["replication"] = replication_status_for_operation(&operation);
+                }
+                Ok(response)
+            }
+            CompleteCorrection::Rejected(rejection) => {
+                if let Some(operation) = &staged {
+                    self.cancel_staged_replication(operation);
+                }
+                correction_rejection(rejection, federated)
+            }
         }
     }
 
@@ -5232,6 +5432,7 @@ where
         &mut self,
         arguments: &Value,
         reason: String,
+        added_by: String,
         actor: CorrectionActor,
         requested_operation_id: Option<String>,
     ) -> ToolResult<Value> {
@@ -5244,34 +5445,132 @@ where
         }
         let correction_id = required_non_blank_string(arguments, "correction_id")?;
         let federated = self.federation.is_some();
+        let requested_wing = optional_string(arguments, "wing")?
+            .map(|wing| WingId::new(wing).map_err(|error| ToolError::InvalidParams(error.to_string())))
+            .transpose()?;
+        let remote_request = |wing: &WingId| agentpalace_federation::DrawerCorrectionRequest {
+            action: Some("withdraw".to_owned()),
+            reason: reason.clone(),
+            correction_id: Some(correction_id.clone()),
+            wing: Some(wing.as_str().to_owned()),
+            added_by: Some(added_by.clone()),
+            operation_id: requested_operation_id.clone(),
+            ..Default::default()
+        };
         let Some(withdrawn) =
             self.storage.operational_store().get_correction(&correction_id).map_tool()?
         else {
-            return correction_rejection(
+            // Not a local correction. Withdrawals follow the wing's routing, and a correction
+            // ID does not say its wing: with `wing` naming a `remote`-routed wing, the
+            // withdrawal goes to that remote.
+            if let Some(wing) = &requested_wing
+                && let CorrectionRoute::Remote(remote) = self.correction_route(wing, None)?
+            {
+                return self.correct_on_remote(&remote, remote_request(wing)).await;
+            }
+            let mut refusal = correction_rejection(
                 CorrectionRejection::CorrectionNotFound { correction_id },
                 federated,
-            );
+            )?;
+            if federated && requested_wing.is_none() {
+                refusal["hint"] = json!(
+                    "to withdraw a correction held by a remote palace, pass `wing`: the wing it corrects, routed to write to that remote"
+                );
+            }
+            return Ok(refusal);
         };
-        self.refuse_remote_routed_correction(&[(withdrawn.wing.clone(), withdrawn.room.clone())])?;
+        let wing = requested_wing.unwrap_or_else(|| withdrawn.wing.clone());
+        let replicate_to = match self.correction_route(&wing, Some(&withdrawn.room))? {
+            CorrectionRoute::Local => None,
+            CorrectionRoute::Remote(remote) => {
+                return self.correct_on_remote(&remote, remote_request(&wing)).await;
+            }
+            CorrectionRoute::Both(remote) => {
+                self.refuse_unreplicable_correction(&remote).await?;
+                Some(remote)
+            }
+        };
+        let replication_payload = replicate_to.as_ref().map(|_| {
+            let mut payload = remote_request(&wing);
+            payload.operation_id = None;
+            payload
+        });
         let mut request = NewWithdrawal {
-            correction_id,
-            wing: withdrawn.wing.clone(),
-            reason,
+            correction_id: correction_id.clone(),
+            wing,
+            reason: reason.clone(),
             actor,
             operation_id: String::new(),
+            withdrawal_id: None,
         };
         request.operation_id = match requested_operation_id {
             Some(operation_id) => operation_id,
             None => derived_withdrawal_operation_id(&request).map_tool()?,
         };
-        match self.storage.withdraw_correction(&request).await.map_tool()? {
-            WithdrawCorrection::Committed(record) => Ok(withdrawal_response(&record, false)),
-            WithdrawCorrection::Replay(record) => Ok(withdrawal_response(&record, true)),
-            WithdrawCorrection::Rejected(rejection) => correction_rejection(rejection, federated),
+
+        // `write: both`: the withdrawal row's ID is chosen here, so the outbox intent naming
+        // it can be staged before the local write. A retry of this operation reuses the ID its
+        // earlier attempt stored.
+        let staged = match (&replicate_to, replication_payload) {
+            (Some(remote), Some(mut payload)) => {
+                let earlier = self
+                    .storage
+                    .correction_by_operation(&request.actor, &request.operation_id)
+                    .map_tool()?;
+                match earlier {
+                    // A withdrawal commits in one step, so an earlier row of this operation is
+                    // committed: storage replays it (its replication was queued then) or
+                    // refuses a different request. Nothing new is staged.
+                    Some(record) => {
+                        request.withdrawal_id = Some(record.correction_id);
+                        None
+                    }
+                    None => {
+                        let withdrawal_id =
+                            new_replicated_record_id(&request.operation_id, &correction_id);
+                        request.withdrawal_id = Some(withdrawal_id.clone());
+                        payload.record_id = Some(withdrawal_id.clone());
+                        let ordering_key = withdrawn
+                            .targets
+                            .first()
+                            .map(|target| target.target_id.as_str().to_owned())
+                            .unwrap_or_else(|| correction_id.clone());
+                        Some(self.stage_correction_replication(
+                            remote,
+                            &withdrawal_id,
+                            &ordering_key,
+                            payload,
+                        )?)
+                    }
+                }
+            }
+            _ => None,
+        };
+        let outcome = self.storage.withdraw_correction(&request).await.map_tool()?;
+        let (record, replayed) = match outcome {
+            WithdrawCorrection::Committed(record) => (record, false),
+            WithdrawCorrection::Replay(record) => (record, true),
+            WithdrawCorrection::Rejected(rejection) => {
+                if let Some(operation) = &staged {
+                    self.cancel_staged_replication(operation);
+                }
+                return correction_rejection(rejection, federated);
+            }
+        };
+        let mut response = withdrawal_response(&record, replayed);
+        if let Some(operation) = &staged {
+            let operation = self.activate_replication(operation).map_err(ToolError::Internal)?;
+            response["replication"] = replication_status_for_operation(&operation);
+        } else if replicate_to.is_some()
+            && let Some(state) = self.correction_replication_state(&record.correction_id)?
+        {
+            response["replication"] = state;
         }
+        Ok(response)
     }
 
-    /// `agentpalace_get_drawer` (issue #156): one local drawer by ID with its correction history.
+    /// `agentpalace_get_drawer` (issue #156): one drawer by ID with its correction history,
+    /// from the local palace, or else from the first configured remote palace that holds it.
     async fn tool_get_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
         let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
         let Some(mut record) = self
@@ -5287,73 +5586,34 @@ where
             .into_iter()
             .next()
         else {
+            // Not local: a federated palace asks its remotes, in name order, and says which
+            // one answered. Each remote reports its own correction history.
+            if let Some(router) = &self.federation {
+                let (held, degradations) = router.get_drawer_from_remotes(drawer_id.as_str()).await;
+                let mut answer = match held {
+                    Some((remote, value)) => {
+                        let palace_id = router.remote_palace_id(&remote).await;
+                        crate::federation::remote_drawer_read(&remote, palace_id.as_deref(), value)
+                    }
+                    None => json!({"found": false, "drawer_id": drawer_id.as_str()}),
+                };
+                if !degradations.is_empty() {
+                    answer["degradations"] = Value::Array(degradations);
+                }
+                return Ok(answer);
+            }
             return Ok(json!({"found": false, "drawer_id": drawer_id.as_str()}));
         };
         // A locator-backed mined row stores no body: resolve its snippet from the source file
         // as search does. `content_hash` stays the stored one, which corrections pin.
         let stale = resolve_records(std::slice::from_mut(&mut record)).first().copied().unwrap_or(false);
-        let store = self.storage.operational_store();
-        let history = store.correction_history(&drawer_id).map_tool()?;
-        let chain = store.correction_chains(std::slice::from_ref(&drawer_id)).map_tool()?.remove(&drawer_id);
-
-        // Stored bodies of the chain's later links, to say where a link no longer applies.
-        let later = chain
-            .as_ref()
-            .map(|chain| chain.links.iter().skip(1).map(|link| link.target_id.clone()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        let stored: HashMap<DrawerId, String> = if later.is_empty() {
-            HashMap::new()
-        } else {
-            self.storage
-                .drawer_store()
-                .list_drawers(&DrawerFilter {
-                    ids: later,
-                    include_all_views: true,
-                    ..DrawerFilter::default()
-                })
-                .await
-                .map_tool()?
-                .into_iter()
-                .map(|drawer| (drawer.id, drawer.content_hash))
-                .collect()
-        };
-        let head = chain.as_ref().and_then(|chain| chain.links.first());
-        let target_changed =
-            head.is_some_and(|link| link.target_content_hash != record.content_hash);
-        let chain_json = chain.as_ref().map(|chain| {
-            let links = chain
-                .links
-                .iter()
-                .enumerate()
-                .map(|(index, link)| {
-                    let stored_hash = if index == 0 {
-                        Some(record.content_hash.as_str())
-                    } else {
-                        stored.get(&link.target_id).map(String::as_str)
-                    };
-                    let mut entry = json!({
-                        "drawer_id": link.target_id.as_str(),
-                        "correction_id": link.correction.correction_id,
-                        "kind": link.correction.kind.map(CorrectionKind::as_str),
-                    });
-                    match stored_hash {
-                        Some(hash) => entry["target_changed"] = json!(hash != link.target_content_hash),
-                        None => entry["missing"] = json!(true),
-                    }
-                    entry
-                })
-                .collect::<Vec<_>>();
-            let end = match &chain.end {
-                CorrectionChainEnd::Current(id) => {
-                    json!({"kind": "current", "drawer_id": id.as_str()})
-                }
-                CorrectionChainEnd::Retracted => json!({"kind": "retracted"}),
-                CorrectionChainEnd::Truncated { next } => {
-                    json!({"kind": "truncated", "drawer_id": next.as_str()})
-                }
-            };
-            json!({"links": links, "end": end})
-        });
+        let members = drawer_correction_members(
+            &record,
+            self.storage.operational_store(),
+            self.storage.drawer_store(),
+        )
+        .await
+        .map_tool()?;
 
         let mut provenance = RecordProvenance::for_local_record(&record, stale);
         provenance.apply_local_palace_id(self.storage.palace_id());
@@ -5374,23 +5634,14 @@ where
             // As on search results: the mined source changed since mining.
             drawer["stale"] = json!(true);
         }
-        let own = Some((&record.id, record.content_hash.as_str()));
-        Ok(json!({
-            "found": true,
-            "drawer": drawer,
-            "head_correction_id": head.map(|link| link.correction.correction_id.as_str()),
-            "target_changed": target_changed,
-            "corrections": history
-                .corrections
-                .iter()
-                .map(|correction| correction_record_json(correction, own))
-                .collect::<Vec<_>>(),
-            "introduced_by": history
-                .introduced_by
-                .as_ref()
-                .map_or(Value::Null, |correction| correction_record_json(correction, None)),
-            "chain": chain_json,
-        }))
+        let mut answer = json!({"found": true, "drawer": drawer});
+        if self.federation.is_some() {
+            answer["origin"] = json!("local");
+        }
+        if let Value::Object(object) = &mut answer {
+            object.extend(members);
+        }
+        Ok(answer)
     }
 
     async fn find_duplicates(
@@ -7687,6 +7938,26 @@ fn generated_drawer_id(
     let suffix = hasher.finalize().to_hex().chars().take(16).collect::<String>();
     DrawerId::new(format!("{prefix}_{wing}_{room}_{suffix}"))
         .map_err(|error| ToolError::InvalidParams(error.to_string()))
+}
+
+/// Where a drawer correction or withdrawal is written (issue #156); see
+/// `McpRuntime::correction_route`.
+enum CorrectionRoute {
+    /// The local palace only.
+    Local,
+    /// The named remote palace only.
+    Remote(String),
+    /// The local palace, then the named remote through the durable outbox.
+    Both(String),
+}
+
+/// A record ID for a replicated withdrawal, chosen before the local write so the outbox
+/// intent can name it: `corr_` followed by 32 lowercase hex digits, the form storage
+/// generates, derived from the operation, the withdrawn correction and the current time.
+fn new_replicated_record_id(operation_id: &str, correction_id: &str) -> String {
+    let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let digest = blake3::hash(format!("{operation_id}\0{correction_id}\0{nanos}").as_bytes());
+    format!("corr_{}", &digest.to_hex()[..32])
 }
 
 fn replication_idempotency_key(
@@ -14832,7 +15103,10 @@ mod tests {
             &self,
             _req: agentpalace_federation::DrawerSearchRequest,
         ) -> agentpalace_remote::Result<agentpalace_federation::DrawerSearchResponse> {
-            Ok(agentpalace_federation::DrawerSearchResponse { results: self.search_results.clone() })
+            Ok(agentpalace_federation::DrawerSearchResponse {
+                results: self.search_results.clone(),
+                retracted: Vec::new(),
+            })
         }
         async fn check_duplicate(
             &self,
@@ -15069,6 +15343,7 @@ mod tests {
             stale: false,
             date: None,
             ingest_mode: None,
+            ..Default::default()
         }];
         let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
         remotes.insert("hub".to_owned(), Arc::new(remote));

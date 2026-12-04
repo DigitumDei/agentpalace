@@ -144,6 +144,14 @@ table (including each listed HEAD operation) is not demo-enabled, even if an int
 for it; the gateway and server must fail closed rather than forward it (normally
 `404 Not Found`; unsupported methods may surface as `405 Method Not Allowed`).
 
+**Registered after this audit (not demo-enabled):** `POST /v1/drawers/corrections` (issue #156,
+`write` on the targets' wing; see [Federation.md](Federation.md#drawer-corrections-drawer_corrections_v1))
+is a 35th production registration in `build_router`. It is not in the table above, so under the
+fail-closed rule the demo gateway rejects it. The gateway still forwards `GET /v1/info`, which
+advertises `drawer_corrections_v1`, so a client of a demo hub sees the capability but gets
+`404 Not Found` from the route. Adding it to the allowlist needs the same contract review as the
+other rows.
+
 Each numbered route specification below preserves the same contract fields:
 operation privilege and scope authorization, request and retrieval surfaces,
 durable store, receipt/idempotency behavior, crash/recovery invariant, and the

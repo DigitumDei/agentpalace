@@ -2172,10 +2172,8 @@ where
     let has_history = members.get("corrections").and_then(Value::as_array).is_some_and(|c| !c.is_empty())
         || members.get("introduced_by").is_some_and(|v| !v.is_null())
         || members.get("chain").is_some_and(|v| !v.is_null());
-    if has_history {
-        if let Value::Object(object) = &mut response {
-            object.extend(members);
-        }
+    if has_history && let Value::Object(object) = &mut response {
+        object.extend(members);
     }
     Ok(Json(response))
 }
@@ -2379,16 +2377,31 @@ where
         .map(|drawer| (drawer.id.clone(), drawer))
         .collect::<HashMap<_, _>>();
     let missing = targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return correction_rejection_value(CorrectionRejection::TargetsMissing {
-            target_ids: missing,
-        });
-    }
-    let Some(first) = targets.first().and_then(|id| by_id.get(id)) else {
-        return Err(ServerError::InvalidParams("a correction names at least one target".to_owned()));
+    let (target_wing, room) = match targets.first().and_then(|id| by_id.get(id)) {
+        Some(first) if missing.is_empty() => (first.wing.clone(), first.room.clone()),
+        _ => {
+            // As the local tool does: a retry under an explicit operation_id that already filed
+            // a correction (a target was deleted since) takes the wing and room from that
+            // record, so begin_correction replays it or reports the key reused. The record is
+            // this actor's own, and only a wing the token may still write is used.
+            let earlier = match &body.operation_id {
+                Some(operation_id) => state
+                    .storage
+                    .correction_by_operation(&actor, operation_id)?
+                    .filter(|record| may_correct_in(auth, record.wing.as_str(), record.room.as_str())),
+                None => None,
+            };
+            match earlier {
+                Some(record) => (record.wing, record.room),
+                None => {
+                    return correction_rejection_value(CorrectionRejection::TargetsMissing {
+                        target_ids: missing,
+                    });
+                }
+            }
+        }
     };
-    let wing = wing.unwrap_or_else(|| first.wing.clone());
-    let room = first.room.clone();
+    let wing = wing.unwrap_or(target_wing);
 
     let now = OffsetDateTime::now_utc();
     let replacement = match &body.content {
@@ -2461,6 +2474,17 @@ where
     }
 
     let record = match state.storage.begin_correction(&request).await? {
+        // With a hidden or absent target only an earlier record of this operation can answer;
+        // any refusal that would describe the targets is reported as the targets missing.
+        BeginCorrection::Rejected(
+            CorrectionRejection::TargetsMissing { .. }
+            | CorrectionRejection::TargetInAnotherWing { .. }
+            | CorrectionRejection::TargetNotCorrectable { .. },
+        ) if !missing.is_empty() => {
+            return correction_rejection_value(CorrectionRejection::TargetsMissing {
+                target_ids: missing,
+            });
+        }
         BeginCorrection::Rejected(rejection) => return correction_rejection_value(rejection),
         BeginCorrection::Replay(record) => {
             return Ok(agentpalace_search::correction_response_json(&record, true));
@@ -15397,6 +15421,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn corrections_route_replays_an_explicit_operation_after_its_target_was_deleted() {
+        let harness = make_harness().await;
+        let target = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust soon deleted").await;
+        let request = json!({"kind": "retracted", "reason": "r", "targets": [target], "operation_id": "op-deleted"});
+        let (_, filed) = post_correction(&harness, ALICE_TOKEN, request.clone()).await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/drawers/{target}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {ALICE_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, replay) = post_correction(&harness, ALICE_TOKEN, request).await;
+        assert_eq!(replay["replayed"], true, "{replay}");
+        assert_eq!(replay["correction_id"], filed["correction_id"]);
+        // Without an earlier record of that operation the target is simply missing.
+        let (_, missing) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [target], "operation_id": "op-new"}),
+        )
+        .await;
+        assert_eq!(missing["reason"], "targets_missing", "{missing}");
+    }
+
+    #[tokio::test]
     async fn corrections_route_files_each_kind_withdraws_and_replays() {
         let harness = make_harness().await;
         let superseded = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust fact one").await;
@@ -15589,6 +15647,16 @@ mod tests {
         assert_eq!(answer["success"], true, "{answer}");
         let (_, answer) = post_correction(&harness, ALICE_TOKEN, withdraw("w-2")).await;
         refused(&answer, "already_withdrawn");
+
+        // A supplied replacement ID that is one of the targets is invalid input.
+        let (status, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "reason": "r", "targets": [other], "content": "a cycle of its own",
+                   "replacement_drawer_id": other}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
 
         // Nothing was stored for any refusal: `other` has no corrections.
         let (_, other_read) = get_drawer_as(&harness, ALICE_TOKEN, &other).await;
