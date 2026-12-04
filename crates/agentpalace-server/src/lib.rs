@@ -11406,6 +11406,55 @@ mod tests {
         assert!(alice_events.iter().any(|e| e["entity_id"] == beta_id));
     }
 
+    // A drawer move (issue #88, `agentpalace_move_drawer`) records one `drawer_moved` event per
+    // side, each naming only its own wing: a token scoped to the old wing sees the `out` event
+    // and never the destination wing's name, and the reverse.
+    #[tokio::test]
+    async fn changes_shows_each_side_of_a_drawer_move_only_to_its_own_wing() {
+        let harness = make_harness().await;
+        let (alpha_id, _) = seed_two_wings(&harness).await;
+        let outcome = harness
+            .state
+            .storage
+            .move_drawer(&agentpalace_storage::DrawerMove {
+                drawer_id: DrawerId::new(alpha_id.as_str()).unwrap(),
+                wing: WingId::new("wing_beta").unwrap(),
+                room: None,
+                moved_by: "tidier".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, agentpalace_storage::MoveDrawerOutcome::Moved { event_error: None, .. }),
+            "{outcome:?}"
+        );
+
+        let feed = |token: &'static str| {
+            let router = harness.router.clone();
+            async move {
+                let response =
+                    router.oneshot(authed_get("/v1/changes?limit=50", token)).await.unwrap();
+                body_json(response).await["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event["event_type"] == "drawer_moved")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }
+        };
+        let scoped = feed(SCOPED_ALPHA_TOKEN).await;
+        assert_eq!(scoped.len(), 1, "the alpha-scoped token sees the out event only: {scoped:?}");
+        assert_eq!(scoped[0]["entity_id"], alpha_id.as_str());
+        assert_eq!(scoped[0]["actor"], "tidier");
+        let scoped_text = serde_json::to_string(&scoped).unwrap();
+        assert!(scoped_text.contains("\"out\""), "{scoped_text}");
+        assert!(!scoped_text.contains("wing_beta"), "no destination wing leak: {scoped_text}");
+
+        let alice = feed(ALICE_TOKEN).await;
+        assert_eq!(alice.len(), 2, "an unrestricted token sees both sides: {alice:?}");
+    }
+
     // `/v1/changes` must fail CLOSED: an event whose wing cannot be
     // determined (e.g. an older or remote-fallback `drawer_deleted` with no
     // wing in `details_json`) must be hidden from a scoped token, not shown

@@ -7,6 +7,7 @@ mod engine;
 mod error;
 mod lance;
 mod maintenance;
+mod moves;
 mod outbox;
 mod receipt;
 mod replicated_ingest;
@@ -45,6 +46,10 @@ pub use lance::{FragmentStats, LanceDrawerStore, OptimizeMetrics, PruneMetrics, 
 pub use maintenance::{
     MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceRunSummary,
     MaintenanceSettings, MaintenanceSkipReason, MaintenanceTier, MaintenanceTierResult,
+};
+pub use moves::{
+    DrawerMove, EVENT_DRAWER_MOVED, MOVABLE_INGEST_MODES, MoveDrawerOutcome, MoveRejection,
+    NotMovableReason, not_movable_reason,
 };
 pub use outbox::{
     NewOutboxOperation, OUTBOX_CANCELLABLE_STATE_REQUIRED, OUTBOX_LEASE_DURATION_OUT_OF_RANGE,
