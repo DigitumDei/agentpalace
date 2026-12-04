@@ -122,9 +122,9 @@ async fn commit(harness: &TestHarness, record: &DrawerRecord) {
 }
 
 #[test]
-fn tool_surface_has_seventy_four_tools_including_the_correction_tools() {
+fn tool_surface_has_seventy_five_tools_including_the_correction_tools() {
     let names = tool_definitions().into_iter().map(|tool| tool.name).collect::<Vec<_>>();
-    assert_eq!(names.len(), 74);
+    assert_eq!(names.len(), 75);
     assert!(names.contains(&"agentpalace_correct_drawer"));
     assert!(names.contains(&"agentpalace_get_drawer"));
     let unique = names.iter().collect::<BTreeSet<_>>();

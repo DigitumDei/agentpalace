@@ -1,6 +1,6 @@
 {
   "mempalace_add_drawer": {
-    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in mempalace_check_duplicate. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
+    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in mempalace_check_duplicate. When an exact copy is a local drawer in another wing, the refusal's `hint` says to move that drawer with mempalace_move_drawer instead. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
     "input_schema": {
       "properties": {
         "added_by": {
