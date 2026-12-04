@@ -151,7 +151,8 @@ Every `agentpalace_search` result, local or remote and legacy rows included, and
 - `filed`: time, mode, owner status (`authenticated`, `local` or `unknown`), the
   credential and the caller-asserted agent, kept apart;
 - `source`: file, author, references, date, staleness;
-- `upstream`: a remote's own object, kept verbatim.
+- `upstream`: a remote's own object, kept verbatim unless it was translated without loss, when
+  it is `null` (issue #213).
 
 `agentpalace_add_drawer` accepts optional `source_author` and `source_refs` (at most 256 bytes;
 128 refs of at most 2048 bytes each). A remote or `write: both` target must advertise
@@ -330,7 +331,7 @@ second comparison problem against their neighbours.
 | | Before | After |
 |---|---|---|
 | Remote result `origin` in combined `agentpalace_search` | bare remote name, e.g. `"demo"` | `"remote:demo"`, the spelling the change feed and wake-up already used |
-| Remote result `provenance` | the hub's redacted `ProvenanceResponse`, passed through; absent on legacy rows and on every local result | provenance format 1 on every result; the hub's own object (old or new shape) is kept verbatim under `provenance.upstream` |
+| Remote result `provenance` | the hub's redacted `ProvenanceResponse`, passed through; absent on legacy rows and on every local result | provenance format 1 on every result; the hub's own object (old or new shape) is kept verbatim under `provenance.upstream`, except a current hub's one-hop object translated without loss, where `upstream` is `null` (#213) |
 | `POST /v1/drawers/search` `provenance` (HTTP) | redacted `ProvenanceResponse`, when the row had one | provenance format 1 on every result, from the server's point of view |
 
 The `"local"` origin value is unchanged. **Migrating:** compare remote origins against
