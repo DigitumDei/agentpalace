@@ -470,6 +470,12 @@ before upgrading. See
 [Release Scope → Breaking Changes](Release-Scope.md#03--change-feed-ordered-by-commit-sequence-issue-191)
 for what an older binary does with an upgraded palace.
 
+The first open by a binary that includes migration `0015_change_log_fixed_width_occurred_at`
+applies it. It rewrites each `change_log.occurred_at` that is not yet in the fixed-width UTC
+form (see [Mined Storage → Change log](Mined-Storage.md#change-log)). It is a single `UPDATE`
+over the table, so it also takes time in proportion to the change log's size, and it runs in
+the same transaction, with the same two-minute wait for other openers, as `0013`.
+
 Opening a palace reconciles interrupted ingest runs in `storage.sqlite3`'s `ingest_runs`
 table. Runs untouched for more than one hour are handled as follows:
 

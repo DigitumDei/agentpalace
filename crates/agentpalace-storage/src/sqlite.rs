@@ -396,6 +396,52 @@ BEGIN
 END;
         "#,
     ),
+    (
+        // Rewrite every `change_log.occurred_at` into the form `encode_change_time` writes:
+        // UTC, a fixed nine-digit fraction, `Z` (issue #215). Older rows hold RFC 3339 with a
+        // variable-width fraction (none, or trailing zeros trimmed), whose text order is not
+        // time order, and the change-log queries compare and sort this column as text.
+        //
+        // The fraction digits are kept as written and right-padded with zeros, so the instant is
+        // unchanged. `strftime` only normalises the whole-second part to UTC, which matters only
+        // for a value with a `+HH:MM`/`-HH:MM` offset; for a `Z` value it returns its input.
+        // Rows already in the fixed form are skipped, so the statement is idempotent. A value
+        // that is not RFC 3339 of the shape the encoder writes (more than nine fraction digits,
+        // unparseable) is left as it is rather than guessed at. One `UPDATE`, in the same
+        // transaction as every other pending migration.
+        "0015_change_log_fixed_width_occurred_at",
+        r#"
+UPDATE change_log
+SET occurred_at = canonical.value
+FROM (
+    SELECT seq,
+           strftime('%Y-%m-%dT%H:%M:%S', substr(occurred_at, 1, 19) || tail)
+               || '.' || substr(fraction || '000000000', 1, 9) || 'Z' AS value
+    FROM (
+        SELECT seq,
+               occurred_at,
+               CASE WHEN substr(occurred_at, 20, 1) = '.'
+                    THEN substr(occurred_at, 21,
+                                length(occurred_at) - 20
+                                    - length(ltrim(substr(occurred_at, 21), '0123456789')))
+                    ELSE '' END AS fraction,
+               CASE WHEN substr(occurred_at, 20, 1) = '.'
+                    THEN ltrim(substr(occurred_at, 21), '0123456789')
+                    ELSE substr(occurred_at, 20) END AS tail
+        FROM change_log
+        WHERE occurred_at GLOB
+                  '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
+          AND NOT occurred_at GLOB
+                  '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]Z'
+    )
+    WHERE (tail = 'Z' OR tail GLOB '[+-][0-9][0-9]:[0-9][0-9]')
+      AND length(fraction) <= 9
+      AND (substr(occurred_at, 20, 1) <> '.' OR fraction <> '')
+) AS canonical
+WHERE change_log.seq = canonical.seq
+  AND canonical.value IS NOT NULL;
+        "#,
+    ),
 ];
 
 pub trait IngestManifestStore {
@@ -724,6 +770,7 @@ impl SqliteOperationalStore {
             "0012_diary_summary_last_updated_at",
             "0013_change_log_commit_sequence",
             "0014_drawer_corrections",
+            "0015_change_log_fixed_width_occurred_at",
         ]
     }
 
@@ -2387,7 +2434,7 @@ impl ChangeLogStore for SqliteOperationalStore {
              LIMIT ?2",
         )?;
         statement
-            .query_map(params![encode_time(since), limit as i64], |row| {
+            .query_map(params![encode_change_time(since), limit as i64], |row| {
                 Ok(ChangeEvent {
                     event_type: row.get(0)?,
                     occurred_at: decode_time(row.get(1)?).map_err(|err| {
@@ -2444,7 +2491,7 @@ impl ChangeLogStore for SqliteOperationalStore {
     ) -> Result<ChangePage> {
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let after_seq = cursor.map_or(i64::MIN, |c| c.seq);
-        let since_ts = since.map(encode_time);
+        let since_ts = since.map(encode_change_time);
 
         let mut connection = self.open_connection()?;
         // One read transaction so the rows and `MAX(seq)` come from the same
@@ -2536,7 +2583,7 @@ pub(crate) fn append_event_in(
         params![
             change_id,
             event.event_type,
-            encode_time(event.occurred_at),
+            encode_change_time(event.occurred_at),
             event.entity_id,
             event.actor,
             event.details_json,
@@ -2597,7 +2644,7 @@ fn append_event_if_absent_inner(
         params![
             change_id,
             event.event_type,
-            encode_time(event.occurred_at),
+            encode_change_time(event.occurred_at),
             event.entity_id,
             event.actor,
             event.details_json,
@@ -2905,6 +2952,15 @@ pub(crate) fn encode_lease_time(value: OffsetDateTime) -> String {
         .unwrap_or_else(|_| encode_time(value))
 }
 
+/// Encode a `change_log.occurred_at` value, and every bound compared with that column, as
+/// UTC with a fixed nine-digit fraction (`2026-06-01T10:00:00.500000000Z`). The change-log
+/// queries compare and sort `occurred_at` as text, which is time order only when every value
+/// has the same width and offset. Migration `0015_change_log_fixed_width_occurred_at` rewrites
+/// older rows into this form. [`decode_time`] reads it, as it always has.
+fn encode_change_time(value: OffsetDateTime) -> String {
+    encode_lease_time(value.to_offset(time::UtcOffset::UTC))
+}
+
 pub(crate) fn decode_time(raw: String) -> Result<OffsetDateTime> {
     OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
         .map_err(|err| StorageError::Invariant(err.to_string()))
@@ -3136,7 +3192,8 @@ mod tests {
     use super::{
         ChangeCursor, ChangeEvent, ChangeLogStore, ChangePage, DiaryStore, EntityRegistryStore,
         GraphStore, IngestManifestStore, KnowledgeGraphStore, MIGRATIONS, MaintenanceLeaseStore,
-        SelfModelStore, SqliteOperationalStore, ToolStateStore, encode_lease_time,
+        SelfModelStore, SqliteOperationalStore, ToolStateStore, decode_time, encode_change_time,
+        encode_lease_time,
     };
     use crate::types::{
         ConfigEntry, EntityRecord, GraphDocument, IngestManifestEntry, IngestRunStatus,
@@ -5022,5 +5079,164 @@ INSERT INTO diary_summaries (entry_id, summary) VALUES ('diary/long', 'x' || 'y'
             .unwrap();
         assert_eq!(recorded, 1);
         assert_eq!(store.get_recent_changes(10).unwrap().len(), 1);
+    }
+
+    fn occurred_at_values(store: &SqliteOperationalStore) -> Vec<(i64, String)> {
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        conn.prepare("SELECT seq, occurred_at FROM change_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The fixed-width form is UTC with nine fraction digits, whatever the input's offset or
+    /// precision, and the RFC 3339 decoder (unchanged since the first release, so also the one
+    /// an older binary uses) reads it back to the same instant.
+    #[test]
+    fn change_time_encoding_is_fixed_width_utc_and_decodes_to_the_same_instant() {
+        for (value, encoded) in [
+            (datetime!(2026-06-01 10:00:00 UTC), "2026-06-01T10:00:00.000000000Z"),
+            (datetime!(2026-06-01 10:00:00.5 UTC), "2026-06-01T10:00:00.500000000Z"),
+            (datetime!(2026-06-01 10:00:00.123456789 UTC), "2026-06-01T10:00:00.123456789Z"),
+            (datetime!(2026-06-01 12:00:00.25 +02:00), "2026-06-01T10:00:00.250000000Z"),
+            (datetime!(2026-06-01 00:30:00 +01:00), "2026-05-31T23:30:00.000000000Z"),
+        ] {
+            assert_eq!(encode_change_time(value), encoded);
+            assert_eq!(decode_time(encoded.to_owned()).unwrap(), value);
+        }
+    }
+
+    /// Issue #215: a whole-second `since` must not drop an event stamped later in that same
+    /// second. As text, `…10:00:00.5Z` sorts below `…10:00:00Z`.
+    #[test]
+    fn whole_second_since_returns_later_fractional_event_in_the_same_second() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+        store.append_event(&change_event("before", datetime!(2026-06-01 09:59:59.9 UTC))).unwrap();
+        store.append_event(&change_event("exact", datetime!(2026-06-01 10:00:00 UTC))).unwrap();
+        store.append_event(&change_event("half", datetime!(2026-06-01 10:00:00.5 UTC))).unwrap();
+
+        let since = datetime!(2026-06-01 10:00:00 UTC);
+        let ids =
+            |events: &[ChangeEvent]| events.iter().map(|e| e.entity_id.clone()).collect::<Vec<_>>();
+
+        // `get_changes_since` is strict (`>`).
+        assert_eq!(ids(&store.get_changes_since(since, 50).unwrap()), vec!["entity_half"]);
+        // `get_changes_page` is inclusive (`>=`).
+        let page = store.get_changes_page(Some(since), None, 50).unwrap();
+        assert_eq!(ids(&page.events), vec!["entity_exact", "entity_half"]);
+
+        // The same instant spelled with another offset is the same bound.
+        let offset_since = datetime!(2026-06-01 12:00:00 +02:00);
+        assert_eq!(ids(&store.get_changes_since(offset_since, 50).unwrap()), vec!["entity_half"]);
+        let page = store.get_changes_page(Some(offset_since), None, 50).unwrap();
+        assert_eq!(ids(&page.events), vec!["entity_exact", "entity_half"]);
+    }
+
+    /// Issue #215: events within one second whose fractions have different widths come back
+    /// in time order from both timestamp-ordered queries, whatever their commit order.
+    #[test]
+    fn events_within_one_second_with_different_fraction_widths_sort_in_time_order() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+        // Commit order deliberately differs from time order.
+        for (name, at) in [
+            ("d7", datetime!(2026-06-01 10:00:00.1234567 UTC)),
+            ("d0", datetime!(2026-06-01 10:00:00 UTC)),
+            ("d9", datetime!(2026-06-01 10:00:00.123456789 UTC)),
+            ("d1", datetime!(2026-06-01 10:00:00.1 UTC)),
+            ("d6", datetime!(2026-06-01 10:00:00.123456 UTC)),
+        ] {
+            store.append_event(&change_event(name, at)).unwrap();
+        }
+        let time_order = vec!["entity_d0", "entity_d1", "entity_d6", "entity_d7", "entity_d9"];
+        let ids =
+            |events: &[ChangeEvent]| events.iter().map(|e| e.entity_id.clone()).collect::<Vec<_>>();
+
+        let since = store.get_changes_since(datetime!(2026-06-01 09:00:00 UTC), 50).unwrap();
+        assert_eq!(ids(&since), time_order);
+        // A limit keeps the earliest events.
+        let since = store.get_changes_since(datetime!(2026-06-01 09:00:00 UTC), 2).unwrap();
+        assert_eq!(ids(&since), time_order[..2]);
+
+        assert_eq!(ids(&store.get_recent_changes(50).unwrap()), time_order);
+        // A limit keeps the latest events.
+        assert_eq!(ids(&store.get_recent_changes(2).unwrap()), time_order[3..]);
+    }
+
+    /// Migration 0015 rewrites every variable-width `occurred_at` to the fixed-width form,
+    /// keeps each instant, leaves other columns and `seq` alone, and is a no-op when run again.
+    #[test]
+    fn fixed_width_occurred_at_migration_rewrites_every_variable_width_form() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        let pre = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0015_change_log_fixed_width_occurred_at")
+            .unwrap();
+        store.ensure_schema_with_migrations(&MIGRATIONS[..pre]).unwrap();
+
+        let rows = [
+            ("2026-06-01T10:00:00Z", "2026-06-01T10:00:00.000000000Z"),
+            ("2026-06-01T10:00:00.5Z", "2026-06-01T10:00:00.500000000Z"),
+            ("2026-06-01T10:00:00.123456Z", "2026-06-01T10:00:00.123456000Z"),
+            ("2026-06-01T10:00:00.1234567Z", "2026-06-01T10:00:00.123456700Z"),
+            ("2026-06-01T10:00:00.123456789Z", "2026-06-01T10:00:00.123456789Z"),
+            // Not written by any AgentPalace encoder, but valid RFC 3339: normalised to UTC.
+            ("2026-06-01T00:30:00.25+01:00", "2026-05-31T23:30:00.250000000Z"),
+            // Not RFC 3339: left untouched rather than guessed at.
+            ("1780308000", "1780308000"),
+        ];
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        for (index, (stored, _)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO change_log (change_id, event_type, occurred_at, entity_id, actor)
+                 VALUES (?1, 'drawer_added', ?2, ?1, 'alice')",
+                rusqlite::params![format!("c{index}"), stored],
+            )
+            .unwrap();
+        }
+        let before = occurred_at_values(&store);
+        drop(conn);
+
+        store.ensure_schema().unwrap();
+
+        let after = occurred_at_values(&store);
+        assert_eq!(after.len(), rows.len());
+        for (((seq_before, stored), (seq_after, rewritten)), (_, expected)) in
+            before.iter().zip(&after).zip(&rows)
+        {
+            assert_eq!(seq_before, seq_after, "seq is unchanged");
+            assert_eq!(rewritten, expected, "rewrite of {stored}");
+            if let Ok(instant) = decode_time(stored.clone()) {
+                assert_eq!(decode_time(rewritten.clone()).unwrap(), instant, "{stored}");
+            }
+        }
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        let actors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM change_log WHERE actor = 'alice'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(actors, rows.len() as i64, "other columns are kept");
+
+        // Running the migration's SQL again changes nothing.
+        let (_, sql) = MIGRATIONS[pre];
+        conn.execute_batch(sql).unwrap();
+        assert_eq!(conn.changes(), 0, "re-running the rewrite updates no row");
+        assert_eq!(occurred_at_values(&store), after);
+
+        // The queries see the rewritten rows in time order. The undecodable row is removed
+        // first: it fails to decode before and after the migration alike.
+        conn.execute("DELETE FROM change_log WHERE change_id = 'c6'", []).unwrap();
+        drop(conn);
+        let recent = store.get_recent_changes(50).unwrap();
+        let ids: Vec<&str> = recent.iter().map(|e| e.entity_id.as_str()).collect();
+        // c5 is 23:30 the day before; then .0, .123456, .1234567, .123456789, .5.
+        assert_eq!(ids, vec!["c5", "c0", "c2", "c3", "c4", "c1"]);
     }
 }

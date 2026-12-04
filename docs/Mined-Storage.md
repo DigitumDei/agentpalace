@@ -66,7 +66,19 @@ commit order, ahead of the existing columns (`change_id` unique, `event_type`,
 their old implicit `rowid` as `seq`, so their order is unchanged, and both indexes
 (`idx_change_log_occurred_at`, `idx_change_log_operation_event`) are recreated. The
 federated feed pages by `seq`; `occurred_at` is when the write's request started and is
-used for display and `since` filters only. Nothing deletes from the table.
+used for display, `since` filters, and the timestamp order of `agentpalace_get_changes_since`
+(local half) and wake-up's recent changes. Nothing deletes from the table.
+
+`occurred_at` is stored as UTC with a fixed nine-digit fraction, for example
+`2026-06-01T10:00:00.500000000Z`, and every `since` bound is encoded the same way before
+comparing, because these queries compare and sort the column as text. Earlier releases wrote
+RFC 3339 with a variable-width fraction (none when the nanoseconds were zero, trailing zeros
+trimmed otherwise), whose text order is not time order within a second (issue #215).
+Migration `0015_change_log_fixed_width_occurred_at` rewrites existing rows into the fixed form
+in one `UPDATE` at open: the fraction digits are kept and right-padded with zeros, so each
+instant is unchanged, and rows already in the fixed form are skipped. A value that is not
+RFC 3339 in the shape the encoder writes is left as it is. The fixed form is still RFC 3339, so
+older binaries read it.
 
 ### Drawer corrections
 

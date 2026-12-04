@@ -258,7 +258,7 @@ non-null only while more pages exist), but four behaviours of `GET /v1/changes` 
 |---|---|---|
 | Feed order and cursor position | `(occurred_at, rowid)`; an event that committed late with an earlier timestamp could fall behind a cursor and never be delivered | commit sequence (`change_log.seq`); `occurred_at` is display data and the `since` filter only |
 | `since` together with `cursor` | `since` ignored | both apply |
-| Cursor strings | `<rfc3339>\|<rowid>` | `cs1:<seq>`; a legacy cursor is still accepted and read as `since = <its timestamp>`, which can re-deliver events and does not skip them, apart from the `since` comparison limitation described in [Federation §1.4](Federation.md#the-change-feed-get-v1changes) |
+| Cursor strings | `<rfc3339>\|<rowid>` | `cs1:<seq>`; a legacy cursor is still accepted and read as `since = <its timestamp>`, which can re-deliver events and does not skip them (see [Federation §1.4](Federation.md#the-change-feed-get-v1changes)) |
 | Cursor past the end of the log (log reset, or palace restored from an older backup) | empty page, forever | 400 `invalid_params` saying to discard the cursor and start again from a full read. Best-effort only: once new writes carry the restored log past the cursor, the follower resumes silently and misses the events between the restore point and its cursor, so after a restore followers must be told to discard their cursors |
 
 **Migrating:** treat cursors as opaque, as before. A follower that wants to keep its place
@@ -274,6 +274,13 @@ an upgraded palace: its change-log writes leave out `seq` and SQLite assigns it,
 the old ordering race and issues legacy cursors, and it rejects `cs1:` cursors as invalid (400),
 so followers must restart from a full read or a `since` timestamp. This adds no new downgrade
 hazard beyond the provenance note below.
+
+Migration `0015_change_log_fixed_width_occurred_at` (issue #215) rewrites `change_log.occurred_at`
+into a fixed-width UTC form so that `since` filters and timestamp order are chronological; see
+[Mined Storage → Change log](Mined-Storage.md#change-log). The new form is still RFC 3339, so an
+older binary reads it. An older binary still writes the old variable-width form, and the
+migration does not run again, so rows it writes into an upgraded palace keep the old within-a-
+second comparison problem against their neighbours.
 
 ### 0.3 — drawer search `origin` spelling and provenance shape (issue #157)
 
