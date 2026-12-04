@@ -280,6 +280,20 @@ async fn wake_up_budget_measurement() {
             assert!(payload["identity"].is_string());
         }
     }
+
+    // Cost of one default call on the busy day. The counters are process-wide, so they are
+    // exact only when this test runs on its own; the timing is a debug build's.
+    crate::wake_up_budget::counters::take();
+    let started = std::time::Instant::now();
+    let payload = wake_up(&busy, modes[0].1.clone()).await;
+    let elapsed = started.elapsed();
+    let (renders, pretty_prints) = crate::wake_up_budget::counters::take();
+    println!(
+        "\nbusy day, default arguments: {} ms wall time, {renders} renders, \
+         {pretty_prints} pretty-prints, {} bytes",
+        elapsed.as_millis(),
+        pretty_len(&payload)
+    );
 }
 
 // ─── Policy tests ──────────────────────────────────────────────────────────────
@@ -544,8 +558,14 @@ async fn many_wings_keep_the_largest_thirty_and_sum_the_rest() {
 async fn oversized_mandatory_content_is_returned_whole_with_sections_at_floor() {
     let harness = test_harness().await;
     seed_busy_diary(&harness, 40, 2, 240).await;
-    seed_project_changes(&harness, "wing_budget_project", 3).await;
+    seed_project_changes(&harness, "wing_budget_project", 5).await;
     seed_project_changes(&harness, "wing_elsewhere", 2).await;
+    seed_many_wings(&harness, 14, 1).await;
+    let (_, full) = wake_up_text(
+        &harness,
+        json!({"wing": "wing_budget_project", "diary_limit": 3, "budget_bytes": 262_144}),
+    )
+    .await;
     let identity_path = harness.server.runtime.lock().await.identity_path();
     let identity = format!(
         "## L0 - IDENTITY\n{}",
@@ -565,9 +585,64 @@ async fn oversized_mandatory_content_is_returned_whole_with_sections_at_floor() 
     assert_eq!(payload["budget"]["used_bytes"], text.len());
     assert_eq!(payload["diary"]["entries"].as_array().unwrap().len(), 3, "diary floor");
     assert!(payload["latest_changes"].as_array().unwrap().is_empty());
-    assert!(payload["current_project"]["changes"].as_array().unwrap().is_empty());
-    assert_eq!(payload["current_project"]["omitted"]["count"], 3);
+    // Project floor: the 3 newest of the 5 project changes.
+    let full_project = full["current_project"]["changes"].as_array().unwrap();
+    assert_eq!(full_project.len(), 5);
+    assert_eq!(
+        payload["current_project"]["changes"].as_array().unwrap().as_slice(),
+        &full_project[2..]
+    );
+    assert_eq!(payload["current_project"]["omitted"]["count"], 2);
+    // Wings floor: the 10 largest.
+    let full_wings = full["status"]["wings"].as_object().unwrap();
+    assert!(full_wings.len() > 10, "fixture has more wings than the floor");
+    assert_eq!(payload["status"]["wings"].as_object().unwrap().len(), 10);
+    assert_eq!(payload["status"]["wings_omitted"]["count"], full_wings.len() - 10);
     assert!(payload["latest_changes_omitted"]["count"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn busy_day_keeps_the_project_and_wing_floors_and_trims_the_diary_instead() {
+    let harness = test_harness().await;
+    seed_busy_diary(&harness, 300, 5, 240).await;
+    seed_project_changes(&harness, "wing_budget_project", 6).await;
+
+    let (_, full) =
+        wake_up_text(&harness, json!({"wing": "wing_budget_project", "budget_bytes": 262_144}))
+            .await;
+    let full_project = full["current_project"]["changes"].as_array().unwrap();
+    assert_eq!(full_project.len(), 6);
+    let all_wings = full["status"]["wings"].as_object().unwrap().len();
+    assert!(all_wings <= 10);
+
+    let (text, payload) = wake_up_text(&harness, json!({"wing": "wing_budget_project"})).await;
+    assert_within_budget(&text, &payload, 16_384);
+    assert_eq!(
+        payload["current_project"]["changes"].as_array().unwrap().as_slice(),
+        &full_project[3..],
+        "exactly the 3 newest project changes"
+    );
+    assert_eq!(payload["current_project"]["omitted"]["count"], 3);
+    assert_eq!(payload["status"]["wings"].as_object().unwrap().len(), all_wings, "all wings");
+    assert!(payload["status"].get("wings_omitted").is_none());
+
+    // The diary gave way instead: fewer entries than without a project wing.
+    let (_, no_project) = wake_up_text(&harness, json!({})).await;
+    let with_floors = payload["diary"]["entries"].as_array().unwrap().len();
+    let without = no_project["diary"]["entries"].as_array().unwrap().len();
+    assert!(with_floors >= 10, "diary_limit floor: {with_floors}");
+    assert!(with_floors < without, "diary trimmed further: {with_floors} vs {without}");
+}
+
+#[tokio::test]
+async fn a_project_with_fewer_changes_than_the_floor_keeps_them_all() {
+    let harness = test_harness().await;
+    seed_busy_diary(&harness, 300, 5, 240).await;
+    seed_project_changes(&harness, "wing_budget_project", 2).await;
+
+    let (_, payload) = wake_up_text(&harness, json!({"wing": "wing_budget_project"})).await;
+    assert_eq!(payload["current_project"]["changes"].as_array().unwrap().len(), 2);
+    assert!(payload["current_project"].get("omitted").is_none());
 }
 
 #[tokio::test]
@@ -607,6 +682,9 @@ async fn omitted_changes_are_retrievable_without_gaps() {
 
     for budget in [4_096, 8_000, 14_000] {
         let (_, payload) = wake_up_text(&harness, arguments(budget)).await;
+        let project = payload["current_project"]["changes"].as_array().unwrap();
+        assert!(project.len() >= 3, "budget {budget}: project floor");
+        assert_eq!(project.as_slice(), &full_project[16 - project.len()..], "newest kept");
         for (kept, full, omitted) in [
             (&payload["latest_changes"], &full_latest, &payload["latest_changes_omitted"]),
             (
@@ -622,6 +700,7 @@ async fn omitted_changes_are_retrievable_without_gaps() {
                 continue;
             }
             assert_eq!(omitted["count"], dropped.len(), "budget {budget}");
+            assert!(omitted.get("complete").is_none(), "retrieval reaches every event");
             let retrieved = follow(&harness, omitted).await;
             let events = retrieved["events"].as_array().unwrap();
             for event in dropped {

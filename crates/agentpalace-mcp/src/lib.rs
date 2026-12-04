@@ -507,7 +507,7 @@ impl ToolName {
         match self {
             Self::WakeUp => ToolDefinition {
                 name: self.as_str(),
-                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since. BOUNDED RESPONSE: the whole response targets `budget_bytes` (default 16384, clamped to 4096..262144), measured as the UTF-8 bytes of the pretty-printed JSON text this tool returns, and reported in a top-level `budget` object (`limit_bytes`, `used_bytes`, `mandatory_bytes`, `over_budget`, and per-section `bytes`/`returned`/`omitted`). Identity, identity packet, protocol and AAAK text, and palace_id are never trimmed; if they alone exceed the budget they are returned whole with every other section at its floor and `over_budget: true`. Caps apply first: the diary keeps the newest max(diary_max, diary_limit) entries, status.wings the 30 largest wings, and terminal replication failures are grouped by remote and error (each group is its newest operation plus `count` and `newest_failed_at`, at most 5 groups); a latest change already shown under current_project is not repeated. Then whole entries are dropped, oldest first, from remote_changes, latest_changes, failure groups, status.wings, current_project.changes and finally the diary (never below the diary_limit minimum). Each section that dropped entries carries an omission object (`diary.omitted`, `current_project.omitted`, `latest_changes_omitted`, `remote_changes_omitted`, `status.wings_omitted`, `status.replication.recent_terminal_failures_omitted`) with `count` and `retrieve`: the tool and exact arguments that return what was dropped. Trimming never changes stored data. Earlier releases returned every diary entry in the window; pass larger `budget_bytes` and `diary_max` for a larger briefing.",
+                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since. BOUNDED RESPONSE: the whole response targets `budget_bytes` (default 16384, clamped to 4096..262144), measured as the UTF-8 bytes of the pretty-printed JSON text this tool returns, and reported in a top-level `budget` object (`limit_bytes`, `used_bytes`, `mandatory_bytes`, `over_budget`, and per-section `bytes`/`returned`/`omitted`). Identity, identity packet, protocol and AAAK text, and palace_id are never trimmed; if they alone exceed the budget they are returned whole with every other section at its floor and `over_budget: true`. Caps apply first: the diary keeps the newest max(diary_max, diary_limit) entries, status.wings the 30 largest wings, and terminal replication failures are grouped by remote and error (each group is its newest operation plus `count` and `newest_failed_at`, at most 5 groups); a latest change already shown under current_project is not repeated. Then whole entries are dropped, oldest first, from remote_changes, latest_changes, failure groups, status.wings, current_project.changes and finally the diary, never below the floors: the 3 newest current_project.changes, the 10 largest wings, and the diary_limit minimum. Each section that dropped entries carries an omission object (`diary.omitted`, `current_project.omitted`, `latest_changes_omitted`, `remote_changes_omitted`, `status.wings_omitted`, `status.replication.recent_terminal_failures_omitted`) with `count` and `retrieve`: the tool and exact arguments that return what was dropped (a change section's object adds `complete: false` when that call cannot reach every dropped event; page on with agentpalace_get_changes_since). Trimming never changes stored data. Earlier releases returned every diary entry in the window; pass larger `budget_bytes` and `diary_max` for a larger briefing.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -2454,7 +2454,7 @@ where
         let capped_wings = wings.split_off(wings.len().min(wake_up_budget::WINGS_CAP));
         let wings = wake_up_budget::Entries::descending(
             wings.into_iter().map(|(name, count)| json!([name, count])).collect(),
-            0,
+            wake_up_budget::WINGS_FLOOR,
         );
 
         // An event already shown under the current project is not repeated in latest changes.
@@ -2504,7 +2504,7 @@ where
             remote_names,
             remote_since: fan_since,
             remote_limit: latest_limit,
-            latest: wake_up_budget::Entries::ascending(latest_changes),
+            latest: wake_up_budget::Entries::ascending(latest_changes, 0),
             latest_repeated,
             latest_feed: None,
             failures,
@@ -2518,7 +2518,10 @@ where
                 .iter()
                 .map(|(_, count)| usize::try_from(*count).unwrap_or(usize::MAX))
                 .sum(),
-            project: wake_up_budget::Entries::ascending(project_changes),
+            project: wake_up_budget::Entries::ascending(
+                project_changes,
+                wake_up_budget::PROJECT_CHANGES_FLOOR,
+            ),
             project_wing: wing.as_ref().map(|wing| wing.as_str().to_owned()),
             project_feed: None,
             diary: wake_up_budget::Entries::descending(diary.entries, diary_floor),

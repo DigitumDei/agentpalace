@@ -606,8 +606,14 @@ reports `repeated_in_current_project`.
    entries in this section order, oldest first within each section: `remote_changes`,
    `latest_changes`, failure groups, `status.wings` (smallest first), `current_project.changes`,
    then the diary. It stops when the response fits or every section is at its floor. The
-   diary's floor is the entries the `diary_limit` minimum guarantees; every other section can
-   go to zero. If the response is still too large at the floors, `over_budget` is `true`.
+   floors keep the project context:
+   - `current_project.changes`: its 3 newest events, or all of them when there are fewer;
+   - `status.wings`: the 10 wings with the most drawers, or all of them when there are fewer;
+   - diary: the entries the `diary_limit` minimum guarantees.
+
+   Every other section can go to zero. When mandatory content alone exceeds the budget, every
+   section is returned at its floor. If the response is still too large at the floors,
+   `over_budget` is `true`.
 4. **Determinism:** the same palace state and arguments select the same entries. The default
    24-hour windows start on a whole second, and the budget measures the clock-generated
    `identity_packet.compiled_at` at its full width, so the time of the call does not move the
@@ -626,6 +632,13 @@ Every section that dropped entries carries an omission object with `count` and `
 | Remote changes | `remote_changes_omitted` (also `by_remote`) | `agentpalace_get_changes_since` with the `since` and `limit` wake-up used for its fan-out. This returns the same remote pages; keep events whose `origin` is `remote:<name>`. |
 | Wings | `status.wings_omitted` (also `drawers`) | `agentpalace_status` (lists every wing). |
 | Failure groups | `status.replication.recent_terminal_failures_omitted` (also `operations`) | `agentpalace_status` with `failure_limit` set to the number of failures wake-up grouped. |
+
+To compute a change section's `limit`, wake-up reads at most 10,000 change events after
+`since`. A quiet project wing in a busy palace can have its dropped events spread over more
+palace-wide events than that. The omission object then carries `"complete": false`
+(the member is absent otherwise), and `retrieve` returns only the first 10,000 events. Page on
+from the last event received with further `agentpalace_get_changes_since` calls until every
+dropped event is found.
 
 When federation is active, `agentpalace_get_changes_since` also merges remote events. Keep
 `origin: "local"` events for the local sections. `replication.backlog` remains the exact count
@@ -675,15 +688,24 @@ With the default budget (16384):
 
 | Fixture | Total bytes | ~tokens | Diary entries | Changes latest / project | Wings | Failure groups | Remote events |
 |---|---:|---:|---|---|---:|---:|---|
-| Quiet | 8,788 | 2,197 | 2 | 0 / 3 (3 not repeated) | 4 | 0 | – |
-| Busy day | 16,005 | 4,001 | 18 of 300 | 0 / 0 (8 omitted) | 0 (4 omitted) | 0 | – |
+| Quiet | 8,787 | 2,196 | 2 | 0 / 3 (3 not repeated) | 4 | 0 | – |
+| Busy day | 16,126 | 4,031 | 16 of 300 | 0 / 3 of 8 (floor) | 4 | 0 | – |
 | Many wings | 8,635 | 2,158 | 0 | 0 / 3 | 30 (33 summed) | 0 | – |
-| Remotes | 16,030 | 4,007 | 10 | 0 / 3 | 4 | 3 of 7 | 0 of 24 |
+| Remotes | 16,031 | 4,007 | 10 | 0 / 3 | 4 | 3 of 7 | 0 of 24 |
 
 On a quiet palace the response, including the ~715-byte `budget` object, is about half the
-default budget, so 16384 trims nothing there. With `budget_bytes: 262144, diary_max: 100`, the
-busy day returns 100 diary entries in 58,634 bytes and the remotes fixture returns all 24
-remote events and 5 failure groups in 25,150 bytes.
+default budget, so 16384 trims nothing there. On the busy day, the 3-change project floor and
+the wings floor hold, and the diary gives way, down to 16 entries. With
+`budget_bytes: 262144, diary_max: 100`, the busy day returns 100 diary entries in 58,532 bytes.
+The remotes fixture returns all 24 remote events and 5 failure groups in 25,159 bytes.
+
+Cost: one default call on the busy day rendered the response 10 times and ran 113
+pretty-prints (whole response or one section, counted together). That is one render per
+dropped entry plus a final one, and each render measures the response twice (actual, and with
+clock timestamps at full width). In an unoptimised test build the call took 662 ms, against
+958 ms before the budget, because only the capped 20 diary entries are rendered now. Renders
+are bounded by the trimmable entries above the floors: up to 25 per remote, plus 25 latest
+changes, 5 failure groups, 20 wings, 22 project changes and 100 diary entries.
 
 ## Troubleshooting
 

@@ -9,7 +9,10 @@
 //!    at most 5 groups.
 //! 2. **Budget pass**: while the pretty-printed response is larger than the budget, whole
 //!    entries are dropped, oldest first within a section, in [`Section::TRIM_ORDER`], until it
-//!    fits or every section is at its floor. Mandatory members (identity, identity packet,
+//!    fits or every section is at its floor. The floors keep the project context: the
+//!    [`PROJECT_CHANGES_FLOOR`] newest `current_project.changes`, the [`WINGS_FLOOR`] largest
+//!    wings, and the diary entries the `diary_limit` minimum guarantees; every other section
+//!    can go to zero. Mandatory members (identity, identity packet,
 //!    protocol and AAAK text, palace id, the `budget` object) live in the draft's base and are
 //!    never touched.
 //!
@@ -33,6 +36,10 @@ pub(crate) const DEFAULT_DIARY_MAX: usize = 20;
 pub(crate) const MAX_DIARY_MAX: usize = 100;
 /// `status.wings` keeps this many wings, those with the most drawers.
 pub(crate) const WINGS_CAP: usize = 30;
+/// The budget pass never trims `status.wings` below this many (the largest) wings.
+pub(crate) const WINGS_FLOOR: usize = 10;
+/// The budget pass never trims `current_project.changes` below this many (the newest) events.
+pub(crate) const PROJECT_CHANGES_FLOOR: usize = 3;
 /// At most this many replication failure groups are reported.
 pub(crate) const FAILURE_GROUPS_CAP: usize = 5;
 /// Wake-up groups this many of the most recent terminal replication failures. It is also the
@@ -93,10 +100,12 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
-    /// Entries listed oldest first (change feeds): the budget pass removes from the front.
-    pub(crate) fn ascending(items: Vec<Value>) -> Self {
+    /// Entries listed oldest first (change feeds): the budget pass removes from the front, so
+    /// the `floor` it never removes are the newest.
+    pub(crate) fn ascending(items: Vec<Value>, floor: usize) -> Self {
         let removal_order = (0..items.len()).collect();
-        Self { items, removal_order, floor: 0, trimmed: 0 }
+        let floor = floor.min(items.len());
+        Self { items, removal_order, floor, trimmed: 0 }
     }
 
     /// Entries listed most important first (diary newest first, wings by size, failure groups
@@ -271,6 +280,8 @@ impl WakeUpDraft {
 
     /// The response as currently trimmed, with its `budget` object, and its sizes.
     pub(crate) fn render(&self, mandatory_bytes: usize, over_budget: bool) -> ToolResult<Rendered> {
+        #[cfg(test)]
+        counters::bump(&counters::RENDERS);
         let mut payload = self.base.clone();
         let mut sections = Map::new();
 
@@ -315,10 +326,11 @@ impl WakeUpDraft {
         payload["latest_changes"] = Value::Array(kept_values(&self.latest));
         let bytes = pretty_len(&payload["latest_changes"])?;
         if self.latest.trimmed > 0 {
-            payload["latest_changes_omitted"] = json!({
-                "count": self.latest.trimmed,
-                "retrieve": change_retrieve(self.latest_feed.as_ref(), &self.latest.removed()),
-            });
+            payload["latest_changes_omitted"] = change_omission(
+                self.latest.trimmed,
+                self.latest_feed.as_ref(),
+                &self.latest.removed(),
+            );
         }
         let mut latest_stats = section_stats(bytes, self.latest.kept_count(), self.latest.trimmed);
         latest_stats["repeated_in_current_project"] = json!(self.latest_repeated);
@@ -380,11 +392,13 @@ impl WakeUpDraft {
         payload["current_project"]["changes"] = Value::Array(kept_values(&self.project));
         let bytes = pretty_len(&payload["current_project"]["changes"])?;
         if self.project.trimmed > 0 {
-            payload["current_project"]["omitted"] = json!({
-                "count": self.project.trimmed,
-                "filter_wing": self.project_wing,
-                "retrieve": change_retrieve(self.project_feed.as_ref(), &self.project.removed()),
-            });
+            let mut omitted = change_omission(
+                self.project.trimmed,
+                self.project_feed.as_ref(),
+                &self.project.removed(),
+            );
+            omitted["filter_wing"] = json!(self.project_wing);
+            payload["current_project"]["omitted"] = omitted;
         }
         sections.insert(
             Section::ProjectChanges.key().to_owned(),
@@ -524,12 +538,30 @@ fn feed_since(oldest: &Value) -> ToolResult<OffsetDateTime> {
     Ok(occurred - Duration::nanoseconds(1))
 }
 
-/// `agentpalace_get_changes_since` arguments that return every removed event: `since` is just
-/// before the oldest entry of the section (always the first removed), and `limit` reaches the
-/// newest removed event in the feed read with that `since`.
-fn change_retrieve(feed: Option<&ChangeFeed>, removed: &[&Value]) -> Value {
+/// The omission object of a change section: `count`, `retrieve`, and `complete: false` when
+/// following `retrieve` does not reach every removed event.
+fn change_omission(count: usize, feed: Option<&ChangeFeed>, removed: &[&Value]) -> Value {
+    let (retrieve, complete) = change_retrieve(feed, removed);
+    let mut omitted = json!({"count": count, "retrieve": retrieve});
+    if !complete {
+        omitted["complete"] = json!(false);
+    }
+    omitted
+}
+
+/// `agentpalace_get_changes_since` arguments for the removed events of a change section, and
+/// whether they return every one of them. `since` is just before the oldest entry of the
+/// section (always the first removed), and `limit` reaches the newest removed event in the feed
+/// read with that `since`.
+///
+/// The feed read stops at [`CHANGE_FEED_SCAN_LIMIT`] events. When a section's events are spread
+/// over more palace-wide events than that (a quiet project wing in a busy palace), the newest
+/// removed events lie beyond the feed. `limit` then covers the whole feed, the result is
+/// incomplete (`false`), and the caller pages on from the last event it receives with further
+/// `agentpalace_get_changes_since` calls.
+fn change_retrieve(feed: Option<&ChangeFeed>, removed: &[&Value]) -> (Value, bool) {
     let Some(feed) = feed else {
-        return Value::Null;
+        return (Value::Null, false);
     };
     let mut limit = 0;
     let mut found = 0;
@@ -539,15 +571,15 @@ fn change_retrieve(feed: Option<&ChangeFeed>, removed: &[&Value]) -> Value {
             found += 1;
         }
     }
-    if found < removed.len() {
-        // An omitted event is no longer in the feed (it cannot be deleted, so this is only a
-        // safety net): ask for everything that was read.
+    let complete = found >= removed.len();
+    if !complete {
         limit = feed.events.len().max(limit);
     }
-    json!({
+    let retrieve = json!({
         "tool": "agentpalace_get_changes_since",
         "arguments": {"since": feed.since, "limit": limit},
-    })
+    });
+    (retrieve, complete)
 }
 
 fn kept_values(entries: &Entries) -> Vec<Value> {
@@ -560,6 +592,8 @@ fn section_stats(bytes: usize, returned: usize, omitted: usize) -> Value {
 
 /// Pretty-printed length, the form the tool returns its response in.
 pub(crate) fn pretty_len(value: &Value) -> ToolResult<usize> {
+    #[cfg(test)]
+    counters::bump(&counters::PRETTY_PRINTS);
     serde_json::to_string_pretty(value)
         .map(|text| text.len())
         .map_err(|error| ToolError::Internal(McpError::Json(error)))
@@ -600,10 +634,69 @@ fn attach_budget(mut payload: Value, mut budget: Value) -> ToolResult<(Value, us
     Err(ToolError::Internal(McpError::Execution("wake-up budget size did not settle".to_owned())))
 }
 
+/// Process-wide cost counters for the measurement test. Tool calls may run on another thread,
+/// so these are global: the counts are exact only when that test runs on its own.
+#[cfg(test)]
+pub(crate) mod counters {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Calls to `WakeUpDraft::render`.
+    pub(crate) static RENDERS: AtomicUsize = AtomicUsize::new(0);
+    /// Pretty-prints of a value (whole response or a section) for measuring.
+    pub(crate) static PRETTY_PRINTS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn bump(counter: &AtomicUsize) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(renders, pretty_prints)` since the last call, resetting both.
+    pub(crate) fn take() -> (usize, usize) {
+        (RENDERS.swap(0, Ordering::Relaxed), PRETTY_PRINTS.swap(0, Ordering::Relaxed))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod unit_tests {
     use super::*;
+
+    fn event(n: usize) -> Value {
+        json!({"event_type": "drawer_added", "entity_id": format!("e{n}")})
+    }
+
+    #[test]
+    fn change_retrieve_reaches_the_newest_removed_event() {
+        let feed = ChangeFeed { since: "s".to_owned(), events: (0..6).map(event).collect() };
+        let (removed_a, removed_b) = (event(1), event(3));
+        let (retrieve, complete) = change_retrieve(Some(&feed), &[&removed_a, &removed_b]);
+        assert!(complete);
+        assert_eq!(retrieve["arguments"]["limit"], 4);
+        let omitted = change_omission(2, Some(&feed), &[&removed_a, &removed_b]);
+        assert!(omitted.get("complete").is_none());
+    }
+
+    #[test]
+    fn change_retrieve_reports_incomplete_when_the_feed_scan_stops_short() {
+        // The feed read stopped (at its scan limit) before the newest removed event.
+        let feed = ChangeFeed { since: "s".to_owned(), events: (0..4).map(event).collect() };
+        let (in_feed, beyond_feed) = (event(2), event(9));
+        let (retrieve, complete) = change_retrieve(Some(&feed), &[&in_feed, &beyond_feed]);
+        assert!(!complete);
+        assert_eq!(retrieve["arguments"]["limit"], 4, "the whole feed is requested");
+        let omitted = change_omission(2, Some(&feed), &[&in_feed, &beyond_feed]);
+        assert_eq!(omitted["complete"], false);
+    }
+
+    #[test]
+    fn ascending_entries_keep_the_newest_floor() {
+        let mut entries = Entries::ascending(vec![json!(1), json!(2), json!(3), json!(4)], 3);
+        assert!(entries.can_trim());
+        entries.trimmed += 1;
+        assert!(!entries.can_trim());
+        assert_eq!(kept_values(&entries), vec![json!(2), json!(3), json!(4)]);
+        let short = Entries::ascending(vec![json!(1), json!(2)], 3);
+        assert!(!short.can_trim(), "fewer entries than the floor are all kept");
+    }
 
     #[test]
     fn group_failures_counts_by_remote_and_error_and_keeps_newest_example() {
