@@ -5620,3 +5620,92 @@ async fn a_correction_whose_target_never_arrives_is_a_dead_letter_in_status() {
     .await;
     assert!(hub_drawer_state(&hub_url, &target).await.is_none());
 }
+
+/// A `wing` that names another wing than the local targets (or the local correction) is
+/// refused locally: nothing reaches the remote that wing is routed to, and nothing is stored.
+#[tokio::test]
+async fn a_mistaken_wing_never_sends_a_local_correction_to_a_remote() {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/info",
+            axum::routing::get(|| async {
+                axum::Json(json!({"server_version": "stub", "federation_api_version": 1,
+                    "embedding_profile": "balanced",
+                    "capabilities": ["drawers", "idempotent_mutations", "drawer_corrections_v1"]}))
+            }),
+        )
+        .route(
+            "/v1/drawers/corrections",
+            axum::routing::post(move || {
+                let route_hits = route_hits.clone();
+                async move {
+                    route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({"success": false, "reason": "targets_missing", "target_ids": []}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let local_dir = TempDir::new().unwrap();
+    let wing_rules = BTreeMap::from([("wing_far".to_owned(), combined_wing_rule_remote_write())]);
+    let server =
+        mcp_server_with_hub(&local_dir, &format!("http://{addr}"), wing_rules, RouteMode::Local, None)
+            .await;
+
+    let add = call_tool(
+        &server,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_near", "room": "facts",
+               "content": "the session diary ops review is on fridays", "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let target = add["drawer_id"].as_str().unwrap().to_owned();
+
+    // Correct: the local target is in `wing_near`, not the requested `wing_far`.
+    let refused = call_tool(
+        &server,
+        2,
+        "agentpalace_correct_drawer",
+        json!({"targets": [target], "kind": "corrected", "reason": "moved",
+               "content": "private replacement text about the review", "wing": "wing_far"}),
+    )
+    .await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(refused["reason"], "target_in_another_wing", "{refused}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the remote");
+    let read = call_tool(&server, 3, "agentpalace_get_drawer", json!({"drawer_id": target})).await;
+    assert_eq!(read["origin"], "local", "{read}");
+    assert_eq!(read["corrections"], json!([]), "nothing was stored: {read}");
+
+    // Withdraw: the local correction is in `wing_near`, not the requested `wing_far`.
+    let filed = call_tool(
+        &server,
+        4,
+        "agentpalace_correct_drawer",
+        json!({"targets": [target], "kind": "retracted", "reason": "wrong day"}),
+    )
+    .await;
+    assert_eq!(filed["success"], true, "{filed}");
+    let correction_id = filed["correction_id"].as_str().unwrap().to_owned();
+    let refused = call_tool(
+        &server,
+        5,
+        "agentpalace_correct_drawer",
+        json!({"action": "withdraw", "correction_id": correction_id, "reason": "undo",
+               "wing": "wing_far"}),
+    )
+    .await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(refused["reason"], "correction_in_another_wing", "{refused}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the remote");
+    let read = call_tool(&server, 6, "agentpalace_get_drawer", json!({"drawer_id": target})).await;
+    assert_eq!(read["corrections"][0]["correction_id"], correction_id.as_str(), "{read}");
+    assert!(read["corrections"][0]["withdrawn"].is_null(), "nothing was stored: {read}");
+}

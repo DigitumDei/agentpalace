@@ -58,7 +58,8 @@ use agentpalace_storage::{
     CorrectionRecord, CorrectionRejection, CorrectionState, DERIVED_OPERATION_ID_PREFIX,
     DrawerCorrectionStore, MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES,
     MAX_CORRECTION_TARGETS, NewCorrection, NewWithdrawal, ProposedReplacement,
-    WithdrawCorrection, derived_correction_operation_id, derived_withdrawal_operation_id,
+    TargetWing, WithdrawCorrection, correction_idempotency_scope, derived_correction_operation_id,
+    derived_withdrawal_operation_id,
 };
 use agentpalace_storage::{
     AgentLineageRecord, ChangeEvent, ChangeLogStore, CoordinationCursor, CoordinationStore,
@@ -746,7 +747,7 @@ impl ToolName {
                         "expected_heads":{"type":"object","additionalProperties":{"type":"string"},"description":"For each target that is already corrected, the correction ID you believe is its head. Omit headless targets; omitting the map means none is corrected."},
                         "correction_id":{"type":"string","description":"The correction to withdraw (action withdraw)"},
                         "added_by":{"type":"string","description":"Who is correcting (default: mcp); recorded as a caller-asserted agent on the correction and the replacement"},
-                        "wing":{"type":"string","description":"Wing of the targets (or of the correction to withdraw), used to route to a remote palace when the local palace does not hold them (optional)"},
+                        "wing":{"type":"string","description":"Wing of the targets (or of the correction to withdraw), used to route to a remote palace when the local palace does not hold them (optional). It must match the wing of every target (or the correction) the local palace holds: a mismatch is refused locally (`target_in_another_wing` or `correction_in_another_wing`) and nothing is sent to any remote."},
                         "operation_id":{"type":"string","maxLength":MAX_CORRECTION_OPERATION_ID_BYTES,"description":"Idempotency key, unique per agent (optional; derived from the request when omitted). Must not start with `derived:`."}
                     },
                     "required":["reason"]
@@ -5201,6 +5202,23 @@ where
         let requested_wing = optional_string(arguments, "wing")?
             .map(|wing| WingId::new(wing).map_err(|error| ToolError::InvalidParams(error.to_string())))
             .transpose()?;
+        // A `wing` naming another wing than a local target's is refused here, before any
+        // routing: a mistaken `wing` must never send a correction of local drawers (and its
+        // replacement text) to the remote that wing is routed to.
+        if let Some(requested) = &requested_wing {
+            let foreign = targets
+                .iter()
+                .filter_map(|id| by_id.get(id))
+                .filter(|drawer| drawer.wing != *requested)
+                .map(|drawer| TargetWing { target_id: drawer.id.clone(), wing: drawer.wing.clone() })
+                .collect::<Vec<_>>();
+            if !foreign.is_empty() {
+                return correction_rejection(
+                    CorrectionRejection::TargetInAnotherWing { targets: foreign },
+                    federated,
+                );
+            }
+        }
         // The same request, for a remote palace. Replication-only members stay unset.
         let remote_request = || agentpalace_federation::DrawerCorrectionRequest {
             action: Some("correct".to_owned()),
@@ -5229,7 +5247,20 @@ where
             // filed a correction (the target was deleted since) takes the wing and room from
             // that record, so begin_correction can replay it or report the key reused. A
             // derived ID cannot be recovered: deriving it needs the wing.
-            (None, Some(record)) => (record.wing, record.room),
+            (None, Some(record)) => {
+                // The same operation filed a correction in another wing: this is not a retry
+                // of it, and it must not be routed by the new `wing`.
+                if requested_wing.as_ref().is_some_and(|requested| *requested != record.wing) {
+                    return correction_rejection(
+                        CorrectionRejection::OperationReused {
+                            idempotency_scope: correction_idempotency_scope(&actor),
+                            operation_id: record.operation_id,
+                        },
+                        federated,
+                    );
+                }
+                (record.wing, record.room)
+            }
             (None, None) => {
                 // Not in the local palace. A wing routed to write to a remote palace (named
                 // with `wing`, or learned from the remote that holds the first target) sends
@@ -5479,7 +5510,19 @@ where
             }
             return Ok(refusal);
         };
-        let wing = requested_wing.unwrap_or_else(|| withdrawn.wing.clone());
+        // A `wing` naming another wing than the local correction's is refused here, as storage
+        // refuses it, before any routing: it must never send the withdrawal to that wing's
+        // remote.
+        if requested_wing.as_ref().is_some_and(|requested| *requested != withdrawn.wing) {
+            return correction_rejection(
+                CorrectionRejection::CorrectionInAnotherWing {
+                    correction_id,
+                    wing: withdrawn.wing.clone(),
+                },
+                federated,
+            );
+        }
+        let wing = withdrawn.wing.clone();
         let replicate_to = match self.correction_route(&wing, Some(&withdrawn.room))? {
             CorrectionRoute::Local => None,
             CorrectionRoute::Remote(remote) => {

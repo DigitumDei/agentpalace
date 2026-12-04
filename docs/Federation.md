@@ -363,7 +363,9 @@ On the MCP side, corrections follow the wing's write routing:
   remote's answer is returned, with `applied_to: "remote:<name>"`. When the local palace
   holds none of the targets and no `wing` is given, the wing is taken from the remote that
   holds the first target. A withdrawal of a correction the local palace does not hold
-  needs `wing`.
+  needs `wing`. A `wing` that differs from the wing of a target or correction the local
+  palace holds is refused locally (`target_in_another_wing` or
+  `correction_in_another_wing`), and nothing is sent to any remote.
 - **`write: both` wings** file the correction locally, then queue a `drawer_correction`
   outbox operation carrying the whole request, the local correction's ID as `record_id`
   and the pinned replacement ID, with the first target as the ordering key. Both palaces
