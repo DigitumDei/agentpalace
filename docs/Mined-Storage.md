@@ -68,6 +68,51 @@ their old implicit `rowid` as `seq`, so their order is unchanged, and both index
 federated feed pages by `seq`; `occurred_at` is when the write's request started and is
 used for display and `since` filters only. Nothing deletes from the table.
 
+### Drawer corrections
+
+Correction, supersession and retraction of authored and diary drawers (issue #156; design in
+[design/156-correction-supersession.md](design/156-correction-supersession.md)) are recorded in
+two SQLite tables created by migration `0014_drawer_corrections`. LanceDB is unchanged: a
+replacement is an ordinary drawer, and no drawer row is rewritten.
+
+| Table | Purpose |
+|---|---|
+| `drawer_corrections` | One row per correction (`action = 'correct'`, `kind` one of `superseded`, `corrected`, `retracted`) or withdrawal (`action = 'withdraw'`, `withdraws_id` names the correction). Also holds wing, room, the pinned `replacement_id` and its content hash, reason, `valid_to` (date, `superseded` only), the actor as JSON (owner, asserted agent, credential), `idempotency_scope` and `operation_id` (unique together), `request_hash`, `state` (`pending` or `committed`), `commit_seq`, the committing `ingest_run_id`, `created_at` and `recorded_at`. |
+| `drawer_correction_targets` | One row per target: `target_id`, the target body's `content_hash` pinned when the correction is begun, the `expected_head` the caller named, and `position` in the request. Indexed on `target_id`. |
+
+Partial unique indexes allow a drawer to be the replacement of at most one correction and a
+correction to have at most one committed withdrawal; CHECK constraints enforce the enums and the
+kind rules (a retraction has no replacement; only `superseded` has `valid_to`). Timestamps use
+the fixed-width nine-digit-fraction encoding, and order is always `commit_seq`, never time.
+
+**Pending, then committed.** A correction is inserted `pending`, with its targets and the
+replacement's drawer ID pinned, after the targets are checked in LanceDB (they must exist, be in
+the request's wing, and have `ingest_mode` `mcp`, `federation_write` or `diary`). The replacement
+is then written to LanceDB under its own ingest run. One SQLite transaction then re-checks heads
+and cycles against committed rows, commits the ingest run, sets `state = 'committed'`, the next
+`commit_seq` and `recorded_at`, and appends the change event. Rejected at that point, the pending
+row is deleted, then the replacement drawer, then its run is marked failed. The only update a row
+ever receives is pending to committed; triggers refuse any update or delete of a committed row.
+A withdrawal is a new row, inserted committed in one transaction with its event; it writes
+nothing to LanceDB, and the withdrawn correction's replacement stays an ordinary drawer.
+
+**Heads.** A drawer's head is the committed `correct` row naming it as a target, with no
+committed withdrawal, that has the highest `commit_seq`. Pending rows are invisible to head,
+chain, history and conflict reads; only the `(idempotency_scope, operation_id)` lookup sees them.
+Chain reads follow heads through replacements for at most 16 steps.
+
+**Reaping on open.** `reconcile` deletes pending rows whose `created_at` is older than the stale
+cutoff it uses for ingest runs (one hour). It deletes no drawer itself: an uncommitted
+correction's replacement run is still pending, because the run commits only with the correction,
+so the stale-run pruning removes that drawer as an interrupted ingest. A replacement committed by
+a later attempt under another run is a committed manifest entry and survives.
+
+**Events.** A commit appends `drawer_corrected` (`entity_id` the correction ID, `actor` the
+asserted agent) with details `wing`, `room`, `kind`, `correction_id`, `targets` and
+`replacement` (null for a retraction). A withdrawal appends `drawer_correction_withdrawn` with
+`wing`, `room`, `correction_id` (the withdrawal's ID), `withdraws`, `targets` and `replacement`.
+Both carry `<idempotency_scope>:<operation_id>` as the event's `operation_id`.
+
 ### Diary entry timespans
 
 Diary bodies live in LanceDB like other drawers; their mutable state lives in the

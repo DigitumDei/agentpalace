@@ -1,6 +1,7 @@
 //! Storage layer for AgentPalace Rust crates.
 
 mod coordination;
+mod corrections;
 mod delegation;
 mod engine;
 mod error;
@@ -22,6 +23,16 @@ pub use coordination::{
     TASK_HAS_EXPIRED, TASK_LIST_MAX_LIMIT, TASK_LIST_PAGE_BYTES, TASK_LIST_TITLE_BYTES,
     TERMINAL_TASK_CANNOT_BE_CLAIMED, Task, TaskListFilter, TaskListItem, TaskListPage, TaskResult,
     TaskState, UNSCOPED_WING,
+};
+pub use corrections::{
+    BeginCorrection, CORRECTABLE_INGEST_MODES, CompleteCorrection, CorrectionAction,
+    CorrectionActor, CorrectionChain, CorrectionChainEnd, CorrectionHead, CorrectionHistory,
+    CorrectionKind, CorrectionLink, CorrectionRecord, CorrectionRejection, CorrectionState,
+    CorrectionTarget, DrawerCorrectionStore, EVENT_DRAWER_CORRECTED,
+    EVENT_DRAWER_CORRECTION_WITHDRAWN, HeadMismatch, MAX_CORRECTION_CHAIN_STEPS,
+    MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES, MAX_CORRECTION_TARGETS,
+    NewCorrection, NewWithdrawal, NotCorrectableTarget, ProposedReplacement, TargetWing,
+    WithdrawCorrection, correction_idempotency_scope,
 };
 pub use delegation::{
     Checkpoint, CheckpointType, DelegationStore, NewCheckpoint, NewSpan, Span, SpanStatus,

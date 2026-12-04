@@ -319,6 +319,83 @@ CREATE INDEX IF NOT EXISTS idx_change_log_operation_event
 ON change_log(operation_id, event_type);
         "#,
     ),
+    (
+        // Correction, supersession and retraction of ordinary drawers (#156). See
+        // `corrections.rs` and docs/Mined-Storage.md. Additive: two new tables, no change to
+        // existing rows. A row is inserted `pending` and its only permitted update is to
+        // `committed`; committed rows are never updated or deleted (enforced by the triggers).
+        // Timestamps use the fixed-width encoding, and order is `commit_seq`, never time.
+        "0014_drawer_corrections",
+        r#"
+CREATE TABLE IF NOT EXISTS drawer_corrections (
+    correction_id            TEXT PRIMARY KEY,
+    action                   TEXT NOT NULL CHECK(action IN ('correct', 'withdraw')),
+    kind                     TEXT CHECK(kind IN ('superseded', 'corrected', 'retracted')),
+    wing                     TEXT NOT NULL,
+    room                     TEXT NOT NULL,
+    replacement_id           TEXT,
+    replacement_content_hash TEXT,
+    withdraws_id             TEXT REFERENCES drawer_corrections(correction_id),
+    reason                   TEXT NOT NULL,
+    valid_to                 TEXT,
+    actor_json               TEXT NOT NULL,
+    idempotency_scope        TEXT NOT NULL,
+    operation_id             TEXT NOT NULL,
+    request_hash             TEXT NOT NULL,
+    state                    TEXT NOT NULL CHECK(state IN ('pending', 'committed')),
+    commit_seq               INTEGER UNIQUE,
+    ingest_run_id            INTEGER,
+    created_at               TEXT NOT NULL,
+    recorded_at              TEXT,
+    UNIQUE(idempotency_scope, operation_id),
+    CHECK(
+        (action = 'correct' AND kind IS NOT NULL AND withdraws_id IS NULL)
+        OR (action = 'withdraw' AND kind IS NULL AND withdraws_id IS NOT NULL
+            AND replacement_id IS NULL AND valid_to IS NULL AND state = 'committed')
+    ),
+    CHECK((replacement_id IS NULL) = (replacement_content_hash IS NULL)),
+    CHECK(kind IS NULL OR (kind = 'retracted') = (replacement_id IS NULL)),
+    CHECK(valid_to IS NULL OR kind = 'superseded'),
+    CHECK((state = 'committed') = (commit_seq IS NOT NULL AND recorded_at IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_drawer_corrections_replacement
+ON drawer_corrections(replacement_id) WHERE replacement_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_drawer_corrections_one_withdrawal
+ON drawer_corrections(withdraws_id) WHERE withdraws_id IS NOT NULL AND state = 'committed';
+
+CREATE INDEX IF NOT EXISTS idx_drawer_corrections_state_created
+ON drawer_corrections(state, created_at);
+
+CREATE TABLE IF NOT EXISTS drawer_correction_targets (
+    correction_id TEXT NOT NULL REFERENCES drawer_corrections(correction_id) ON DELETE CASCADE,
+    target_id     TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    expected_head TEXT,
+    position      INTEGER NOT NULL,
+    PRIMARY KEY (correction_id, target_id),
+    UNIQUE (correction_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_drawer_correction_targets_target
+ON drawer_correction_targets(target_id);
+
+CREATE TRIGGER IF NOT EXISTS drawer_corrections_committed_immutable
+BEFORE UPDATE ON drawer_corrections
+WHEN OLD.state = 'committed'
+BEGIN
+    SELECT RAISE(ABORT, 'committed drawer corrections are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS drawer_corrections_committed_undeletable
+BEFORE DELETE ON drawer_corrections
+WHEN OLD.state = 'committed'
+BEGIN
+    SELECT RAISE(ABORT, 'committed drawer corrections are never deleted');
+END;
+        "#,
+    ),
 ];
 
 pub trait IngestManifestStore {
@@ -646,6 +723,7 @@ impl SqliteOperationalStore {
             "0011_provenance_columns",
             "0012_diary_summary_last_updated_at",
             "0013_change_log_commit_sequence",
+            "0014_drawer_corrections",
         ]
     }
 
@@ -707,7 +785,7 @@ impl SqliteOperationalStore {
         Ok(())
     }
 
-    fn open_connection(&self) -> Result<Connection> {
+    pub(crate) fn open_connection(&self) -> Result<Connection> {
         let connection = Connection::open(&self.path)?;
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -1033,42 +1111,15 @@ impl IngestManifestStore for SqliteOperationalStore {
     ) -> Result<()> {
         let mut connection = self.open_connection()?;
         let transaction = connection.transaction()?;
-        let timestamp = encode_time(committed_at);
-
-        transaction.execute(
-            "UPDATE ingest_manifests SET status = ?2 WHERE run_id = ?1",
-            params![run_id, IngestRunStatus::Committed.as_str()],
+        mark_run_committed_in(
+            &transaction,
+            run_id,
+            source_key,
+            source_file,
+            content_hash,
+            drawer_count,
+            committed_at,
         )?;
-        transaction.execute(
-            "UPDATE ingest_runs SET status = ?2, updated_at = ?3, failed_reason = NULL WHERE id = ?1",
-            params![run_id, IngestRunStatus::Committed.as_str(), timestamp],
-        )?;
-
-        let ingest_kind: String = transaction.query_row(
-            "SELECT ingest_kind FROM ingest_runs WHERE id = ?1",
-            [run_id],
-            |row| row.get(0),
-        )?;
-
-        transaction.execute(
-            "INSERT INTO ingest_files (source_key, source_file, content_hash, last_ingested_at, ingest_kind, drawer_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(source_key) DO UPDATE SET
-                 source_file = excluded.source_file,
-                 content_hash = excluded.content_hash,
-                 last_ingested_at = excluded.last_ingested_at,
-                 ingest_kind = excluded.ingest_kind,
-                 drawer_count = excluded.drawer_count",
-            params![
-                source_key,
-                source_file,
-                content_hash,
-                timestamp,
-                ingest_kind,
-                drawer_count as i64
-            ],
-        )?;
-
         transaction.commit()?;
         Ok(())
     }
@@ -2465,8 +2516,19 @@ fn append_event_inner(
     event: &ChangeEvent,
     operation_id: Option<&str>,
 ) -> Result<()> {
-    let change_id = change_id_for_event(event, operation_id);
     let connection = store.open_connection()?;
+    append_event_in(&connection, event, operation_id)
+}
+
+/// Append a change event on the caller's connection or transaction, so the event commits (or
+/// rolls back) with the caller's other writes. `INSERT OR IGNORE` on the change ID, as in
+/// [`ChangeLogStore::append_event`].
+pub(crate) fn append_event_in(
+    connection: &Connection,
+    event: &ChangeEvent,
+    operation_id: Option<&str>,
+) -> Result<()> {
+    let change_id = change_id_for_event(event, operation_id);
     connection.execute(
         "INSERT OR IGNORE INTO change_log
              (change_id, event_type, occurred_at, entity_id, actor, details_json, operation_id)
@@ -2657,6 +2719,57 @@ impl MaintenanceLeaseStore for SqliteOperationalStore {
     }
 }
 
+/// Mark an ingest run committed inside the caller's transaction: its manifests and run row
+/// become `committed` and the source key's `ingest_files` row is upserted. The caller commits.
+/// Used by [`IngestManifestStore::mark_run_committed`] and by the drawer-correction commit, which
+/// must commit the run together with its correction record and change event.
+pub(crate) fn mark_run_committed_in(
+    transaction: &Connection,
+    run_id: i64,
+    source_key: &str,
+    source_file: &str,
+    content_hash: &str,
+    drawer_count: usize,
+    committed_at: OffsetDateTime,
+) -> Result<()> {
+    let timestamp = encode_time(committed_at);
+
+    transaction.execute(
+        "UPDATE ingest_manifests SET status = ?2 WHERE run_id = ?1",
+        params![run_id, IngestRunStatus::Committed.as_str()],
+    )?;
+    transaction.execute(
+        "UPDATE ingest_runs SET status = ?2, updated_at = ?3, failed_reason = NULL WHERE id = ?1",
+        params![run_id, IngestRunStatus::Committed.as_str(), timestamp],
+    )?;
+
+    let ingest_kind: String = transaction.query_row(
+        "SELECT ingest_kind FROM ingest_runs WHERE id = ?1",
+        [run_id],
+        |row| row.get(0),
+    )?;
+
+    transaction.execute(
+        "INSERT INTO ingest_files (source_key, source_file, content_hash, last_ingested_at, ingest_kind, drawer_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(source_key) DO UPDATE SET
+             source_file = excluded.source_file,
+             content_hash = excluded.content_hash,
+             last_ingested_at = excluded.last_ingested_at,
+             ingest_kind = excluded.ingest_kind,
+             drawer_count = excluded.drawer_count",
+        params![
+            source_key,
+            source_file,
+            content_hash,
+            timestamp,
+            ingest_kind,
+            drawer_count as i64
+        ],
+    )?;
+    Ok(())
+}
+
 fn parse_status(raw: String) -> rusqlite::Result<IngestRunStatus> {
     match raw.as_str() {
         "pending" => Ok(IngestRunStatus::Pending),
@@ -2784,7 +2897,7 @@ fn encode_time(value: OffsetDateTime) -> String {
 
 /// Encode lease timestamps with a fixed-width fractional component so SQLite's
 /// text comparison preserves their chronological order.
-fn encode_lease_time(value: OffsetDateTime) -> String {
+pub(crate) fn encode_lease_time(value: OffsetDateTime) -> String {
     value
         .format(&time::macros::format_description!(
             "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
@@ -2792,12 +2905,12 @@ fn encode_lease_time(value: OffsetDateTime) -> String {
         .unwrap_or_else(|_| encode_time(value))
 }
 
-fn decode_time(raw: String) -> Result<OffsetDateTime> {
+pub(crate) fn decode_time(raw: String) -> Result<OffsetDateTime> {
     OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
         .map_err(|err| StorageError::Invariant(err.to_string()))
 }
 
-fn encode_date(value: Date) -> String {
+pub(crate) fn encode_date(value: Date) -> String {
     value
         .format(&time::macros::format_description!("[year]-[month]-[day]"))
         .unwrap_or_else(|_| value.to_string())
@@ -2807,7 +2920,7 @@ fn encode_optional_date(value: Option<Date>) -> Option<String> {
     value.map(encode_date)
 }
 
-fn decode_optional_date(raw: Option<String>) -> rusqlite::Result<Option<Date>> {
+pub(crate) fn decode_optional_date(raw: Option<String>) -> rusqlite::Result<Option<Date>> {
     raw.map(|value| {
         Date::parse(&value, &time::macros::format_description!("[year]-[month]-[day]")).map_err(
             |err| {
@@ -4859,5 +4972,55 @@ INSERT INTO diary_summaries (entry_id, summary) VALUES ('diary/long', 'x' || 'y'
             store.try_claim_lease("contender", Duration::minutes(5)).unwrap(),
             "should claim lease after blocker releases"
         );
+    }
+
+    #[test]
+    fn migration_names_match_the_migration_list() {
+        let names = MIGRATIONS.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(SqliteOperationalStore::migration_names(), names.as_slice());
+    }
+
+    /// 0014 is additive: a palace already at 0013 gains both correction tables, its indexes
+    /// and triggers, and keeps its existing rows.
+    #[test]
+    fn drawer_corrections_migration_applies_to_a_palace_at_0013() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        let pre = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0014_drawer_corrections")
+            .unwrap();
+        store.ensure_schema_with_migrations(&MIGRATIONS[..pre]).unwrap();
+        store.append_event(&change_event("before", datetime!(2026-12-01 09:00:00 UTC))).unwrap();
+
+        store.ensure_schema().unwrap();
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        for (kind, name) in [
+            ("table", "drawer_corrections"),
+            ("table", "drawer_correction_targets"),
+            ("index", "idx_drawer_corrections_replacement"),
+            ("index", "idx_drawer_corrections_one_withdrawal"),
+            ("index", "idx_drawer_correction_targets_target"),
+            ("trigger", "drawer_corrections_committed_immutable"),
+            ("trigger", "drawer_corrections_committed_undeletable"),
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+                    [kind, name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{kind} {name} must exist after 0014");
+        }
+        let recorded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM migrations WHERE version = '0014_drawer_corrections'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, 1);
+        assert_eq!(store.get_recent_changes(10).unwrap().len(), 1);
     }
 }

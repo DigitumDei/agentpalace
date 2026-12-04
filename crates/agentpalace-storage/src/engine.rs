@@ -16,6 +16,7 @@ use crate::maintenance::{
     MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceRunSummary,
     MaintenanceSettings, MaintenanceSkipReason, MaintenanceTier, MaintenanceTierResult,
 };
+use crate::corrections::DrawerCorrectionStore;
 use crate::receipt::MutationReceiptStore;
 use crate::sqlite::{
     DiaryStore, IngestManifestStore, MaintenanceLeaseStore, SqliteOperationalStore,
@@ -345,6 +346,17 @@ impl StorageEngine {
 
     pub async fn reconcile(&self) -> Result<()> {
         let stale_cutoff = OffsetDateTime::now_utc() - self.stale_after;
+
+        // Drawer corrections begun before the cutoff and never committed are deleted. Their
+        // replacement drawers are not touched here: an uncommitted correction's replacement
+        // run is still pending (the run commits only together with the correction), so the
+        // stale-run pruning below removes the drawer by the rule for interrupted ingests, and
+        // a replacement committed under another run is in `committed_drawer_ids` and survives.
+        let reaped = self.operational_store.reap_stale_pending_corrections(stale_cutoff)?;
+        if reaped > 0 {
+            warn!(count = reaped, "deleted stale pending drawer corrections");
+        }
+
         let stale_runs = self.operational_store.stale_pending_runs(stale_cutoff)?;
 
         // Also collect stale failed diary runs to clean up orphaned summaries
