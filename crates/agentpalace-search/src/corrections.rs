@@ -477,6 +477,9 @@ where
                 let record = group.target.as_ref().and_then(|id| stored.get(id)).ok_or_else(|| {
                     StorageError::Invariant("a current account was not loaded".into())
                 })?;
+                // A current account is a replacement or a correction target, and both are
+                // authored or diary drawers (mined targets are refused), so its stored body is
+                // its text: no locator to resolve, never stale.
                 (search_result_from_record(record, best_replaced_score, false), true, None, None)
             }
         };
