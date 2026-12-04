@@ -857,3 +857,78 @@ async fn wake_up_shows_correction_and_withdrawal_events() {
         "{events:?}"
     );
 }
+
+#[tokio::test]
+async fn get_drawer_resolves_a_locator_backed_mined_drawer_and_reports_stale() {
+    let h = test_harness().await;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("notes.md");
+    let body = b"Mined note: the pump runs at dawn. Other text follows.";
+    std::fs::write(&path, body).unwrap();
+    let mut record = authored("wing_mined/pump/0001", "wing_mined", "pump", "");
+    record.source_file = "notes.md".to_owned();
+    record.ingest_mode = "projects".to_owned();
+    record.content_hash = hash_text("Mined note: the pump runs at dawn.");
+    record.locator = Some(agentpalace_core::SourceLocator {
+        byte_start: 0,
+        byte_end: 34,
+        line_start: 1,
+        line_end: 1,
+        file_hash: agentpalace_core::hash_bytes(body),
+        resolve_root: dir.path().to_string_lossy().into_owned(),
+        commit_hash: None,
+    });
+    {
+        let runtime = h.server.runtime.lock().await;
+        runtime
+            .storage
+            .drawer_store()
+            .put_drawers(&[record], DuplicateStrategy::Error)
+            .await
+            .unwrap();
+    }
+
+    let read = get_drawer(&h, "wing_mined/pump/0001").await;
+    assert_eq!(read["found"], true, "{read}");
+    assert_eq!(read["drawer"]["text"], "Mined note: the pump runs at dawn.");
+    assert!(read["drawer"].get("stale").is_none(), "{read}");
+    assert_eq!(read["drawer"]["provenance"]["source"]["stale"], false);
+
+    // The file changed since mining: the snippet is not served from the new bytes.
+    std::fs::write(&path, b"Rewritten: the pump was removed.").unwrap();
+    let read = get_drawer(&h, "wing_mined/pump/0001").await;
+    assert_eq!(read["drawer"]["stale"], true, "{read}");
+    assert_eq!(read["drawer"]["provenance"]["source"]["stale"], true);
+    assert!(read["drawer"]["text"].as_str().unwrap().starts_with("[stale]"), "{read}");
+}
+
+#[tokio::test]
+async fn an_explicit_operation_id_replays_after_the_first_target_was_deleted() {
+    let h = test_harness().await;
+    let a = add(&h, "wing_gone", "notes", "Gone note: the hut has a red door.").await;
+    let request = json!({"targets": [a], "kind": "corrected", "reason": "repainted",
+                         "content": "Gone note: the hut has a green door.", "operation_id": "op-gone"});
+    let first = correct(&h, request.clone()).await;
+    assert_eq!(first["success"], true, "{first}");
+    let deleted = call(&h, "agentpalace_delete_drawer", json!({"drawer_id": a})).await;
+    assert_eq!(deleted["success"], true, "{deleted}");
+
+    let replay = correct(&h, request.clone()).await;
+    assert_eq!(replay["success"], true, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["correction_id"], first["correction_id"]);
+    assert_eq!(replay["replacement_drawer_id"], first["replacement_drawer_id"]);
+
+    let mut changed = request.clone();
+    changed["content"] = json!("Gone note: the hut has a blue door.");
+    let reused = correct(&h, changed).await;
+    assert_eq!(reused["success"], false, "{reused}");
+    assert_eq!(reused["reason"], "operation_reused");
+
+    // Without an operation_id there is nothing to recover, so the target is reported missing.
+    let mut derived = request;
+    derived.as_object_mut().unwrap().remove("operation_id");
+    let missing = correct(&h, derived).await;
+    assert_eq!(missing["reason"], "targets_missing", "{missing}");
+    assert_eq!(missing["target_ids"], json!([a]));
+}

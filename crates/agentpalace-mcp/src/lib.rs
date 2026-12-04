@@ -25,7 +25,7 @@ use agentpalace_config::{
 use agentpalace_core::{
     AgentAttribution, DIARY_HALL, DIARY_ROOM, DIARY_SUMMARY_MAX_CHARS, DIARY_TOPIC_PREFIX,
     DrawerId, DrawerRecord, EmbeddingProfile, Freshness, OwnerIdentity, PersistedProvenance,
-    RecordProvenance, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery, WingId,
+    RecordProvenance, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery, WingId, resolve_records,
 };
 use agentpalace_core::near_duplicate::{DuplicateCandidate, IncomingDrawer, classify_duplicate};
 use agentpalace_embeddings::{
@@ -732,7 +732,7 @@ impl ToolName {
             },
             Self::CorrectDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Local palace only in this release: a wing routed to write to a remote palace (`remote` or `write: both`) is refused and nothing is stored.",
+                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. Only an explicit `operation_id` replays after the first target was deleted (a derived one needs the target's wing). `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Local palace only in this release: a wing routed to write to a remote palace (`remote` or `write: both`) is refused and nothing is stored.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -752,7 +752,7 @@ impl ToolName {
             },
             Self::GetDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Read one drawer by exact ID, read-only. Returns the drawer (text, wing, room, provenance) with its correction history: every committed correction naming it (each with its withdrawal, if any), the correction that introduced it when it is a replacement, its current head (`head_correction_id`), the chain from it through replacements, and `target_changed: true` when its body changed after its head pinned it (the correction then no longer applies to it in search). Corrected and retracted drawers stay readable here. A missing ID returns `found: false`. Reads the local palace only in this release.",
+                description: "Read one drawer by exact ID, read-only. Returns the drawer (text, wing, room, provenance) with its correction history: every committed correction naming it (each with its withdrawal, if any), the correction that introduced it when it is a replacement, its current head (`head_correction_id`), the chain from it through replacements, and `target_changed: true` when its body changed after its head pinned it (the correction then no longer applies to it in search). Corrected and retracted drawers stay readable here. A locator-backed mined drawer's `text` is resolved from its source file as in search, and `stale: true` (also in its provenance) means the file changed since mining. A missing ID returns `found: false`. Reads the local palace only in this release.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -5094,18 +5094,36 @@ where
             .map_tool()?;
         let by_id = found.iter().map(|drawer| (drawer.id.clone(), drawer)).collect::<HashMap<_, _>>();
         let federated = self.federation.is_some();
-        let Some(first) = targets.first().and_then(|id| by_id.get(id)) else {
-            let missing = targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect();
-            return correction_rejection(
-                CorrectionRejection::TargetsMissing { target_ids: missing },
-                federated,
-            );
+        let (wing, room) = match targets.first().and_then(|id| by_id.get(id)) {
+            Some(first) => (first.wing.clone(), first.room.clone()),
+            None => {
+                // The first target is gone. A retry under an explicit operation_id that already
+                // filed a correction (the target was deleted since) takes the wing and room from
+                // that record, so begin_correction can replay it or report the key reused. A
+                // derived ID cannot be recovered: deriving it needs the wing.
+                let earlier = match &requested_operation_id {
+                    Some(operation_id) => {
+                        self.storage.correction_by_operation(&actor, operation_id).map_tool()?
+                    }
+                    None => None,
+                };
+                match earlier {
+                    Some(record) => (record.wing, record.room),
+                    None => {
+                        let missing =
+                            targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect();
+                        return correction_rejection(
+                            CorrectionRejection::TargetsMissing { target_ids: missing },
+                            federated,
+                        );
+                    }
+                }
+            }
         };
-        let wing = first.wing.clone();
-        let room = first.room.clone();
         let places = found
             .iter()
             .map(|drawer| (drawer.wing.clone(), drawer.room.clone()))
+            .chain(std::iter::once((wing.clone(), room.clone())))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -5255,7 +5273,7 @@ where
     /// `agentpalace_get_drawer` (issue #156): one local drawer by ID with its correction history.
     async fn tool_get_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
         let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
-        let Some(record) = self
+        let Some(mut record) = self
             .storage
             .drawer_store()
             .list_drawers(&DrawerFilter {
@@ -5270,6 +5288,9 @@ where
         else {
             return Ok(json!({"found": false, "drawer_id": drawer_id.as_str()}));
         };
+        // A locator-backed mined row stores no body: resolve its snippet from the source file
+        // as search does. `content_hash` stays the stored one, which corrections pin.
+        let stale = resolve_records(std::slice::from_mut(&mut record)).first().copied().unwrap_or(false);
         let store = self.storage.operational_store();
         let history = store.correction_history(&drawer_id).map_tool()?;
         let chain = store.correction_chains(std::slice::from_ref(&drawer_id)).map_tool()?.remove(&drawer_id);
@@ -5333,9 +5354,9 @@ where
             json!({"links": links, "end": end})
         });
 
-        let mut provenance = RecordProvenance::for_local_record(&record, false);
+        let mut provenance = RecordProvenance::for_local_record(&record, stale);
         provenance.apply_local_palace_id(self.storage.palace_id());
-        let drawer = json!({
+        let mut drawer = json!({
             "drawer_id": record.id.as_str(),
             "wing": record.wing.as_str(),
             "room": record.room.as_str(),
@@ -5348,6 +5369,10 @@ where
             "added_by": record.added_by,
             "provenance": provenance.to_value(),
         });
+        if stale {
+            // As on search results: the mined source changed since mining.
+            drawer["stale"] = json!(true);
+        }
         let own = Some((&record.id, record.content_hash.as_str()));
         Ok(json!({
             "found": true,
