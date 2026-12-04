@@ -1023,6 +1023,12 @@ Through the MCP server, federated wings fan out across reads:
   carries `origin: "remote:<name>"`), with unreachable remotes shown as
   `{ "unreachable": true, "error": "..." }` and a `next_cursor` and
   `resume_cursor` per remote (the remote's own `GET /v1/changes` fields).
+  Remote events are the first section the wake-up budget trims (issue #146): dropped
+  events are counted in a top-level `remote_changes_omitted` object whose `retrieve`
+  is the `agentpalace_get_changes_since` call (`since` and `limit` as wake-up used
+  them) that returns the same remote pages; keep its events whose `origin` is
+  `remote:<name>`. See
+  [Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
 - **`agentpalace_move_drawer` is local-only** — a move whose source or destination wing
   is routed to write remotely (`remote` or `write: both`) is refused as an invalid argument and
   stores nothing; there is no REST route for moves and no replication of them. A drawer held

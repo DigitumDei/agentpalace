@@ -5,6 +5,7 @@ mod federation;
 mod maintenance;
 mod metrics;
 mod replication;
+mod wake_up_budget;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -195,6 +196,9 @@ const DUPLICATE_SEARCH_LIMIT: usize = 5;
 // are interleaved across wings, but stops collecting as soon as the limit is met.
 const WAKE_UP_PROJECT_SEARCH_MULTIPLIER: usize = 20;
 const WAKE_UP_PROJECT_MIN_SEARCH_LIMIT: usize = 50;
+/// Default `failure_limit` for `agentpalace_status`: how many of the newest terminal
+/// replication failures `replication.recent_terminal_failures` lists.
+const STATUS_DEFAULT_FAILURE_LIMIT: usize = 10;
 /// Lease granted when `agentpalace_mcp_tasks_update` has to bridge a `Pending` task into
 /// `Running` on the caller's behalf, in seconds. The MCP Tasks extension has no lease concept,
 /// so a caller that never passes `lease_seconds` still needs one; the caller can renew it with
@@ -530,7 +534,7 @@ impl ToolName {
         match self {
             Self::WakeUp => ToolDefinition {
                 name: self.as_str(),
-                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since.",
+                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since. BOUNDED RESPONSE: the whole response targets `budget_bytes` (default 16384, clamped to 4096..262144), measured as the UTF-8 bytes of the pretty-printed JSON text this tool returns, and reported in a top-level `budget` object (`limit_bytes`, `used_bytes`, `mandatory_bytes`, `over_budget`, and per-section `bytes`/`returned`/`omitted`). Identity, identity packet, protocol and AAAK text, and palace_id are never trimmed; if they alone exceed the budget they are returned whole with every other section at its floor and `over_budget: true`. Caps apply first: the diary keeps the newest max(diary_max, diary_limit) entries, status.wings the 30 largest wings, and terminal replication failures are grouped by remote and error (each group is its newest operation plus `count` and `newest_failed_at`, at most 5 groups); a latest change already shown under current_project is not repeated. Then whole entries are dropped, oldest first, from remote_changes, latest_changes, failure groups, status.wings, current_project.changes and finally the diary, never below the floors: the 3 newest current_project.changes, the 10 largest wings, and the diary_limit minimum. Each section that dropped entries carries an omission object (`diary.omitted`, `current_project.omitted`, `latest_changes_omitted`, `remote_changes_omitted`, `status.wings_omitted`, `status.replication.recent_terminal_failures_omitted`) with `count` and `retrieve`: the tool and exact arguments that return what was dropped (a change section's object adds `complete: false` when that call cannot reach every dropped event; page on with agentpalace_get_changes_since). Trimming never changes stored data. Earlier releases returned every diary entry in the window; pass larger `budget_bytes` and `diary_max` for a larger briefing.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -541,8 +545,10 @@ impl ToolName {
                         "include_candidates":{"type":"boolean","description":"Include unreviewed self-observation candidates in a separate section (default false)"},
                         "latest_limit":{"type":"integer","description":"Max recent changes across the whole palace (default 8)"},
                         "project_limit":{"type":"integer","description":"Max recent changes for the current project wing (default 8)"},
-                        "diary_limit":{"type":"integer","description":"Minimum recent diary entries across all agents (default 10; wake-up also includes every entry since diary_since)"},
-                        "diary_since":{"type":"string","description":"Return wake-up diary entries filed at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"}
+                        "diary_limit":{"type":"integer","description":"Minimum recent diary entries across all agents (default 10, at most 25); the window is every entry since diary_since plus older ones up to this minimum, capped by diary_max and the budget but never below this minimum"},
+                        "diary_since":{"type":"string","description":"Return wake-up diary entries filed at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"},
+                        "diary_max":{"type":"integer","description":"Most diary entries returned (default 20, clamped to 1..100); the effective cap is max(diary_max, diary_limit)"},
+                        "budget_bytes":{"type":"integer","description":"Target size of the whole response in bytes of the returned JSON text (default 16384, clamped to 4096..262144)"}
                     }
                 }),
             },
@@ -558,8 +564,13 @@ impl ToolName {
             },
             Self::Status => ToolDefinition {
                 name: self.as_str(),
-                description: "Palace overview — total drawers, wing and room counts. When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
-                input_schema: json!({"type":"object","properties":{}}),
+                description: "Palace overview — total drawers, wing and room counts, and replication state (`replication.recent_terminal_failures` lists the newest `failure_limit` terminal failures). When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "failure_limit":{"type":"integer","description":"Newest terminal replication failures to list in replication.recent_terminal_failures (default 10, clamped to 1..100)"}
+                    }
+                }),
             },
             Self::ListWings => ToolDefinition {
                 name: self.as_str(),
@@ -820,6 +831,7 @@ impl ToolName {
                         "topic":{"type":"string","description":"Filter by topic tag (optional, default: all topics)"},
                         "entry_id":{"type":"string","description":"Retrieve the complete entry for this wake-up entry identifier"},
                         "since":{"type":"string","description":"Return entries last written (filed or updated) at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"},
+                        "until":{"type":"string","description":"Return entries last written (filed or updated) at or before this RFC 3339 timestamp (optional, default: no upper bound)"},
                         "last_n":{"type":"integer","description":"Number of recent entries to read (default: 10)"}
                     }
                 }),
@@ -1754,7 +1766,7 @@ where
                 ToolName::ListWings => runtime.tool_list_wings().await,
                 ToolName::ListRooms => runtime.tool_list_rooms(&arguments).await,
                 ToolName::GetTaxonomy => runtime.tool_get_taxonomy().await,
-                ToolName::Status => runtime.tool_status().await,
+                ToolName::Status => runtime.tool_status(&arguments).await,
                 ToolName::CheckDuplicate => runtime.tool_check_duplicate(&arguments).await,
                 ToolName::AddDrawer => runtime.tool_add_drawer(&arguments).await,
                 ToolName::DeleteDrawer => runtime.tool_delete_drawer(&arguments).await,
@@ -2444,12 +2456,21 @@ where
             .as_deref()
             .map(parse_since_timestamp)
             .transpose()?
-            .unwrap_or_else(|| OffsetDateTime::now_utc() - Duration::days(1));
+            .unwrap_or_else(wake_up_window_start);
+        let budget_bytes = optional_usize(arguments, "budget_bytes")?
+            .unwrap_or(wake_up_budget::DEFAULT_BUDGET_BYTES)
+            .clamp(wake_up_budget::MIN_BUDGET_BYTES, wake_up_budget::MAX_BUDGET_BYTES);
+        let diary_max = optional_usize(arguments, "diary_max")?
+            .unwrap_or(wake_up_budget::DEFAULT_DIARY_MAX)
+            .clamp(1, wake_up_budget::MAX_DIARY_MAX);
+        // `diary_limit` stays a minimum: the cap never goes below it.
+        let diary_cap = diary_max.max(diary_limit);
 
         let identity = self.read_identity_text()?;
         let identity_packet =
             self.compile_identity_packet(arguments, &identity, Some("$.identity"))?;
-        let status = self.status_payload(false).await?;
+        let mut status =
+            self.status_payload(false, wake_up_budget::FAILURE_SCAN_LIMIT).await?;
         let latest_events = self
             .storage
             .operational_store()
@@ -2481,42 +2502,171 @@ where
         } else {
             Vec::new()
         };
-        let diary =
-            self.wake_up_diary_payload(agent_name.as_deref(), diary_since, diary_limit).await?;
+        let diary = self
+            .wake_up_diary_payload(agent_name.as_deref(), diary_since, diary_limit, diary_cap)
+            .await?;
 
-        let mut payload = json!({
+        // Section caps. The trimmable lists move out of the base response; the budget pass
+        // puts back what fits.
+        let failures = status["replication"]["recent_terminal_failures"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let failures_scanned = failures.len();
+        let mut groups = wake_up_budget::group_failures(&failures);
+        let capped_groups =
+            groups.split_off(groups.len().min(wake_up_budget::FAILURE_GROUPS_CAP));
+        let failure_operations = groups.iter().map(|(_, operations)| *operations).collect();
+        let failures = wake_up_budget::Entries::descending(
+            groups.into_iter().map(|(group, _)| group).collect(),
+            0,
+        );
+
+        let mut wings = status["wings"]
+            .as_object_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, count)| (name, count.as_u64().unwrap_or(0)))
+            .collect::<Vec<_>>();
+        wings.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let capped_wings = wings.split_off(wings.len().min(wake_up_budget::WINGS_CAP));
+        let wings = wake_up_budget::Entries::descending(
+            wings.into_iter().map(|(name, count)| json!([name, count])).collect(),
+            wake_up_budget::WINGS_FLOOR,
+        );
+
+        // An event already shown under the current project is not repeated in latest changes.
+        let latest_count = latest_changes.len();
+        let latest_changes = latest_changes
+            .into_iter()
+            .filter(|event| !project_changes.contains(event))
+            .collect::<Vec<_>>();
+        let latest_repeated = latest_count - latest_changes.len();
+
+        let mut base = json!({
             "identity_path": self.identity_path(),
             "identity": identity,
             "identity_packet": identity_packet,
             "status": status,
-            "latest_changes": latest_changes,
+            "latest_changes": [],
             "current_project": {
                 "wing": wing.as_ref().map(|wing| wing.as_str()).unwrap_or("unspecified"),
-                "changes": project_changes,
+                "changes": [],
                 "message": if wing.is_some() {
                     Value::Null
                 } else {
                     json!("Pass `wing` to include current project history.")
                 },
             },
-            "diary": diary,
+            "diary": diary.header,
         });
 
-        if let Some(router) = &self.federation {
-            if router.has_remotes() {
-                let fan_since = format_rfc3339(OffsetDateTime::now_utc() - Duration::days(1))?;
-                let cursors = BTreeMap::new();
-                let remote_changes =
-                    router.changes_fanout(Some(fan_since), Some(latest_limit), &cursors).await;
-                payload["remote_changes"] = json!(remote_changes);
-            }
+        let fan_since = format_rfc3339(wake_up_window_start())?;
+        let mut remote_names = Vec::new();
+        let mut remote = wake_up_budget::Entries::default();
+        if let Some(router) = self.federation.as_ref().filter(|router| router.has_remotes()) {
+            let cursors = BTreeMap::new();
+            let remote_changes = router
+                .changes_fanout(Some(fan_since.clone()), Some(latest_limit), &cursors)
+                .await;
+            let mut remote_changes = json!(remote_changes);
+            (remote_names, remote) = wake_up_budget::flatten_remote_events(&mut remote_changes);
+            base["remote_changes"] = remote_changes;
         }
 
-        Ok(payload)
+        let diary_floor = diary_limit.min(diary.entries.len());
+        let mut draft = wake_up_budget::WakeUpDraft {
+            base,
+            limit_bytes: budget_bytes,
+            remote,
+            remote_names,
+            remote_since: fan_since,
+            remote_limit: latest_limit,
+            latest: wake_up_budget::Entries::ascending(latest_changes, 0),
+            latest_repeated,
+            latest_feed: None,
+            failures,
+            failure_operations,
+            failure_cap_groups: capped_groups.len(),
+            failure_cap_operations: capped_groups.iter().map(|(_, operations)| operations).sum(),
+            failures_scanned,
+            wings,
+            wings_cap_count: capped_wings.len(),
+            wings_cap_drawers: capped_wings
+                .iter()
+                .map(|(_, count)| usize::try_from(*count).unwrap_or(usize::MAX))
+                .sum(),
+            project: wake_up_budget::Entries::ascending(
+                project_changes,
+                wake_up_budget::PROJECT_CHANGES_FLOOR,
+            ),
+            project_wing: wing.as_ref().map(|wing| wing.as_str().to_owned()),
+            project_feed: None,
+            diary: wake_up_budget::Entries::descending(diary.entries, diary_floor),
+            diary_updated: diary.updated,
+            diary_since: format_rfc3339(diary_since)?,
+        };
+        self.apply_wake_up_budget(&mut draft)
     }
 
-    async fn tool_status(&mut self) -> ToolResult<Value> {
-        let mut payload = self.status_payload(true).await?;
+    /// The budget pass: drop whole entries until the response fits `draft.limit_bytes` or every
+    /// section is at its floor.
+    fn apply_wake_up_budget(
+        &self,
+        draft: &mut wake_up_budget::WakeUpDraft,
+    ) -> ToolResult<Value> {
+        let mandatory_bytes = draft.mandatory_bytes()?;
+        if mandatory_bytes > draft.limit_bytes {
+            draft.trim_to_floors();
+            self.load_wake_up_change_feeds(draft)?;
+            return Ok(draft.render(mandatory_bytes, true)?.payload);
+        }
+        loop {
+            let rendered = draft.render(mandatory_bytes, false)?;
+            if rendered.measured <= draft.limit_bytes {
+                return Ok(rendered.payload);
+            }
+            if draft.trim_one().is_none() {
+                return Ok(draft.render(mandatory_bytes, true)?.payload);
+            }
+            self.load_wake_up_change_feeds(draft)?;
+        }
+    }
+
+    /// Read the change feed a trimmed change section's `retrieve` arguments are computed from.
+    fn load_wake_up_change_feeds(
+        &self,
+        draft: &mut wake_up_budget::WakeUpDraft,
+    ) -> ToolResult<()> {
+        for section in
+            [wake_up_budget::Section::LatestChanges, wake_up_budget::Section::ProjectChanges]
+        {
+            let Some(since) = draft.feed_needed(section)? else {
+                continue;
+            };
+            let events = self
+                .storage
+                .operational_store()
+                .get_changes_since(since, wake_up_budget::CHANGE_FEED_SCAN_LIMIT)
+                .map_tool_internal()?;
+            let feed = wake_up_budget::ChangeFeed {
+                since: format_rfc3339(since)?,
+                events: render_change_events(events)?,
+            };
+            match section {
+                wake_up_budget::Section::LatestChanges => draft.latest_feed = Some(feed),
+                _ => draft.project_feed = Some(feed),
+            }
+        }
+        Ok(())
+    }
+
+    async fn tool_status(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let failure_limit = optional_usize(arguments, "failure_limit")?
+            .unwrap_or(STATUS_DEFAULT_FAILURE_LIMIT)
+            .clamp(1, wake_up_budget::FAILURE_SCAN_LIMIT);
+        let mut payload = self.status_payload(true, failure_limit).await?;
         if let Some(router) = &self.federation {
             payload = router.status_merge(payload).await?;
             let local_wings: BTreeMap<String, usize> = payload["wings"]
@@ -2536,7 +2686,12 @@ where
         Ok(payload)
     }
 
-    async fn status_payload(&mut self, include_rooms: bool) -> ToolResult<Value> {
+    /// `failure_limit` bounds `replication.recent_terminal_failures` (newest first).
+    async fn status_payload(
+        &mut self,
+        include_rooms: bool,
+        failure_limit: usize,
+    ) -> ToolResult<Value> {
         let counts = self
             .storage
             .drawer_store()
@@ -2568,7 +2723,7 @@ where
         let backlog = self.outbox.backlog(None).map_tool()?;
         let failures = self
             .outbox
-            .list_failed(10)
+            .list_failed(failure_limit)
             .map_tool()?
             .into_iter()
             .map(|operation| {
@@ -4296,7 +4451,7 @@ where
         drawers.retain(|drawer| diary_entry_matches(drawer, updated_at(drawer), &filters));
 
         if drawers.is_empty() {
-            return Ok(json!({
+            let mut payload = json!({
                 "scope": "all_wings",
                 "agent": filters.agent_name.clone(),
                 "wing": filters.wing.as_ref().map(|wing| wing.as_str()),
@@ -4304,12 +4459,14 @@ where
                 "since": filters.since.map(format_rfc3339).transpose()?,
                 "entries": [],
                 "message": "No diary entries yet.",
-            }));
+            });
+            if let Some(until) = filters.until {
+                payload["until"] = json!(format_rfc3339(until)?);
+            }
+            return Ok(payload);
         }
 
-        drawers.sort_by(|left, right| {
-            updated_at(right).cmp(&updated_at(left)).then_with(|| right.filed_at.cmp(&left.filed_at))
-        });
+        drawers.sort_by(|left, right| diary_recency_order(left, right, &updated_at));
         let total = drawers.len();
         let entries = drawers
             .into_iter()
@@ -4320,7 +4477,7 @@ where
             })
             .collect::<ToolResult<Vec<_>>>()?;
 
-        Ok(json!({
+        let mut payload = json!({
             "scope": "all_wings",
             "agent": filters.agent_name.clone(),
             "wing": filters.wing.as_ref().map(|wing| wing.as_str()),
@@ -4329,7 +4486,11 @@ where
             "entries": entries,
             "total": total,
             "showing": total.min(filters.last_n),
-        }))
+        });
+        if let Some(until) = filters.until {
+            payload["until"] = json!(format_rfc3339(until)?);
+        }
+        Ok(payload)
     }
 
     async fn diary_read_detail(
@@ -4532,12 +4693,17 @@ where
         }))
     }
 
+    /// The wake-up diary window: every entry last written at or after `since`, plus older ones
+    /// until `minimum_entries` are selected, newest first. Only the newest `cap` are rendered;
+    /// `updated` lists the last-update time of every selected entry so the omitted ones can be
+    /// retrieved.
     async fn wake_up_diary_payload(
         &mut self,
         current_agent: Option<&str>,
         since: OffsetDateTime,
         minimum_entries: usize,
-    ) -> ToolResult<Value> {
+        cap: usize,
+    ) -> ToolResult<WakeUpDiary> {
         let room = parse_room_id(DIARY_ROOM)?;
         let mut drawers = self
             .storage
@@ -4552,11 +4718,9 @@ where
         let updated_at = |drawer: &DrawerRecord| {
             last_updated.get(&drawer.id).copied().unwrap_or(drawer.filed_at)
         };
-        drawers.sort_by(|left, right| {
-            updated_at(right).cmp(&updated_at(left)).then_with(|| right.filed_at.cmp(&left.filed_at))
-        });
+        drawers.sort_by(|left, right| diary_recency_order(left, right, &updated_at));
 
-        let entries = drawers
+        let selected = drawers
             .into_iter()
             .scan(0usize, |shown, drawer| {
                 if updated_at(&drawer) < since && *shown >= minimum_entries {
@@ -4567,8 +4731,10 @@ where
                 }
             })
             .collect::<Vec<_>>();
+        let updated = selected.iter().map(&updated_at).collect::<Vec<_>>();
+        let entries = selected.into_iter().take(cap).collect::<Vec<_>>();
 
-        // Bulk-fetch summaries for all entries in a single query.
+        // Bulk-fetch summaries for the rendered entries in a single query.
         let ids: Vec<DrawerId> = entries.iter().map(|d| d.id.clone()).collect();
         let summaries: std::collections::HashMap<DrawerId, String> = self
             .storage
@@ -4591,26 +4757,35 @@ where
             .collect::<ToolResult<Vec<_>>>()?;
 
         if entries.is_empty() {
-            return Ok(json!({
+            return Ok(WakeUpDiary {
+                header: json!({
+                    "scope": "all_wings",
+                    "current_agent": current_agent,
+                    "since": format_rfc3339(since)?,
+                    "minimum_entries": minimum_entries,
+                    "entries": [],
+                    "message": "No diary entries yet.",
+                }),
+                entries,
+                updated,
+            });
+        }
+
+        // `entries` and `showing` are filled in by the budget pass; `total` counts every entry
+        // the window selected.
+        Ok(WakeUpDiary {
+            header: json!({
                 "scope": "all_wings",
                 "current_agent": current_agent,
                 "since": format_rfc3339(since)?,
                 "minimum_entries": minimum_entries,
                 "entries": [],
-                "message": "No diary entries yet.",
-            }));
-        }
-
-        let showing = entries.len();
-        Ok(json!({
-            "scope": "all_wings",
-            "current_agent": current_agent,
-            "since": format_rfc3339(since)?,
-            "minimum_entries": minimum_entries,
-            "entries": entries,
-            "total": showing,
-            "showing": showing,
-        }))
+                "total": updated.len(),
+                "showing": 0,
+            }),
+            entries,
+            updated,
+        })
     }
 
     async fn tool_traverse(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -7884,6 +8059,8 @@ struct DiaryReadFilters {
     topic: Option<String>,
     entry_id: Option<DrawerId>,
     since: Option<OffsetDateTime>,
+    /// Inclusive upper bound on an entry's last update (filed or updated); `None` is unbounded.
+    until: Option<OffsetDateTime>,
     last_n: usize,
 }
 
@@ -7907,9 +8084,57 @@ impl DiaryReadFilters {
                     .unwrap_or_else(|| now - Duration::days(1)),
             )
         };
+        let until = if entry_id.is_some() {
+            None
+        } else {
+            optional_string(arguments, "until")?
+                .as_deref()
+                .map(|value| parse_rfc3339_argument("until", value))
+                .transpose()?
+        };
         let last_n = optional_usize(arguments, "last_n")?.unwrap_or(10);
-        Ok(Self { agent_name, wing, topic, entry_id, since, last_n })
+        Ok(Self { agent_name, wing, topic, entry_id, since, until, last_n })
     }
+}
+
+fn parse_rfc3339_argument(field: &str, value: &str) -> ToolResult<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339).map_err(|_| {
+        ToolError::InvalidParams(format!(
+            "invalid `{field}` timestamp `{value}`; expected ISO 8601 e.g. 2026-05-08T10:00:00Z"
+        ))
+    })
+}
+
+/// Diary recency: last update newest first, then filing time newest first, then entry id, so
+/// wake-up and `diary_read` list entries in the same, fully determined order.
+fn diary_recency_order(
+    left: &DrawerRecord,
+    right: &DrawerRecord,
+    updated_at: &impl Fn(&DrawerRecord) -> OffsetDateTime,
+) -> std::cmp::Ordering {
+    updated_at(right)
+        .cmp(&updated_at(left))
+        .then_with(|| right.filed_at.cmp(&left.filed_at))
+        .then_with(|| left.id.as_str().cmp(right.id.as_str()))
+}
+
+/// Default start of wake-up's 24-hour windows (diary and remote changes), truncated to the
+/// whole second. The fixed width keeps the response size, and so the budget's selection, the
+/// same across calls on an unchanged palace.
+fn wake_up_window_start() -> OffsetDateTime {
+    let start = OffsetDateTime::now_utc() - Duration::days(1);
+    start.replace_nanosecond(0).unwrap_or(start)
+}
+
+/// The wake-up diary window before the budget pass (see `wake_up_diary_payload`).
+#[derive(Debug)]
+struct WakeUpDiary {
+    /// The `diary` object with an empty `entries` array.
+    header: Value,
+    /// Rendered entries, newest first, at most the diary cap.
+    entries: Vec<Value>,
+    /// Last-update time of every selected entry, newest first.
+    updated: Vec<OffsetDateTime>,
 }
 
 fn parse_since_timestamp(value: &str) -> ToolResult<OffsetDateTime> {
@@ -7932,6 +8157,11 @@ fn diary_entry_matches(
     }
     if let Some(since) = filters.since {
         if updated_at < since {
+            return false;
+        }
+    }
+    if let Some(until) = filters.until {
+        if updated_at > until {
             return false;
         }
     }
@@ -8250,6 +8480,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    mod wake_up_budget;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -10568,18 +10800,25 @@ mod tests {
             latest.iter().any(|event| event["event_type"] == "diary_written"),
             "expected diary_written in latest changes: {payload}"
         );
+        // The drawer event belongs to the current project, so it is shown there and not
+        // repeated in latest changes (#146).
         assert!(
-            latest.iter().any(|event| event["summary"]
+            !latest.iter().any(|event| event["summary"]
                 .as_str()
                 .unwrap()
                 .contains("wakeup-agent added drawer")),
-            "expected drawer summary in latest changes: {payload}"
+            "project event must not be repeated in latest changes: {payload}"
+        );
+        assert_eq!(
+            payload["budget"]["sections"]["latest_changes"]["repeated_in_current_project"],
+            1
         );
 
         let project = payload["current_project"]["changes"].as_array().unwrap();
         assert_eq!(project.len(), 1);
         assert_eq!(project[0]["event_type"], "drawer_added");
         assert_eq!(project[0]["details"]["wing"], "wing_wakeup_project");
+        assert!(project[0]["summary"].as_str().unwrap().contains("wakeup-agent added drawer"));
     }
 
     #[tokio::test]

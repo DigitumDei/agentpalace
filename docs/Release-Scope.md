@@ -205,6 +205,17 @@ stays palace-wide. See [Mined-Storage.md](Mined-Storage.md#moving-a-drawer).
 keeping its id; diary reads and wake-up order and window entries by their last update
 (`last_updated_at`). Diary tools remain local-only.
 
+`agentpalace_wake_up` returns a bounded briefing (issue #146). The whole response targets
+`budget_bytes` (default 16384, clamped to 4096–262144) and reports what it kept and dropped in a
+top-level `budget` object. The diary keeps the newest `max(diary_max, diary_limit)` entries
+(`diary_max` default 20, at most 100); `diary_limit` stays a minimum. Dropped entries are
+listed by count with a `retrieve` tool call. To support that call, `agentpalace_diary_read`
+accepts an inclusive `until` bound and `agentpalace_status` accepts `failure_limit` (default 10,
+at most 100). **Compatibility:** existing arguments and response members keep their meaning.
+The default response is now bounded, so a busy day no longer returns every diary entry in the
+window; pass larger `budget_bytes` and `diary_max` to get more. Policy and measurements:
+[Operator guide](Operator-Standard.md#wake-up-response-budget).
+
 The five self-continuity tools are local-only. `agentpalace_wake_up` compiles the MCP-bound or
 palace-default lineage into an identity packet; model-facing calls cannot select or override it.
 See [Self-Continuity Across Models](Self-Continuity.md).
