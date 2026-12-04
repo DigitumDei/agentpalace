@@ -12421,6 +12421,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_maintenance_stops_on_transport_error() {
+        use agentpalace_storage::MaintenanceLeaseStore;
         let harness = test_harness().await;
         let storage = {
             let mut runtime = harness.server.runtime.lock().await;
@@ -12438,8 +12439,20 @@ mod tests {
         .await
         .unwrap();
         assert!(result.is_err());
+        // The idle clock starts when storage opens, so when harness setup alone outlasts
+        // `idle_secs` (a loaded machine) a startup pass legitimately runs while the
+        // transport is still live. `serve_transport` joins the worker before returning, so
+        // such a pass is already finished and counted here. The guarantee under test is
+        // that nothing runs after the failed transport returns: sample now, then wait out
+        // more than one scheduling interval (idle_secs plus up to 10% jitter).
+        let completed = completed_maintenance(&probe);
         tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
-        assert_eq!(completed_maintenance(&probe), 0);
+        assert_eq!(completed_maintenance(&probe), completed, "scheduler survived transport error");
+        let lease = storage.operational_store().lease_status().unwrap();
+        assert!(
+            lease.as_ref().is_none_or(|(holder, _)| holder.is_empty()),
+            "maintenance pass in progress after transport error: {lease:?}"
+        );
     }
 
     #[tokio::test]
