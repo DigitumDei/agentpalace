@@ -882,8 +882,8 @@ impl StorageEngine {
     /// is how `LanceDrawerStore` behaves for every strategy.
     ///
     /// On a LanceDB error the run is left pending, never marked failed: the write may have
-    /// added the row before failing (for example in index maintenance), and only a pending run
-    /// lets reconcile prune it.
+    /// added the row before failing (a failed `add`; index maintenance after the add no longer
+    /// fails the write), and only a pending run lets reconcile prune it.
     pub(crate) async fn write_replacement(
         &self,
         record: &CorrectionRecord,
