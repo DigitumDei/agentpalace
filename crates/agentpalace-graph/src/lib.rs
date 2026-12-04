@@ -1013,20 +1013,37 @@ pub fn traverse_graph(
     let mut level = vec![start];
 
     for hop in 1..=max_hops {
+        // Rooms with the same wing list are interchangeable as parents: they share the same
+        // wings with every candidate. Keep each distinct list once, at its first position in
+        // rank order, so "first parent in rank order wins a tie" is unchanged.
+        let mut seen = BTreeSet::<&[String]>::new();
+        let parents = level
+            .iter()
+            .map(|parent| parent.wings.as_slice())
+            .filter(|wings| seen.insert(wings))
+            .collect::<Vec<_>>();
+        let level_wings =
+            parents.iter().flat_map(|wings| wings.iter().map(String::as_str)).collect::<BTreeSet<_>>();
+
         let mut next = Vec::<(&PalaceRoomNode, Vec<String>)>::new();
         for &node in &candidates {
-            if visited.contains(node.room.as_str()) {
+            if visited.contains(node.room.as_str())
+                || !node.wings.iter().any(|wing| level_wings.contains(wing.as_str()))
+            {
                 continue;
             }
-            let mut best = Vec::new();
-            for parent in &level {
-                let shared = shared_wings(&parent.wings, &node.wings);
-                if shared.len() > best.len() {
-                    best = shared;
+            let mut best: Option<(&[String], usize)> = None;
+            for &parent in &parents {
+                let count = shared_wing_count(parent, &node.wings);
+                if count > best.map_or(0, |(_, best_count)| best_count) {
+                    best = Some((parent, count));
+                    if count == node.wings.len() {
+                        break; // Nothing can share more; a later tie never wins.
+                    }
                 }
             }
-            if !best.is_empty() {
-                next.push((node, best));
+            if let Some((parent, _)) = best {
+                next.push((node, shared_wings(parent, &node.wings)));
             }
         }
         if next.is_empty() {
@@ -1330,6 +1347,23 @@ fn top_tunnel_summaries(tunnels: &[PalaceTunnel], include_mined: bool) -> Vec<Pa
             origin: tunnel.origin,
         })
         .collect()
+}
+
+/// How many wings two sorted lists share, without allocating.
+fn shared_wing_count(left: &[String], right: &[String]) -> usize {
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while let (Some(l), Some(r)) = (left.get(i), right.get(j)) {
+        match l.cmp(r) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                count += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Wings present in both sorted lists, in order.
@@ -2624,6 +2658,27 @@ mod tests {
         assert_eq!(far.hop, 2);
         assert_eq!(far.connected_via, vec!["b".to_owned(), "c".to_owned()]);
         assert_eq!(steps[1].room, "wide");
+    }
+
+    #[test]
+    fn a_shared_wing_tie_between_parents_goes_to_the_first_in_rank_order() {
+        // `alpha` and `beta` both reach `far` through one wing, from different wing lists.
+        // `beta` ranks first in hop 1 (more drawers), although `alpha` sorts first by name.
+        let snapshot = derive_palace_graph(&[
+            drawer("a", "start", None, None),
+            drawer("a", "alpha", None, None),
+            drawer("x", "alpha", None, None),
+            drawer("a", "beta", None, None),
+            drawer("z", "beta", None, None),
+            drawer("z", "beta", None, None),
+            drawer("x", "far", None, None),
+            drawer("z", "far", None, None),
+        ]);
+        let steps = traverse_graph(&snapshot, "start", 2, TraverseOptions::default());
+        let rooms = steps.iter().map(|step| step.room.as_str()).collect::<Vec<_>>();
+        assert_eq!(rooms, ["start", "beta", "alpha", "far"]);
+        assert_eq!(steps[3].hop, 2);
+        assert_eq!(steps[3].connected_via, vec!["z".to_owned()]);
     }
 
     #[test]
