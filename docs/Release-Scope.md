@@ -29,8 +29,9 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 
 - Palace root contains `storage.sqlite3` for operational state.
 - Palace root contains `lancedb/` for drawer vectors and retrieval data.
-- `storage.sqlite3` also contains provider-neutral agent lineages, reviewed self-observations,
-  review history, and model/harness migration records used to compile identity packets.
+- `storage.sqlite3` also contains provider-neutral agent lineages, self-observations
+  (provisional, candidate, and reviewed), review history, and model/harness migration records
+  used to compile identity packets.
 - Mined project files are stored as **locator rows** (byte/line ranges resolved lazily from
   the checkout), tagged with **repository-view metadata** so canonical snapshots and branch
   deltas coexist and compose at search time. See [Mined Storage](Mined-Storage.md).
@@ -47,7 +48,7 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 - `balanced`
 - `low_cpu`
 
-### MCP tool surface (74 tools)
+### MCP tool surface (75 tools)
 
 - `agentpalace_wake_up`
 - `agentpalace_status`
@@ -70,6 +71,7 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 - `agentpalace_check_duplicate`
 - `agentpalace_add_drawer`
 - `agentpalace_delete_drawer`
+- `agentpalace_move_drawer`
 - `agentpalace_correct_drawer`
 - `agentpalace_get_drawer`
 - `agentpalace_diary_write`
@@ -177,7 +179,8 @@ Every `agentpalace_search` result, local or remote and legacy rows included, and
 - `filed`: time, mode, owner status (`authenticated`, `local` or `unknown`), the
   credential and the caller-asserted agent, kept apart;
 - `source`: file, author, references, date, staleness;
-- `upstream`: a remote's own object, kept verbatim.
+- `upstream`: a remote's own object, kept verbatim unless it was translated without loss, when
+  it is `null` (issue #213).
 
 `agentpalace_add_drawer` accepts optional `source_author` and `source_refs` (at most 256 bytes;
 128 refs of at most 2048 bytes each). A remote or `write: both` target must advertise
@@ -205,9 +208,41 @@ to write remotely (`remote` or `write: both`) is refused and nothing is stored, 
 local hits only, and `agentpalace_get_drawer` reads the local palace. See
 [the design](design/156-correction-supersession.md) and [Provenance.md](Provenance.md).
 
+`agentpalace_move_drawer` (issue #88) moves one drawer to another wing and/or room (`room`
+omitted keeps its room) in one atomic LanceDB write, so the drawer is in exactly one wing at every
+moment; before it, the only way to move content was delete-then-add, which left it in no wing
+between the two calls. The drawer keeps its ID, content, embedding, `filed_at`, `added_by` and
+provenance; nothing is re-embedded, and no provenance history entry is added. A drawer ID is
+opaque: the wing and room inside a generated ID are where the drawer was first filed. The
+response carries `moved`, `wing`, `room`, `from_wing` and `from_room`; a drawer already in the
+requested place returns `moved: false` and writes nothing. Refusals store nothing and return
+`success: false` with `reason` `not_found`, `target_not_movable` (diary entries, and mined or
+source-backed drawers, which the next mining run would recreate in their old place) or
+`drawer_in_correction` (a target or replacement of a pending or unwithdrawn correction, named by
+`correction_id`). Moving into the `diary` room or the `wing_agents` wing is an invalid argument.
+A move records two `drawer_moved` change events, `direction: "out"` in the old wing and room and
+`direction: "in"` in the new, each naming only its own side; wake-up shows them as "moved drawer
+X out of wing/room" and "into wing/room". Moves are local-only: a source or destination wing
+routed to write remotely (`remote` or `write: both`) is refused as an invalid argument. There is
+no HTTP route, CLI command or wing-level rename for moves in this release. When
+`agentpalace_add_drawer` refuses an exact copy held by a local drawer in another wing, the
+refusal's `hint` names `agentpalace_move_drawer`; duplicate detection itself is unchanged and
+stays palace-wide. See [Mined-Storage.md](Mined-Storage.md#moving-a-drawer).
+
 `agentpalace_diary_update` replaces a diary entry's body and/or summary in place,
 keeping its id; diary reads and wake-up order and window entries by their last update
 (`last_updated_at`). Diary tools remain local-only.
+
+`agentpalace_wake_up` returns a bounded briefing (issue #146). The whole response targets
+`budget_bytes` (default 16384, clamped to 4096–262144) and reports what it kept and dropped in a
+top-level `budget` object. The diary keeps the newest `max(diary_max, diary_limit)` entries
+(`diary_max` default 20, at most 100); `diary_limit` stays a minimum. Dropped entries are
+listed by count with a `retrieve` tool call. To support that call, `agentpalace_diary_read`
+accepts an inclusive `until` bound and `agentpalace_status` accepts `failure_limit` (default 10,
+at most 100). **Compatibility:** existing arguments and response members keep their meaning.
+The default response is now bounded, so a busy day no longer returns every diary entry in the
+window; pass larger `budget_bytes` and `diary_max` to get more. Policy and measurements:
+[Operator guide](Operator-Standard.md#wake-up-response-budget).
 
 The five self-continuity tools are local-only. `agentpalace_wake_up` compiles the MCP-bound or
 palace-default lineage into an identity packet; model-facing calls cannot select or override it.
@@ -335,7 +370,7 @@ second comparison problem against their neighbours.
 | | Before | After |
 |---|---|---|
 | Remote result `origin` in combined `agentpalace_search` | bare remote name, e.g. `"demo"` | `"remote:demo"`, the spelling the change feed and wake-up already used |
-| Remote result `provenance` | the hub's redacted `ProvenanceResponse`, passed through; absent on legacy rows and on every local result | provenance format 1 on every result; the hub's own object (old or new shape) is kept verbatim under `provenance.upstream` |
+| Remote result `provenance` | the hub's redacted `ProvenanceResponse`, passed through; absent on legacy rows and on every local result | provenance format 1 on every result; the hub's own object (old or new shape) is kept verbatim under `provenance.upstream`, except a current hub's one-hop object translated without loss, where `upstream` is `null` (#213) |
 | `POST /v1/drawers/search` `provenance` (HTTP) | redacted `ProvenanceResponse`, when the row had one | provenance format 1 on every result, from the server's point of view |
 
 The `"local"` origin value is unchanged. **Migrating:** compare remote origins against

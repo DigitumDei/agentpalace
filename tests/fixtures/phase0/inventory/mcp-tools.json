@@ -1,6 +1,6 @@
 {
   "mempalace_add_drawer": {
-    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in mempalace_check_duplicate. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
+    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in mempalace_check_duplicate. When an exact copy is a local drawer in another wing, the refusal's `hint` says to move that drawer with mempalace_move_drawer instead. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
     "input_schema": {
       "properties": {
         "added_by": {
@@ -123,6 +123,10 @@
           "description": "Filter by topic tag (optional, default: all topics)",
           "type": "string"
         },
+        "until": {
+          "description": "Return entries last written (filed or updated) at or before this RFC 3339 timestamp (optional, default: no upper bound)",
+          "type": "string"
+        },
         "wing": {
           "description": "Filter by wing (optional, default: all wings)",
           "type": "string"
@@ -242,7 +246,7 @@
     }
   },
   "mempalace_identity_packet": {
-    "description": "Compile the identity constitution, stable lineage, reviewed self-observations, and recent model/harness migrations into a portable identity packet. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
+    "description": "Compile the identity constitution, stable lineage, durable (promoted) self-observations, provisional self-observations, and recent model/harness migrations into a portable identity packet. Provisional observations are in their own section, each labelled tentative with its expires_at, newest first and at most provisional_limit of them; the section reports how many active ones were omitted and how many expired without review. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
     "input_schema": {
       "properties": {
         "agent_name": {
@@ -254,7 +258,11 @@
           "type": "string"
         },
         "include_candidates": {
-          "description": "Include unreviewed candidates in a separate section (default false)",
+          "description": "Include unreviewed candidates in a separate section (default false). Provisional observations are included either way",
+          "type": "boolean"
+        },
+        "include_expired": {
+          "description": "Also list expired provisional observations, labelled expired, so they can be promoted or retired (default false). They never shape the packet",
           "type": "boolean"
         },
         "migration_limit": {
@@ -267,6 +275,10 @@
         },
         "observation_limit": {
           "description": "Max promoted observations and, separately, candidates before runtime filtering (default 20, max 50)",
+          "type": "integer"
+        },
+        "provisional_limit": {
+          "description": "Max active provisional observations shown, newest first (default 10, max 50)",
           "type": "integer"
         }
       },
@@ -584,7 +596,7 @@
     }
   },
   "mempalace_self_observation_propose": {
-    "description": "Propose an evidence-backed candidate observation about a persistent agent lineage. Candidates do not shape the compiled identity packet until promoted through explicit review. Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
+    "description": "Propose an evidence-backed observation about a persistent agent lineage. By default the observation is provisional: it is active as tentative guidance in the next identity packet and wake-up compiled from this palace, without a separate promotion, until it is retired, promoted, or expires 14 days after it was proposed. It does not reach contexts that are already running; apply it yourself in the current session if it helps. Review it with mempalace_self_observation_review: retire to stop its influence, promote to make it durable. Pass provisional: false to file a plain candidate that stays out of the default packet until promoted (older clients that omit the argument now get a provisional observation). Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
     "input_schema": {
       "properties": {
         "author": {
@@ -592,7 +604,7 @@
           "type": "string"
         },
         "behavioral_consequence": {
-          "description": "How this should change future behavior if promoted",
+          "description": "How this should change future behavior while it is active",
           "type": "string"
         },
         "confidence": {
@@ -628,6 +640,10 @@
           "description": "Model associated with the observation (required with engine scope unless harness is provided)",
           "type": "string"
         },
+        "provisional": {
+          "description": "true (default): active as tentative guidance from the next packet until retired, promoted, or 14 days pass. false: a plain candidate, excluded from the default packet until promoted",
+          "type": "boolean"
+        },
         "scope": {
           "description": "Applicability scope (default lineage)",
           "enum": [
@@ -642,7 +658,7 @@
           "type": "string"
         },
         "supersedes_observation_id": {
-          "description": "Older observation to supersede if this candidate is promoted",
+          "description": "Promoted or provisional observation of the same lineage that this one replaces; it is marked superseded when this observation is promoted, and stays as it is until then",
           "type": "string"
         }
       },
@@ -658,11 +674,11 @@
     }
   },
   "mempalace_self_observation_review": {
-    "description": "Review a candidate self-observation and either promote it into the compiled identity packet or retire it. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another.",
+    "description": "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction; if that observation was already retired it is left as it is. The response's supersession member reports the outcome (superseded or already_retired). retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
     "input_schema": {
       "properties": {
         "decision": {
-          "description": "Review outcome",
+          "description": "promote: make it durable (no expiry). retire: stop its influence from the next packet",
           "enum": [
             "promote",
             "retire"
@@ -675,7 +691,7 @@
           "type": "integer"
         },
         "observation_id": {
-          "description": "Candidate observation to review",
+          "description": "Provisional (active or expired) or candidate observation to review",
           "type": "string"
         },
         "reason": {
@@ -698,9 +714,14 @@
     }
   },
   "mempalace_status": {
-    "description": "Palace overview — total drawers, wing and room counts. When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
+    "description": "Palace overview — total drawers, wing and room counts, and replication state (`replication.recent_terminal_failures` lists the newest `failure_limit` terminal failures). When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
     "input_schema": {
-      "properties": {},
+      "properties": {
+        "failure_limit": {
+          "description": "Newest terminal replication failures to list in replication.recent_terminal_failures (default 10, clamped to 1..100)",
+          "type": "integer"
+        }
+      },
       "type": "object"
     }
   },
@@ -732,15 +753,23 @@
     }
   },
   "mempalace_wake_up": {
-    "description": "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via mempalace_get_changes_since.",
+    "description": "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via mempalace_get_changes_since. BOUNDED RESPONSE: the whole response targets `budget_bytes` (default 16384, clamped to 4096..262144), measured as the UTF-8 bytes of the pretty-printed JSON text this tool returns, and reported in a top-level `budget` object (`limit_bytes`, `used_bytes`, `mandatory_bytes`, `over_budget`, and per-section `bytes`/`returned`/`omitted`). Identity, identity packet, protocol and AAAK text, and palace_id are never trimmed; if they alone exceed the budget they are returned whole with every other section at its floor and `over_budget: true`. Caps apply first: the diary keeps the newest max(diary_max, diary_limit) entries, status.wings the 30 largest wings, and terminal replication failures are grouped by remote and error (each group is its newest operation plus `count` and `newest_failed_at`, at most 5 groups); a latest change already shown under current_project is not repeated. Then whole entries are dropped, oldest first, from remote_changes, latest_changes, failure groups, status.wings, current_project.changes and finally the diary, never below the floors: the 3 newest current_project.changes, the 10 largest wings, and the diary_limit minimum. Each section that dropped entries carries an omission object (`diary.omitted`, `current_project.omitted`, `latest_changes_omitted`, `remote_changes_omitted`, `status.wings_omitted`, `status.replication.recent_terminal_failures_omitted`) with `count` and `retrieve`: the tool and exact arguments that return what was dropped (a change section's object adds `complete: false` when that call cannot reach every dropped event; page on with mempalace_get_changes_since). Trimming never changes stored data. Earlier releases returned every diary entry in the window; pass larger `budget_bytes` and `diary_max` for a larger briefing.",
     "input_schema": {
       "properties": {
         "agent_name": {
           "description": "Current agent name for wake-up context (optional, e.g. claude)",
           "type": "string"
         },
+        "budget_bytes": {
+          "description": "Target size of the whole response in bytes of the returned JSON text (default 16384, clamped to 4096..262144)",
+          "type": "integer"
+        },
         "diary_limit": {
-          "description": "Minimum recent diary entries across all agents (default 10; wake-up also includes every entry since diary_since)",
+          "description": "Minimum recent diary entries across all agents (default 10, at most 25); the window is every entry since diary_since plus older ones up to this minimum, capped by diary_max and the budget but never below this minimum",
+          "type": "integer"
+        },
+        "diary_max": {
+          "description": "Most diary entries returned (default 20, clamped to 1..100); the effective cap is max(diary_max, diary_limit)",
           "type": "integer"
         },
         "diary_since": {

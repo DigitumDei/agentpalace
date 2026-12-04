@@ -49,7 +49,9 @@ it all locally for dev testing.
   result, local or remote, legacy rows included, carries `provenance` format 1
   (issue #157): who holds the copy, where the content was first filed, who filed
   it (credential and caller-asserted agent kept apart), and its cited sources. A
-  remote's own provenance object is kept verbatim as `upstream`. Provider issuer
+  remote's own provenance object is kept verbatim as `upstream`, unless it was
+  translated without loss (one hop, nothing dropped), when `upstream` is `null`
+  (issue #213). Provider issuer
   and subject are never returned. See [Provenance.md](Provenance.md) for the
   contract and how the client translates a remote's object.
 - **Reads degrade, writes do not (except `both`).** A remote that is unreachable
@@ -422,6 +424,15 @@ Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
 
 The `"changes_commit_order"` capability means exactly this: the feed is
 commit-ordered and every `GET /v1/changes` response carries `resume_cursor`.
+
+**Drawer moves on the feed.** A local `agentpalace_move_drawer` (issue #88) appends two
+`drawer_moved` events, both with the drawer ID as `entity_id` and the caller-asserted
+`moved_by` as `actor`: one with `details` `{"wing", "room", "direction": "out"}` naming the
+old place, one with `"direction": "in"` naming the new. Each names only its own side, so the
+wing filter shows a token scoped to the old wing the `out` event and a token scoped to the new
+wing the `in` event, and neither learns the other wing's name from the event body. The drawer
+ID itself still spells the wing the drawer was first filed in. No new capability string is
+involved: the events are ordinary change-log rows.
 
 ### 1.5 Authorization scopes
 
@@ -1012,6 +1023,16 @@ Through the MCP server, federated wings fan out across reads:
   carries `origin: "remote:<name>"`), with unreachable remotes shown as
   `{ "unreachable": true, "error": "..." }` and a `next_cursor` and
   `resume_cursor` per remote (the remote's own `GET /v1/changes` fields).
+  Remote events are the first section the wake-up budget trims (issue #146): dropped
+  events are counted in a top-level `remote_changes_omitted` object whose `retrieve`
+  is the `agentpalace_get_changes_since` call (`since` and `limit` as wake-up used
+  them) that returns the same remote pages; keep its events whose `origin` is
+  `remote:<name>`. See
+  [Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
+- **`agentpalace_move_drawer` is local-only** — a move whose source or destination wing
+  is routed to write remotely (`remote` or `write: both`) is refused as an invalid argument and
+  stores nothing; there is no REST route for moves and no replication of them. A drawer held
+  only by a remote cannot be moved through this palace.
 - **`agentpalace_get_changes_since`** — merges local and remote change feeds,
   annotates origin, and accepts per-remote `cursors` for continuation. Each entry
   in `remotes` is `{ next_cursor, resume_cursor, count }`: `next_cursor` is

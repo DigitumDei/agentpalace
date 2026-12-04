@@ -2910,8 +2910,8 @@ fn kg_timeline_dedup_key(row: &Value) -> String {
 ///
 /// `origin` is reported as `remote:<name>`, matching the change feed and wake-up.
 /// `provenance` is always present: the remote's own object is translated to the
-/// reader's point of view and kept verbatim as `upstream` (see
-/// [`agentpalace_core::RecordProvenance::from_remote`]).
+/// reader's point of view, and kept verbatim as `upstream` unless the translation
+/// lost nothing (see [`agentpalace_core::RecordProvenance::from_remote`]).
 fn drawer_result_to_value(
     result: RemoteDrawerResult,
     remote_name: &str,
@@ -3759,7 +3759,10 @@ mod tests {
     struct MockRemote {
         task_list_queries: Arc<std::sync::Mutex<Vec<agentpalace_federation::CoordinationTasksQuery>>>,
         task_list_oversize: bool,
-        task_list_delay_ms: u64,
+        /// When set, every `coordination_tasks` call waits here before answering. A barrier
+        /// sized to the number of remotes only releases once all of them are in flight, so a
+        /// sequential fan-out never gets past its first call.
+        task_list_barrier: Option<Arc<tokio::sync::Barrier>>,
         info_response: Value,
         search_results: Vec<Value>,
         add_drawer_success: bool,
@@ -3824,7 +3827,7 @@ mod tests {
             Self {
                 task_list_queries: Arc::new(std::sync::Mutex::new(Vec::new())),
                 task_list_oversize: false,
-                task_list_delay_ms: 0,
+                task_list_barrier: None,
                 info_response: json!({
                     "server_version": "1.0.0-test",
                     "federation_api_version": 1,
@@ -3984,8 +3987,8 @@ mod tests {
             query: agentpalace_federation::CoordinationTasksQuery,
         ) -> agentpalace_remote::Result<agentpalace_federation::CoordinationTasksResponse> {
             self.task_list_queries.lock().unwrap().push(query.clone());
-            if self.task_list_delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(self.task_list_delay_ms)).await;
+            if let Some(barrier) = &self.task_list_barrier {
+                barrier.wait().await;
             }
             if self.fail_on.as_deref() == Some("tasks") {
                 return Err(RemoteError::Unreachable {
@@ -4450,31 +4453,42 @@ mod tests {
 
     #[tokio::test]
     async fn task_list_fanout_reads_origins_concurrently() {
-        let delay_ms = 150;
+        // Every mock call blocks on one barrier that only opens once all three calls are in
+        // flight at the same time. A concurrent fan-out passes however slow the machine is; a
+        // sequential one never returns from its first call, which the timeout turns into a
+        // failure instead of a hang. The timeout is a hang guard, not a latency bound.
+        let names = ["a", "b", "c"];
+        let barrier = Arc::new(tokio::sync::Barrier::new(names.len()));
         let mut remotes: BTreeMap<String, Arc<dyn RemoteApi>> = BTreeMap::new();
-        for name in ["a", "b", "c"] {
+        for name in names {
             remotes.insert(
                 name.to_owned(),
-                Arc::new(MockRemote { task_list_delay_ms: delay_ms, ..Default::default() }),
+                Arc::new(MockRemote {
+                    task_list_barrier: Some(Arc::clone(&barrier)),
+                    ..Default::default()
+                }),
             );
         }
         let mut router = make_router(remotes);
-        for name in ["a", "b", "c"] {
+        for name in names {
             router.rules.coordination.insert(name.to_owned(), make_combined_route(name));
         }
 
-        let started = std::time::Instant::now();
-        let results = router
-            .coordination_tasks_fanout(Default::default(), &BTreeMap::new(), None, 64 * 1024)
-            .await
-            .unwrap();
-        let elapsed = started.elapsed();
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            router.coordination_tasks_fanout(Default::default(), &BTreeMap::new(), None, 64 * 1024),
+        )
+        .await
+        .expect("task-list remotes were not all in flight at once: fan-out is sequential")
+        .unwrap();
 
-        assert_eq!(results.len(), 3);
-        assert!(
-            elapsed < std::time::Duration::from_millis(delay_ms * 2),
-            "task-list remotes were awaited sequentially: elapsed {elapsed:?}"
-        );
+        assert_eq!(results.len(), names.len());
+        for name in names {
+            assert_eq!(
+                results[name]["tasks"][0]["task_id"], "task_0",
+                "origin {name}: {results:?}"
+            );
+        }
     }
 
     fn make_combined_route(remote_name: &str) -> ResolvedRouteRule {

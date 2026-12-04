@@ -205,7 +205,11 @@ pub struct ToolStateEntry {
 pub enum SelfObservationStatus {
     /// Proposed but not yet accepted into the compiled identity packet.
     Candidate,
-    /// Reviewed and accepted as current self-model context.
+    /// Active as tentative guidance in compiled packets until it is promoted, retired, or its
+    /// `expires_at` passes. Expiry is evaluated when a packet is compiled; the stored status
+    /// does not change when it lapses.
+    Provisional,
+    /// Reviewed and accepted as durable self-model context, with no expiry.
     Promoted,
     /// Replaced by a newer promoted observation.
     Superseded,
@@ -218,6 +222,7 @@ impl SelfObservationStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Candidate => "candidate",
+            Self::Provisional => "provisional",
             Self::Promoted => "promoted",
             Self::Superseded => "superseded",
             Self::Retired => "retired",
@@ -228,6 +233,7 @@ impl SelfObservationStatus {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "candidate" => Some(Self::Candidate),
+            "provisional" => Some(Self::Provisional),
             "promoted" => Some(Self::Promoted),
             "superseded" => Some(Self::Superseded),
             "retired" => Some(Self::Retired),
@@ -235,6 +241,12 @@ impl SelfObservationStatus {
         }
     }
 }
+
+/// How long a provisional self-observation stays active without review: 14 days.
+///
+/// Two weeks spans two weekly joint reviews, so an experiment gets two chances to be looked
+/// at before it lapses.
+pub const PROVISIONAL_OBSERVATION_TTL: time::Duration = time::Duration::days(14);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -315,7 +327,7 @@ pub struct SelfObservationRecord {
     pub evidence: Vec<String>,
     /// Known contradictory or limiting evidence.
     pub counterevidence: Vec<String>,
-    /// Older promoted observation replaced when this one is promoted.
+    /// Older promoted or provisional observation replaced when this one is promoted.
     pub supersedes_observation_id: Option<String>,
     /// Optimistic-concurrency revision, starting at one.
     pub revision: i64,
@@ -323,6 +335,33 @@ pub struct SelfObservationRecord {
     pub created_at: OffsetDateTime,
     /// Last review or lifecycle transition time.
     pub updated_at: OffsetDateTime,
+    /// Instant a provisional observation stops shaping compiled packets unless it was promoted
+    /// or retired first. Always set while provisional, cleared on promotion, and absent for
+    /// candidates and for observations that predate the provisional state.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+impl SelfObservationRecord {
+    /// Whether this observation is provisional and its expiry has passed at `now`.
+    ///
+    /// An expired observation keeps its stored `provisional` status: it is excluded from
+    /// compiled packets but can still be promoted or retired.
+    pub fn is_expired_at(&self, now: OffsetDateTime) -> bool {
+        self.status == SelfObservationStatus::Provisional
+            && self.expires_at.is_some_and(|expires_at| now >= expires_at)
+    }
+
+    /// Whether this observation is provisional and still active at `now`.
+    pub fn is_active_provisional_at(&self, now: OffsetDateTime) -> bool {
+        self.status == SelfObservationStatus::Provisional && !self.is_expired_at(now)
+    }
+
+    /// The lifecycle state as a listing should show it at `now`: the stored status, except
+    /// `expired` for a provisional observation whose expiry has passed.
+    pub fn effective_status_at(&self, now: OffsetDateTime) -> &'static str {
+        if self.is_expired_at(now) { "expired" } else { self.status.as_str() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

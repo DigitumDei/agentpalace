@@ -151,14 +151,14 @@ claude mcp add agentpalace -- ~/.agentpalace/bin/agentpalace serve --stdio
 
 ### Cline / Cursor / Any MCP host
 
-Point your MCP client at `agentpalace` with arguments `serve --stdio`: the server speaks stdio MCP and exposes all 74 tools during `initialize`/`tools/list`.
+Point your MCP client at `agentpalace` with arguments `serve --stdio`: the server speaks stdio MCP and exposes all 75 tools during `initialize`/`tools/list`.
 
 To give different MCP clients distinct persistent selves, set `AGENTPALACE_LINEAGE_ID` in each
 server registration. Lineage selection is then fixed by the host and cannot be overridden by a
 model tool call. If the selected lineage does not exist yet, wake-up uses the palace default and
 explains how to create the requested lineage with `agentpalace_lineage_set`. See [Self-continuity](Self-Continuity.md#binding-a-lineage-to-an-mcp-client) for Codex and OpenCode examples.
 
-Your AI now has access to `agentpalace_search`, `agentpalace_add_drawer`, `agentpalace_kg_query`, and 71 more tools. Ask it about your project and it can search your palace on demand. The complete list, including coordination, skill-registry, delegation-telemetry, and self-continuity tools, is in [Release Scope](Release-Scope.md#mcp-tool-surface-74-tools).
+Your AI now has access to `agentpalace_search`, `agentpalace_add_drawer`, `agentpalace_kg_query`, and 72 more tools. Ask it about your project and it can search your palace on demand. The complete list, including coordination, skill-registry, delegation-telemetry, and self-continuity tools, is in [Release Scope](Release-Scope.md#mcp-tool-surface-75-tools).
 
 ## Next steps
 
