@@ -316,7 +316,7 @@ async fn an_old_format_persisted_snapshot_is_ignored_and_replaced() {
 
 #[test]
 fn graph_tool_arguments_are_declared_and_the_tool_count_is_unchanged() {
-    assert_eq!(tool_definitions().len(), 74);
+    assert_eq!(tool_definitions().len(), 75);
     let schema = |name: &str| {
         tool_definitions().into_iter().find(|tool| tool.name == name).unwrap().input_schema
     };
