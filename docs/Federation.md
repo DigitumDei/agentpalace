@@ -49,7 +49,9 @@ it all locally for dev testing.
   result, local or remote, legacy rows included, carries `provenance` format 1
   (issue #157): who holds the copy, where the content was first filed, who filed
   it (credential and caller-asserted agent kept apart), and its cited sources. A
-  remote's own provenance object is kept verbatim as `upstream`. Provider issuer
+  remote's own provenance object is kept verbatim as `upstream`, unless it was
+  translated without loss (one hop, nothing dropped), when `upstream` is `null`
+  (issue #213). Provider issuer
   and subject are never returned. See [Provenance.md](Provenance.md) for the
   contract and how the client translates a remote's object.
 - **Reads degrade, writes do not (except `both`).** A remote that is unreachable
