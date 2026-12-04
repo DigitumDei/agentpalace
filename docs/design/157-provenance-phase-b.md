@@ -34,7 +34,8 @@ corrections, which check heads; (3) `inconclusive` is "checked, not settled", no
 have no authenticated owner; (6) as #156 shipped; (7) the correction members already say the record
 no longer stands; (8) clients can allow reads and prompt on writes; (9) a list that is never
 translated survives every hop; (10) a binary without `derived_from` cannot read rows that have it
-(section 6), so it should ship with phase A; evidence is new surface and can wait.
+(section 6), so it should ship with phase A; evidence is new surface and can wait. Option c is
+safe only if 0.3 first learns to keep, not reject, stored provenance members it does not know.
 
 ## 2. Current behaviour (`core/` is `crates/agentpalace-core/src`, and so on)
 
