@@ -50,7 +50,8 @@ commits (the "concurrent heads" test). A withdrawal's correction must still be u
 pinned replacement ID, the replacement is written to LanceDB, then record and change event commit in one
 transaction (`commit_ingest`'s order). Head, chain, search, duplicate-check and `agentpalace_get_drawer` reads
 ignore pending records. Same key and request complete or replay; a different one conflicts. A pending record
-never retried is inert and its replacement an ordinary drawer; PR 1 decides whether open reaps both.
+never retried is inert. PR 1 decided: open deletes pending records older than the stale-run cutoff (one
+hour), and the stale-run pruning removes their uncommitted replacements (`docs/Mined-Storage.md`).
 
 **Search and duplicates.**
 - **Fetch:** the ranker is asked for `2 × limit` hits instead of `limit`; one SQLite query looks them up.
@@ -85,7 +86,8 @@ by retracting it; the `retracted` list names who did, and the drawer stays reada
 entry's filer can bring a corrected entry back into ordinary search by editing it; the marker stays on it.
 
 **No inference.** Prose corrections are not detected or migrated; nothing is inferred from recency or similarity.
-**Wake-up** shows a `drawer_corrected` *(proposed)* event with `wing`, `room`, kind, targets and replacement.
+**Wake-up** shows a `drawer_corrected` event with `wing`, `room`, kind, targets and replacement; a withdrawal
+appends `drawer_correction_withdrawn`.
 
 ## 3. Current behaviour this builds on (`mcp/` is `crates/agentpalace-mcp/src`, and so on)
 
