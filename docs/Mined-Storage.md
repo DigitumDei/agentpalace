@@ -85,18 +85,28 @@ maintenance on the scalar and vector indexes. What a failure does depends on the
   maintenance failed`); the next write, or `ensure_schema` at the next open, retries it.
   `DuplicateStrategy::Ignore` runs no index maintenance.
 - **The `add` call fails under `DuplicateStrategy::Error`.** The `add` may have made rows
-  visible before failing, so the run is left `pending` (`drawer add failed at the write stage;
-  leaving its ingest run pending for reconcile`) and the caller gets the error. Reconcile
-  removes the run's uncommitted drawers once it is stale.
+  visible before failing, so the request's drawer IDs are looked up again:
+  - All present: the rows are this call's (the duplicate check found none of them before the
+    `add`). The run commits and the write succeeds, with a warning (`drawer add reported an
+    error but wrote every row; committing its ingest run`).
+  - None present: the run is marked `failed` and the caller gets the error.
+  - Some present, or the lookup fails: the run is marked `failed` and the caller gets the
+    error, with a warning naming the IDs found (`drawer add failed after writing some rows`)
+    or the lookup error. The rows that were written stay in LanceDB and stay visible to search
+    and the duplicate check; nothing prunes them. Remove them by ID if unwanted.
 - **A check fails before the `add`, or the `add` fails under `Ignore` or `Overwrite`.** The
   run is marked `failed` with the error as `failed_reason`, as before.
 
-Reconcile, at open, prunes only the drawers of stale `pending` runs and of stale `failed`
-diary runs, and never a drawer that a committed run lists. It does not prune other failed
-runs: a run that failed its duplicate check names a drawer that already existed, possibly a
-legacy or imported drawer that no committed run lists, and pruning by that run would delete
-it. For the same reason a failure before the `add` never leaves its run pending. See
-[Operator Standard](Operator-Standard.md) for the stale cutoff and the log lines.
+No write error leaves a run `pending`. Reconcile, at open, prunes only the drawers of stale
+`pending` runs (interrupted writes) and of stale `failed` diary runs, and never a drawer that
+a committed run lists. It does not prune other failed runs, for two reasons. A run that failed
+its duplicate check names a drawer that already existed, possibly a legacy or imported drawer
+that no committed run lists, and pruning by that run would delete it. And the MCP and server
+add paths' duplicate search reads LanceDB and sees every stored row whatever its run's state,
+so a retry after a failed
+add is refused as a duplicate of the leftover row; pruning that row later would lose content
+the caller believes is stored. See [Operator Standard](Operator-Standard.md) for the stale
+cutoff and the log lines.
 
 ### Drawer corrections
 

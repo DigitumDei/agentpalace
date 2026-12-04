@@ -187,50 +187,89 @@ impl StorageEngine {
         let write_result =
             self.drawer_store.put_drawers_staged(&request.drawers, request.duplicate_strategy).await;
 
-        match write_result {
-            Ok(()) => {
-                self.operational_store.mark_run_committed(
-                    run.id,
-                    &request.source_key,
-                    &request.source_file,
-                    &request.content_hash,
-                    request.drawers.len(),
-                    OffsetDateTime::now_utc(),
-                )?;
-                Ok(run.id)
-            }
-            Err(PutDrawersError { error, may_have_written })
+        // A write error never leaves the run pending, and a failed run's drawers are never
+        // pruned (only stale pending runs and stale failed diary runs are). Two reasons:
+        // - A failure before the add (embedding dimensions, the existing-ID lookup,
+        //   duplicate IDs, building the record batch) wrote nothing. A duplicate-ID failure
+        //   names a drawer that already existed, possibly a legacy or imported drawer that
+        //   no committed run lists; pruning by this run would delete it.
+        // - A row left by a failed add is visible to the MCP and server add paths' duplicate
+        //   search, which reads LanceDB and does not look at run state. A retry is refused as a duplicate of that row and
+        //   the caller concludes the content is stored; pruning the row later would lose it.
+        let failure = match write_result {
+            Ok(()) => None,
+            Err(PutDrawersError { error, may_have_written }) => {
                 if may_have_written
-                    && request.duplicate_strategy == DuplicateStrategy::Error =>
-            {
-                // The LanceDB `add` failed, and may have made rows visible first. Leave the
-                // run pending: reconcile prunes a stale pending run's drawers that no
-                // committed run lists, so whatever the add left is removed at a later open.
-                // A failed non-diary run is never pruned.
-                //
-                // Only after the add, and only under `Error`. `put_drawers`' duplicate check
-                // found none of these IDs stored, so a row with them is this call's (or a
-                // racing writer's, which survives if its run commits).
-                // A failure before the add (embedding dimensions, the existing-ID lookup,
-                // duplicate IDs, building the record batch) wrote nothing and still marks
-                // the run failed. It must not stay pending: a duplicate-ID failure names a
-                // drawer that already existed, possibly a legacy or imported drawer that no
-                // committed run lists, and pruning by this run would delete it. That is
-                // also why stale failed runs in general are not pruned.
-                warn!(
-                    run_id = run.id,
-                    error = %error,
-                    "drawer add failed at the write stage; leaving its ingest run pending for reconcile"
-                );
-                Err(error)
+                    && request.duplicate_strategy == DuplicateStrategy::Error
+                    && self.failed_add_wrote_every_row(run.id, &request.drawers, &error).await
+                {
+                    None
+                } else {
+                    Some(error)
+                }
             }
-            Err(PutDrawersError { error, .. }) => {
-                self.operational_store.mark_run_failed(
-                    run.id,
-                    &error.to_string(),
-                    OffsetDateTime::now_utc(),
-                )?;
-                Err(error)
+        };
+
+        if let Some(error) = failure {
+            self.operational_store.mark_run_failed(
+                run.id,
+                &error.to_string(),
+                OffsetDateTime::now_utc(),
+            )?;
+            return Err(error);
+        }
+        self.operational_store.mark_run_committed(
+            run.id,
+            &request.source_key,
+            &request.source_file,
+            &request.content_hash,
+            request.drawers.len(),
+            OffsetDateTime::now_utc(),
+        )?;
+        Ok(run.id)
+    }
+
+    /// After the LanceDB `add` reported `error` under [`DuplicateStrategy::Error`], decide
+    /// whether it wrote every row anyway. `put_drawers`' duplicate check found none of these
+    /// IDs before the add, so rows with them now are this call's and the run can commit.
+    /// Returns `false` (the run is marked failed) when none, only some, or an unknown set of
+    /// the rows is present; partly written rows are logged and left in place, never pruned.
+    async fn failed_add_wrote_every_row(
+        &self,
+        run_id: i64,
+        drawers: &[DrawerRecord],
+        error: &StorageError,
+    ) -> bool {
+        let ids = drawers.iter().map(|drawer| drawer.id.clone()).collect::<Vec<_>>();
+        match self.drawer_store.existing_ids(&ids).await {
+            Ok(found) if ids.iter().all(|id| found.contains(id.as_str())) => {
+                warn!(
+                    run_id,
+                    error = %error,
+                    "drawer add reported an error but wrote every row; committing its ingest run"
+                );
+                true
+            }
+            Ok(found) if found.is_empty() => false,
+            Ok(found) => {
+                let mut found = found.into_iter().collect::<Vec<_>>();
+                found.sort();
+                warn!(
+                    run_id,
+                    error = %error,
+                    found = ?found,
+                    "drawer add failed after writing some rows; marking its ingest run failed and leaving those rows in place"
+                );
+                false
+            }
+            Err(lookup) => {
+                warn!(
+                    run_id,
+                    error = %error,
+                    lookup_error = %lookup,
+                    "drawer add failed and its rows could not be checked; marking its ingest run failed"
+                );
+                false
             }
         }
     }
@@ -1480,30 +1519,81 @@ mod tests {
         assert_eq!(committed, vec![DrawerId::new("idx_fail/0001").unwrap()]);
     }
 
-    /// #218: a write-stage failure under `Error` leaves the run pending, so reconcile prunes
-    /// the row the failed add left.
+    /// #218: a write-stage failure under `Error` that left every row commits the run, and the
+    /// drawer survives reconcile (a retry would be refused as its duplicate).
     #[tokio::test]
-    async fn a_write_stage_failure_leaves_the_run_pending_for_reconcile() {
+    async fn a_write_stage_failure_that_wrote_its_rows_commits_the_run() {
         let tempdir = tempdir().unwrap();
         let mut engine =
             StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
         engine.drawer_store().inject_fault(TestFault::FailAfterAdd);
 
-        let drawer = record("write_fail/0001", "a.md", [1.0, 0.0, 0.0, 0.0]);
-        let source_key = format!("mcp:{}", drawer.id);
-        let result = engine.commit_ingest(ingest_request(drawer, DuplicateStrategy::Error)).await;
-        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
-        let run_id = only_run_id(&engine, &source_key);
-        assert_eq!(run_status(&engine, run_id), "pending");
-        assert!(drawer_exists(&engine, "write_fail/0001").await, "the add left its row");
-
-        // Not yet stale: a reconcile within the window keeps it.
-        engine.reconcile().await.unwrap();
+        let run_id = engine
+            .commit_ingest(ingest_request(
+                record("write_fail/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await
+            .unwrap();
+        assert!(!engine.drawer_store().fault_armed(), "the injected add failure must fire");
+        assert_eq!(run_status(&engine, run_id), "committed");
         assert!(drawer_exists(&engine, "write_fail/0001").await);
 
         make_all_runs_stale(&mut engine);
         engine.reconcile().await.unwrap();
-        assert!(!drawer_exists(&engine, "write_fail/0001").await, "reconcile prunes it");
+        assert!(drawer_exists(&engine, "write_fail/0001").await, "reconcile keeps it");
+        assert_eq!(run_status(&engine, run_id), "committed");
+    }
+
+    /// #218: a write-stage failure that wrote nothing marks the run failed.
+    #[tokio::test]
+    async fn a_write_stage_failure_that_wrote_nothing_marks_the_run_failed() {
+        let tempdir = tempdir().unwrap();
+        let engine = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailWithoutAdd);
+
+        let result = engine
+            .commit_ingest(ingest_request(
+                record("write_none/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                DuplicateStrategy::Error,
+            ))
+            .await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        let run_id = only_run_id(&engine, "mcp:write_none/0001");
+        assert_eq!(run_status(&engine, run_id), "failed");
+        assert!(!drawer_exists(&engine, "write_none/0001").await);
+    }
+
+    /// #218: a write-stage failure that wrote only part of a batch marks the run failed and
+    /// deletes nothing, now or at reconcile.
+    #[tokio::test]
+    async fn a_partly_written_batch_marks_the_run_failed_and_deletes_nothing() {
+        let tempdir = tempdir().unwrap();
+        let mut engine =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        engine.drawer_store().inject_fault(TestFault::FailAfterPartialAdd);
+
+        let request = IngestCommitRequest {
+            ingest_kind: "mcp".to_owned(),
+            source_key: "mcp:partial".to_owned(),
+            source_file: "a.md".to_owned(),
+            content_hash: "partial-hash".to_owned(),
+            drawers: vec![
+                record("partial/0001", "a.md", [1.0, 0.0, 0.0, 0.0]),
+                record("partial/0002", "a.md", [0.0, 1.0, 0.0, 0.0]),
+            ],
+            duplicate_strategy: DuplicateStrategy::Error,
+        };
+        let result = engine.commit_ingest(request).await;
+        assert!(matches!(result, Err(StorageError::Invariant(_))), "{result:?}");
+        let run_id = only_run_id(&engine, "mcp:partial");
+        assert_eq!(run_status(&engine, run_id), "failed");
+        assert!(drawer_exists(&engine, "partial/0001").await, "the written row stays");
+        assert!(!drawer_exists(&engine, "partial/0002").await);
+
+        make_all_runs_stale(&mut engine);
+        engine.reconcile().await.unwrap();
+        assert!(drawer_exists(&engine, "partial/0001").await, "reconcile deletes nothing");
         assert_eq!(run_status(&engine, run_id), "failed");
     }
 

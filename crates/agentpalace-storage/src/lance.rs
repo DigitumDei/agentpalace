@@ -119,6 +119,10 @@ pub(crate) enum TestFault {
     /// The `add` call writes its rows, then reports an error (a write-stage failure that
     /// left rows behind).
     FailAfterAdd,
+    /// The `add` call reports an error without writing anything.
+    FailWithoutAdd,
+    /// The `add` call writes only the first row of the batch, then reports an error.
+    FailAfterPartialAdd,
     /// Index maintenance after a successful `add` fails.
     IndexStep,
 }
@@ -313,6 +317,19 @@ impl LanceDrawerStore {
         rows: &[DrawerRecord],
     ) -> std::result::Result<(), PutDrawersError> {
         let reader = drawers_to_reader(self.schema(), rows).map_err(PutDrawersError::before_write)?;
+        #[cfg(test)]
+        {
+            if let Err(error) = self.take_fault(TestFault::FailWithoutAdd) {
+                return Err(PutDrawersError::during_write(error));
+            }
+            if let Err(error) = self.take_fault(TestFault::FailAfterPartialAdd) {
+                let first = &rows[..rows.len().min(1)];
+                let partial = drawers_to_reader(self.schema(), first)
+                    .map_err(PutDrawersError::before_write)?;
+                table.add(partial).execute().await.map_err(PutDrawersError::during_write)?;
+                return Err(PutDrawersError::during_write(error));
+            }
+        }
         let added = table.add(reader).execute().await.map(drop).map_err(StorageError::from);
         #[cfg(test)]
         let added = added.and_then(|()| self.take_fault(TestFault::FailAfterAdd));
