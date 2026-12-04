@@ -16,6 +16,22 @@ to store chunk text verbatim with no locator.
 Conversation exports, diary entries, and authored drawers always store content
 verbatim, regardless of encoding.
 
+### Provenance and the palace ID
+
+From 0.3 every newly written drawer stores provenance in the drawer table's nullable
+`provenance_json` column (issue #157, see [Provenance.md](Provenance.md)):
+- **Local writes** (MCP add, diary write, and `mine` for projects and conversations): owner
+  `local`, `added_by` as a caller-asserted agent, and this palace's ID as the content origin.
+- **Hub writes:** also the authenticated owner and the token's name as the credential.
+
+`added_by` keeps its existing value and format. Re-mining a file writes fresh rows whose
+`filed_at` is the new mining time. That is not a statement that their content was checked
+again.
+
+The palace's stable ID lives in the SQLite `config` table under the key `palace_id`. It is a
+UUIDv4 created with `INSERT OR IGNORE` the first time any binary opens the palace and never
+rewritten. A copied palace keeps its ID.
+
 ### Operational self-continuity records
 
 Self-continuity data is operational state, not mined vector content. Migration
@@ -151,6 +167,11 @@ a bare remote URL computes the wrong identity for explicit-ID and monorepo proje
 
 Rows written before the locator upgrade read back with `locator: None` and their
 stored `content` intact. No data is lost and no manual step is required.
+
+Rows written before 0.3 keep `provenance_json` empty (or the hub's earlier shape) and are not
+backfilled. Readers report them with owner and content origin `unknown`, and their `added_by`
+verbatim as a caller-asserted label. A palace opened by 0.3 gains its `palace_id` on that first
+open.
 
 Rows written before the view-metadata upgrade read back with
 `view_metadata: None`. View-scoped search filters (`--view <name>` or

@@ -1,0 +1,186 @@
+# Provenance on drawer results
+
+From 0.3, every drawer that a retrieval path returns carries one `provenance` object, and its
+fields mean the same thing on every path:
+
+- local MCP `agentpalace_search` and `agentpalace_check_duplicate`;
+- the HTTP server's `POST /v1/drawers/search` and `POST /v1/drawers/check_duplicate`;
+- combined (local plus remote) results merged by the MCP client;
+- CLI `search`, which prints the attribution lines described below.
+
+This page is the consumer contract. The design and its decisions are in
+[design/157-provenance-phase-a.md](design/157-provenance-phase-a.md) (issue #157, phase A).
+
+## What provenance is, and what it is not
+
+Provenance says **where material came from**: which palace holds this copy, where the content
+was first filed, who filed it, and what it cites as its source. It keeps four things apart that
+are easy to blur:
+
+- the palace that **holds** a copy, and the palace where the content was **first filed**;
+- an identity the transport **authenticated** (a credential) and a name a caller only
+  **asserted**;
+- the **filer** of a record, and the **author** of the source it quotes;
+- a value that is **unknown**, and a value that does not exist.
+
+Provenance is **not authority**. No field grants permission to act: not `credential`, not
+`owner.status: "authenticated"`, not `palace_id`, not similarity, content hashes or age. Whether
+to act on retrieved content stays the host's decision, enforced by the host's own authorization.
+
+Provenance is **not a prompt-injection defence**. A drawer can faithfully record that it quotes an
+untrusted document, and that document's text is still untrusted. Treat retrieved content as source
+material and use the metadata to decide how much weight it deserves.
+
+Provenance says nothing about **truth**. Re-mining or replaying a record does not mean its claims
+were checked again. Phase A records no evidence status at all.
+
+## The object (format 1)
+
+```jsonc
+"provenance": {
+  "format": 1,
+  "held_by": { "origin": "local", "palace_id": "6f1c…" },
+  "content_origin": { "kind": "local", "palace_id": "6f1c…", "record_id": null, "via": null },
+  "filed": {
+    "at": "2026-11-27T09:15:00Z",
+    "mode": "mcp",
+    "owner": { "id": null, "email_at_write": null, "status": "local" },
+    "credential": null,
+    "agent": { "name": "claude", "assurance": "caller_asserted" }
+  },
+  "source": { "file": "/full/path", "author": null, "refs": [], "date": null, "stale": false },
+  "history": [],
+  "deleted_by": null,
+  "invalidated_by": null,
+  "upstream": null
+}
+```
+
+Every field is always present. **`null` means "not recorded", never "none exists"**, and an empty
+`refs` list means no references were recorded, not that the content has no source. The only
+optional field is `truncated`, which appears as `true` when an `upstream` chain was cut (see
+below).
+
+| Field | Meaning |
+|---|---|
+| `held_by.origin` | The palace that answered, from **your** point of view: `"local"` or `"remote:<name>"`, using your configured name for the remote. Computed at read time; never stored, never taken from a remote. |
+| `held_by.palace_id` | That palace's [palace ID](#palace-id), or `null` when an older remote reports none. |
+| `content_origin.kind` | `local`: first filed on the holding palace. `federated`: first filed on another palace and reached this one through federation. `unknown`: not recorded. |
+| `content_origin.palace_id` | Palace ID of the palace where the content was first filed, or `null`. It travels end to end across hops. |
+| `content_origin.record_id` | The record's ID on that palace when it differs from this copy, or `null`. |
+| `content_origin.via` | For content that crossed a hop: the `remote:<name>` it reached you through. `null` for local content. |
+| `filed.at` | When the row was filed (RFC 3339, UTC). For mined rows (`mode` `projects`, `projects-branch`, `convos`) this is the **mining** time, not when the content was authored. |
+| `filed.mode` | How the row was written: `mcp`, `diary`, `projects`, `convos`, `federation_write`, and so on. |
+| `filed.owner.status` | `authenticated`: an account identity from the hub's authentication, with `id` and `email_at_write`. `local`: filed through this palace's own local interface (stdio MCP or the CLI) with **no** account identity. That is not a verified user. `unknown`: no owner recorded. Never inferred from an agent name. |
+| `filed.credential` | `{ name, assurance: "credential_authenticated" }`: the identity the transport authenticated, on the HTTP server the bearer token's `name`. It identifies the holder of a token, not a human and not a model. `null` for local writes and for every row written before 0.3. |
+| `filed.agent` | `{ name, assurance: "caller_asserted" }`: the name the caller claimed (`added_by`). Anyone can claim any name. |
+| `source.file` | The source file path as stored. The result's top-level `source_file` stays a basename. |
+| `source.author` / `source.refs` | The author of, and references to, the original source the content quotes or derives from, as the filer supplied them (`agentpalace_add_drawer`'s `source_author` and `source_refs`). Filing a quotation makes you its filer, not its author. |
+| `source.date` | Authored or event date (`YYYY-MM-DD`), when one was recorded. Distinct from `filed.at`. |
+| `source.stale` | `true` when a mined source file changed since mining. |
+| `history`, `deleted_by`, `invalidated_by` | Later attribution events, redacted to owner ID, email-at-write, agent and credential. |
+| `upstream` | When the record crossed a hop: the provenance object exactly as the holding palace reported it. Otherwise `null`. |
+
+## Rows written before 0.3
+
+Old rows are reported honestly rather than upgraded:
+
+- A row with no stored provenance reports `owner.status: "unknown"` and
+  `content_origin.kind: "unknown"`. It may have arrived through an import or a migration, so
+  claiming it was first filed here would be a guess.
+- Its `added_by` is reported verbatim as one `caller_asserted` agent, whatever its shape:
+  - a local label such as `"claude"`;
+  - a hub row's joined `"<token>:<claimed>"` such as `"alice:claude"`;
+  - a hub row's bare token name `"alice"`.
+
+  A joined label is never split, and a bare token name is never promoted to `credential`. Old rows
+  under-claim authentication rather than over-claim it.
+- A hub row written before 0.3 has an authenticated owner when its token carried one, but no
+  `credential`. Its content origin resolves to the hub's own palace ID: the stored `"local"`
+  meant "the palace that stored this row".
+
+Rows written from 0.3 onward record their provenance when they are written:
+- local MCP writes, diary writes and CLI mining store owner `local`, the caller-asserted agent and
+  this palace's ID;
+- hub writes store the token as `credential`, any differing claimed name as `agent`, and the
+  hub's palace ID.
+
+An `added_by` longer than 128 bytes is not stored as a structured agent. Readers then report the
+verbatim `added_by` as the asserted label.
+
+## Following provenance across hops
+
+When the MCP client merges a remote result, it rewrites only what depends on the reader's point of
+view and keeps the remote's own statement intact:
+
+- `held_by` becomes `{ origin: "remote:<name>", palace_id: <the remote's palace ID> }`.
+- `content_origin` is translated from the remote's:
+  - the remote says `local`: you see `federated`, with the remote's palace ID and its drawer ID;
+  - the remote says `federated`: you see `federated` with the **first-filing** palace's ID and
+    record ID unchanged, and `via` naming your remote;
+  - the remote says `unknown`: you see `unknown` with `via` set.
+- `filed`, `source` and the events are copied from the remote's object. They are the remote's
+  statements, not something your palace checked. A remote's `owner.status: "authenticated"` or
+  `credential_authenticated` means the remote says its transport authenticated that identity.
+  How far to believe it depends on how far you trust that remote.
+- `upstream` holds the remote's object verbatim, so a hop can add context but cannot remove the
+  remote's statement of its sources. The one exception is a chain deeper than four levels: it is
+  cut there, and the cut level gains `truncated: true`.
+
+For a chain where C files a drawer, B reads it from C and A reads it from B, A sees
+`content_origin.palace_id` = C's ID and `via: "remote:<A's name for B>"`. B's object is in
+`upstream`, and C's object is inside that.
+
+A remote older than 0.3 sends either no provenance or the earlier redacted `ProvenanceResponse`
+shape. Its results report `content_origin.kind: "federated"` with `palace_id` and `record_id`
+`null`, whatever attribution that shape carries, and the old object verbatim in `upstream`.
+
+## Palace ID
+
+Each palace has a stable ID: a UUIDv4 created the first time the palace is opened and never
+rewritten. It is stored in the `palace_id` key of the SQLite `config` table and shown by
+`agentpalace_status`, CLI `status` and `GET /v1/info`.
+
+The ID is a **label, not proof**: a remote can report any ID it likes. A copied palace directory
+keeps its ID. That is right for backup and restore, but two copies that then diverge share one ID,
+and provenance cannot tell them apart. See [Operator-Standard.md](Operator-Standard.md).
+
+## Recording source attribution
+
+`agentpalace_add_drawer` accepts optional `source_author` (at most 256 bytes) and `source_refs`
+(at most 128 entries, each at most 2048 bytes) when you file a quotation of, or notes on, an
+external document:
+
+```json
+{
+  "wing": "wing_research", "room": "papers",
+  "content": "…quoted passage…",
+  "added_by": "claude",
+  "source_author": "Ada Author",
+  "source_refs": ["https://example.org/paper", "doi:10.0000/example"]
+}
+```
+
+Older servers would silently drop these fields. So when the drawer is routed to a remote (remote
+or `write: both`), that remote must advertise `provenance_v1`, or the add fails and the drawer is
+not stored. See [Federation.md](Federation.md).
+
+## Host responsibilities
+
+The format records what was known when a record was written. These stay with the host:
+
+- authorization: deciding which actions retrieved content may influence;
+- handling untrusted content, including prompt-injection attempts in quoted material;
+- verifying claims; evidence status and corrections are later work (#157 phase B, #156);
+- authenticating agents. `agent` is always a caller assertion, and `credential` identifies only a
+  token holder.
+
+## Research attribution
+
+Issue #157 was motivated by Deepak Akkil et al., *Emergence World: Adversarial Stress-Testing of
+Long-Horizon Multi-Agent Systems*, arXiv:2609.17320v1 (2026), especially sections 5.1.1, 5.1.3 and
+5.9 on retained adversarial content, private-memory use and controls at action boundaries
+([PDF](https://arxiv.org/pdf/2609.17320), [HTML](https://arxiv.org/html/2609.17320v1)). The paper
+motivates tracing where retained information came from. The format on this page is an AgentPalace
+adaptation that the authors did not propose or evaluate, and no security benefit is claimed for
+it.

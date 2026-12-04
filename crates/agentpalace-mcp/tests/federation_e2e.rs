@@ -618,10 +618,10 @@ async fn add_remote_search_combined_delete_remote_roundtrip() {
 
     let results = search_shared["results"].as_array().expect("results must be array");
     assert!(!results.is_empty(), "search wing_shared must return results");
-    let hub_result = results.iter().find(|r| r["origin"].as_str() == Some("hub"));
+    let hub_result = results.iter().find(|r| r["origin"].as_str() == Some("remote:hub"));
     assert!(
         hub_result.is_some(),
-        "search wing_shared must contain a result with origin=hub; results: {results:?}"
+        "search wing_shared must contain a result with origin=remote:hub; results: {results:?}"
     );
 
     // ── 4. Search with no wing filter → both origins ─────────────────────────
@@ -642,7 +642,7 @@ async fn add_remote_search_combined_delete_remote_roundtrip() {
     let has_local = all_results
         .iter()
         .any(|r| r["origin"].as_str() == Some("local") || r.get("origin").is_none());
-    let has_hub = all_results.iter().any(|r| r["origin"].as_str() == Some("hub"));
+    let has_hub = all_results.iter().any(|r| r["origin"].as_str() == Some("remote:hub"));
     assert!(has_local, "global search must include local result; results: {all_results:?}");
     assert!(has_hub, "global search must include hub result; results: {all_results:?}");
 
@@ -683,7 +683,7 @@ async fn add_remote_search_combined_delete_remote_roundtrip() {
     .await;
     let after_results = search_after["results"].as_array().expect("results must be array");
     assert!(
-        !after_results.iter().any(|r| r["origin"].as_str() == Some("hub")),
+        !after_results.iter().any(|r| r["origin"].as_str() == Some("remote:hub")),
         "deleted hub drawer must no longer appear in search; results: {after_results:?}"
     );
 }
@@ -874,7 +874,7 @@ async fn different_embedding_profiles_per_side() {
         !profile_results.is_empty(),
         "search wing_profiles must return results; got: {search_profiles}"
     );
-    let hub_hit = profile_results.iter().any(|r| r["origin"].as_str() == Some("hub"));
+    let hub_hit = profile_results.iter().any(|r| r["origin"].as_str() == Some("remote:hub"));
     assert!(hub_hit, "search wing_profiles must include hub origin; results: {profile_results:?}");
 
     // Global search (no wing) → must include both origins.
@@ -889,7 +889,7 @@ async fn different_embedding_profiles_per_side() {
     assert!(!global_results.is_empty(), "global search must return results");
 
     let origins: Vec<&str> = global_results.iter().filter_map(|r| r["origin"].as_str()).collect();
-    let has_hub = origins.iter().any(|&o| o == "hub");
+    let has_hub = origins.iter().any(|&o| o == "remote:hub");
     let has_local = origins.iter().any(|&o| o == "local");
     // The key assertion: both origins are present in the combined result set,
     // even though each side ranks with a different embedding profile.

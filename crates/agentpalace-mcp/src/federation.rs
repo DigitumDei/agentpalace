@@ -411,10 +411,13 @@ impl FederationRouter {
                 };
                 match api.search_drawers(req).await {
                     Ok(response) => {
+                        // The remote's palace ID comes from its cached handshake; an
+                        // older remote reports none and provenance says `null`.
+                        let palace_id = api.info().await.ok().and_then(|info| info.palace_id);
                         let results = response
                             .results
                             .into_iter()
-                            .map(|r| drawer_result_to_value(r, &name))
+                            .map(|r| drawer_result_to_value(r, &name, palace_id.as_deref()))
                             .collect();
                         let supports_freshness = if prefer == Freshness::Relevant {
                             None
@@ -531,6 +534,46 @@ impl FederationRouter {
         operation_id: Option<&str>,
         allow_near_duplicate: bool,
     ) -> ToolResult<Option<Value>> {
+        self.add_drawer_remote_with_source(
+            wing,
+            room,
+            content,
+            source_file,
+            added_by,
+            route,
+            duplicate_threshold,
+            operation_id,
+            allow_near_duplicate,
+            &SourceAttribution::default(),
+        )
+        .await
+    }
+
+    /// Whether `remote` advertises `capability`. `None` when the remote is not
+    /// configured or its handshake could not be read.
+    pub async fn remote_has_capability(&self, remote: &str, capability: &str) -> Option<bool> {
+        let api = self.remotes.get(remote)?;
+        api.has_capability(capability).await.ok().flatten()
+    }
+
+    /// [`Self::add_drawer_remote_with_operation`] plus the caller's source
+    /// attribution (#157). Source fields are sent only to a remote that
+    /// advertises `provenance_v1`; for any other remote the write fails with
+    /// `InvalidParams` rather than storing the drawer without its attribution,
+    /// because older servers silently ignore unknown request fields.
+    pub async fn add_drawer_remote_with_source(
+        &self,
+        wing: &str,
+        room: &str,
+        content: &str,
+        source_file: &str,
+        added_by: &str,
+        route: &ResolvedRouteRule,
+        duplicate_threshold: f32,
+        operation_id: Option<&str>,
+        allow_near_duplicate: bool,
+        source: &SourceAttribution,
+    ) -> ToolResult<Option<Value>> {
         // ── Diary guard: diary-shaped drawers never write remotely ──────────
         if wing == SHARED_AGENT_DIARY_WING
             || room == DIARY_ROOM
@@ -558,6 +601,16 @@ impl FederationRouter {
         let Some(api) = self.remotes.get(remote_name) else {
             return Ok(None);
         };
+
+        if !source.is_empty() {
+            let supported = matches!(
+                api.has_capability(agentpalace_federation::PROVENANCE_V1_CAPABILITY).await,
+                Ok(Some(true))
+            );
+            if !supported {
+                return Err(source_unsupported_error(remote_name));
+            }
+        }
 
         let generated_op_id = generate_operation_id();
         let effective_operation_id =
@@ -615,6 +668,8 @@ impl FederationRouter {
         }
 
         let req = AddDrawerRequest {
+            source_author: source.author.clone(),
+            source_refs: source.refs.clone(),
             wing: wing.to_owned(),
             room: room.to_owned(),
             content: content.to_owned(),
@@ -771,6 +826,8 @@ impl FederationRouter {
         };
 
         let req = AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: wing.to_owned(),
             room: room.to_owned(),
             content: content.to_owned(),
@@ -861,12 +918,27 @@ impl FederationRouter {
                 };
                 match api.check_duplicate(req).await {
                     Ok(resp) => {
+                        let palace_id = api.info().await.ok().and_then(|info| info.palace_id);
                         let matches = resp.matches.as_array().cloned().unwrap_or_default();
                         matches
                             .into_iter()
                             .map(|mut m| {
+                                let provenance = agentpalace_core::RecordProvenance::from_remote(
+                                    &name,
+                                    palace_id.as_deref(),
+                                    m.get("id").and_then(Value::as_str).unwrap_or_default(),
+                                    m.get("provenance"),
+                                    &agentpalace_core::RemoteRowFacts {
+                                        filed_at: m
+                                            .get("filed_at")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned),
+                                        ..agentpalace_core::RemoteRowFacts::default()
+                                    },
+                                );
                                 if let Some(obj) = m.as_object_mut() {
                                     obj.insert("origin".to_owned(), json!(name));
+                                    obj.insert("provenance".to_owned(), provenance.to_value());
                                 }
                                 m
                             })
@@ -2583,7 +2655,34 @@ fn merge_kg_timeline(local: Value, mut remote: Value, remote_name: &str) -> Valu
 /// Format a remote name as an `origin` label, guarding against a doubled
 /// `remote:` prefix in case a configured remote name already carries one.
 fn format_remote_origin(name: &str) -> String {
-    if name.starts_with("remote:") { name.to_owned() } else { format!("remote:{name}") }
+    agentpalace_core::remote_origin(name)
+}
+
+/// Source attribution a caller supplies when filing a drawer (#157): the author
+/// of the original source and references to it. Validated by the caller with the
+/// shared provenance bounds before it reaches the router.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceAttribution {
+    /// Author of the original source, if given.
+    pub author: Option<String>,
+    /// References to the original source (URLs, paths, citations).
+    pub refs: Vec<String>,
+}
+
+impl SourceAttribution {
+    /// True when no source attribution was supplied.
+    pub fn is_empty(&self) -> bool {
+        self.author.is_none() && self.refs.is_empty()
+    }
+}
+
+/// The error returned when source attribution targets a remote that cannot store it.
+pub(crate) fn source_unsupported_error(remote: &str) -> ToolError {
+    ToolError::InvalidParams(format!(
+        "remote `{remote}` does not advertise `{}`, so it would silently drop `source_author`/`source_refs`; \
+         the drawer was not filed. Retry without source fields, or upgrade the remote",
+        agentpalace_federation::PROVENANCE_V1_CAPABILITY
+    ))
 }
 
 /// Return whether a remote's HTTP 409 is the semantic duplicate response.  Federation errors
@@ -2803,7 +2902,32 @@ fn kg_timeline_dedup_key(row: &Value) -> String {
 
 // ─── Search helpers ─────────────────────────────────────────────────────────
 
-fn drawer_result_to_value(result: RemoteDrawerResult, origin: &str) -> Value {
+/// Convert one remote search result into the client's JSON shape.
+///
+/// `origin` is reported as `remote:<name>`, matching the change feed and wake-up.
+/// `provenance` is always present: the remote's own object is translated to the
+/// reader's point of view and kept verbatim as `upstream` (see
+/// [`agentpalace_core::RecordProvenance::from_remote`]).
+fn drawer_result_to_value(
+    result: RemoteDrawerResult,
+    remote_name: &str,
+    remote_palace_id: Option<&str>,
+) -> Value {
+    let facts = agentpalace_core::RemoteRowFacts {
+        filed_at: result.filed_at.clone(),
+        ingest_mode: result.ingest_mode.clone(),
+        source_file: result.source_file.clone(),
+        date: result.date.clone(),
+        stale: result.stale,
+        added_by: result.added_by.clone(),
+    };
+    let provenance = agentpalace_core::RecordProvenance::from_remote(
+        remote_name,
+        remote_palace_id,
+        &result.drawer_id,
+        result.provenance.as_ref(),
+        &facts,
+    );
     let mut v = json!({
         "drawer_id": result.drawer_id,
         "wing": result.wing,
@@ -2811,15 +2935,11 @@ fn drawer_result_to_value(result: RemoteDrawerResult, origin: &str) -> Value {
         "similarity": crate::round_similarity(result.score),
         "text": result.content,
         "source_file": result.source_file,
-        "origin": origin,
+        "origin": format_remote_origin(remote_name),
+        "provenance": provenance.to_value(),
     });
     if let Some(c) = &result.content_hash {
         v["content_hash"] = json!(c);
-    }
-    // The server already redacts provider issuer/subject; pass its shape through
-    // unchanged so the caller sees the hub's authenticated attribution.
-    if let Some(provenance) = result.provenance {
-        v["provenance"] = provenance;
     }
     if result.stale {
         v["stale"] = json!(true);
@@ -5214,11 +5334,12 @@ mod tests {
         assert_eq!(results[0]["text"], "local hit");
         assert!(!results[0]["origin"].is_null());
         assert_eq!(results[1]["text"], "remote hit");
-        assert_eq!(results[1]["origin"], "alpha");
+        // 0.3 (#157): drawer search spells remote origins like the change feed.
+        assert_eq!(results[1]["origin"], "remote:alpha");
     }
 
     #[tokio::test]
-    async fn search_passes_remote_attribution_through_unchanged() {
+    async fn search_keeps_remote_attribution_verbatim_as_upstream() {
         // Shape of the server's redacted `ProvenanceResponse`.
         let owner =
             json!({"id": "owner-a", "email_at_write": "a@example.test", "status": "authenticated"});
@@ -5246,8 +5367,23 @@ mod tests {
         let result = result.expect("remote search succeeds");
         let results = result["results"].as_array().expect("results array");
 
-        assert_eq!(results[0]["provenance"], provenance);
-        assert!(results[1].get("provenance").is_none(), "legacy row must omit provenance");
+        // An older hub's redacted response is kept byte for byte under `upstream`;
+        // the outer object is the reader's view of it (#157).
+        let attributed = &results[0]["provenance"];
+        assert_eq!(attributed["format"], 1);
+        assert_eq!(attributed["upstream"], provenance);
+        assert_eq!(attributed["held_by"]["origin"], "remote:alpha");
+        assert_eq!(attributed["content_origin"]["kind"], "federated");
+        assert_eq!(attributed["content_origin"]["palace_id"], Value::Null);
+        assert_eq!(attributed["content_origin"]["via"], "remote:alpha");
+        assert_eq!(attributed["filed"]["owner"]["status"], "authenticated");
+        assert_eq!(attributed["filed"]["owner"]["id"], "owner-a");
+
+        // A legacy row still gets provenance, with unknowns stated rather than omitted.
+        let legacy = &results[1]["provenance"];
+        assert_eq!(legacy["upstream"], Value::Null, "{legacy}");
+        assert_eq!(legacy["filed"]["owner"]["status"], "unknown", "{legacy}");
+        assert_eq!(legacy["content_origin"]["kind"], "federated", "{legacy}");
     }
 
     #[tokio::test]
@@ -6004,7 +6140,7 @@ mod tests {
             date: None,
             ingest_mode: None,
         };
-        let legacy = drawer_result_to_value(base.clone(), "alpha");
+        let legacy = drawer_result_to_value(base.clone(), "alpha", None);
         for key in ["filed_at", "date", "ingest_mode"] {
             assert!(legacy.get(key).is_none(), "{key} must be absent from an older remote: {legacy}");
         }
@@ -6016,6 +6152,7 @@ mod tests {
                 ..base
             },
             "alpha",
+            Some("palace-alpha"),
         );
         assert_eq!(current["filed_at"], "2026-09-30T12:00:00Z");
         assert_eq!(current["date"], "2026-09-29");
@@ -6042,6 +6179,8 @@ mod tests {
         };
         assert!(serde_json::to_value(&search).unwrap().get("prefer").is_none());
         let add = AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "w".to_owned(),
             room: "r".to_owned(),
             content: "c".to_owned(),

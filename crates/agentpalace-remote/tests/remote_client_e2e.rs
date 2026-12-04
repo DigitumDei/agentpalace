@@ -127,6 +127,8 @@ async fn round_trip_drawers_and_changes() {
     // add_drawer → success true, drawer_id Some
     let add_resp = client
         .add_drawer(AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "wing_rt".to_owned(),
             room: "general".to_owned(),
             content: "round trip e2e distinctive drawer content xyzzy".to_owned(),
@@ -274,6 +276,8 @@ async fn duplicate_add_is_remote_rejected_409() {
     let client = client_for(addr, Some(TEST_TOKEN));
 
     let req = AddDrawerRequest {
+        source_author: None,
+        source_refs: Vec::new(),
         wing: "wing_dup".to_owned(),
         room: "test".to_owned(),
         content: "duplicate detection e2e test content unique quux".to_owned(),
@@ -315,6 +319,8 @@ async fn diary_write_is_remote_rejected() {
     // Diary room "diary" inside wing_agents → 422 UNPROCESSABLE_ENTITY
     let result = client
         .add_drawer(AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "wing_agents".to_owned(),
             room: "diary".to_owned(),
             content: "diary entry content via federation".to_owned(),
@@ -1026,6 +1032,8 @@ async fn replication_wire_fields_accepted_by_server() {
 
     let add_resp = client
         .add_drawer(AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "wing_repl".to_owned(),
             room: "general".to_owned(),
             content: "replication wire field e2e distinctive content zorblat".to_owned(),
@@ -1045,6 +1053,8 @@ async fn replication_wire_fields_accepted_by_server() {
 
     // Omitting the operation id (the old shape) must behave identically.
     let again = client.add_drawer(AddDrawerRequest {
+        source_author: None,
+        source_refs: Vec::new(),
         wing: "wing_repl".to_owned(),
         room: "general".to_owned(),
         content: "replication wire field e2e second distinctive content zorblat2".to_owned(),

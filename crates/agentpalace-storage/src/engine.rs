@@ -30,6 +30,8 @@ use time::{Duration, OffsetDateTime};
 #[derive(Debug, Clone)]
 pub struct StorageEngine {
     layout: StorageLayout,
+    /// Stable palace identifier from the `config` table (see `ensure_palace_id`).
+    palace_id: String,
     drawer_store: LanceDrawerStore,
     operational_store: SqliteOperationalStore,
     receipt_store: MutationReceiptStore,
@@ -50,9 +52,13 @@ pub struct StorageEngine {
 impl StorageEngine {
     pub async fn open(root: impl AsRef<Path>, profile: EmbeddingProfile) -> Result<Self> {
         let layout = StorageLayout::new(root);
+        let operational_store = SqliteOperationalStore::new(&layout.sqlite_path);
+        operational_store.ensure_schema()?;
+        let palace_id = operational_store.ensure_palace_id()?;
         let engine = Self {
+            palace_id,
             drawer_store: LanceDrawerStore::new(&layout.lancedb_dir, profile),
-            operational_store: SqliteOperationalStore::new(&layout.sqlite_path),
+            operational_store,
             receipt_store: MutationReceiptStore::new(&layout.sqlite_path),
             layout,
             stale_after: Duration::hours(1),
@@ -64,7 +70,6 @@ impl StorageEngine {
             test_tier_1_wait: Arc::new(Mutex::new(None)),
         };
 
-        engine.operational_store.ensure_schema()?;
         engine.drawer_store.ensure_schema().await?;
         engine.receipt_store.ensure_schema()?;
         engine.reconcile().await?;
@@ -73,6 +78,14 @@ impl StorageEngine {
 
     pub fn layout(&self) -> &StorageLayout {
         &self.layout
+    }
+
+    /// This palace's stable ID: a UUIDv4 created on first open and never rewritten.
+    ///
+    /// It labels the palace in provenance and on `/v1/info`. It is not a credential:
+    /// a remote can report any ID, so it grants nothing.
+    pub fn palace_id(&self) -> &str {
+        &self.palace_id
     }
 
     pub fn drawer_store(&self) -> &LanceDrawerStore {
@@ -1178,6 +1191,38 @@ mod tests {
             view_metadata: None,
             provenance: None,
         }
+    }
+
+    #[tokio::test]
+    async fn palace_id_is_created_once_and_survives_reopen() {
+        let tempdir = tempdir().unwrap();
+        let first = StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        let id = first.palace_id().to_owned();
+        assert_eq!(id.len(), 36, "hyphenated UUID: {id}");
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+        drop(first);
+
+        let reopened =
+            StorageEngine::open(tempdir.path(), EmbeddingProfile::Balanced).await.unwrap();
+        assert_eq!(reopened.palace_id(), id);
+        // A second ensure call never rewrites the stored value.
+        assert_eq!(reopened.operational_store().ensure_palace_id().unwrap(), id);
+    }
+
+    #[tokio::test]
+    async fn racing_first_opens_converge_on_one_palace_id() {
+        let tempdir = tempdir().unwrap();
+        let path = tempdir.path().to_path_buf();
+        let store = crate::sqlite::SqliteOperationalStore::new(
+            &crate::types::StorageLayout::new(&path).sqlite_path,
+        );
+        store.ensure_schema().unwrap();
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> =
+                (0..4).map(|_| scope.spawn(|| store.ensure_palace_id().unwrap())).collect();
+            handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+        });
+        assert!(ids.windows(2).all(|pair| pair[0] == pair[1]), "{ids:?}");
     }
 
     #[tokio::test]

@@ -77,6 +77,26 @@ Presence checks used by the CLI:
 
 If neither exists, the CLI treats the palace as missing and prints bootstrap guidance.
 
+### Palace ID
+
+From 0.3 each palace has a stable ID: a UUIDv4 created the first time any binary opens it,
+stored in `storage.sqlite3` (`config` table, key `palace_id`), and never rewritten. CLI
+`status`, MCP `agentpalace_status` and the server's `GET /v1/info` show it, and drawer
+provenance uses it to name the palace where content was first filed (see
+[Provenance.md](Provenance.md)).
+
+- Restoring a backup, or moving a palace to another machine, keeps its ID. That is intended:
+  it is the same palace.
+- A copy that is then used **alongside** the original, diverging from it, shares the original's
+  ID, and provenance cannot tell the two apart. There is no command to regenerate the ID. For a
+  genuinely separate palace, start a fresh one with `init` and mine or import into it instead of
+  copying the directory.
+- The ID is a label, not a credential. A remote can report any ID, and nothing is authorized by
+  it.
+- Upgrading to 0.3 adds the ID and starts writing the new provenance fields. Older binaries
+  reject rows written by 0.3, so back up before upgrading and do not downgrade a palace that 0.3
+  has written to.
+
 ## Model Acquisition And Warm Cache
 
 Operational rule:

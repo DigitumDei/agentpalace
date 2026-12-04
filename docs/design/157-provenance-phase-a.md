@@ -348,3 +348,20 @@ Multiple derivation sources and corrected or retracted records are phase B (item
 - **`docs/Mined-Storage.md`:** `provenance_json` is now populated on local writes, and the
   `palace_id` config key exists.
 - **`docs/Operator-Standard.md`:** what the palace ID is, and the copied-palace limitation.
+
+## Implementation notes
+
+These are the places where the implementation differs from the text above, and why.
+
+- **No `invalid: true` flag (rule 9).** The drawer store already fails closed: a stored
+  `provenance_json` that does not parse makes the read return an error ("invalid drawer
+  provenance", `crates/agentpalace-storage/src/lance.rs`) rather than a legacy-looking row. A
+  corrupt row therefore never passes as legacy, which is what rule 9 asked for, and the format
+  has no `invalid` field.
+- **Long `added_by` values.** `added_by` has never been length-bounded, while an agent name in
+  provenance is limited to 128 bytes. On local and hub writes, a label that does not fit is left
+  out of the structured `agent` instead of failing the write. Readers then report the row's
+  verbatim `added_by` as the asserted label.
+- **`check_duplicate` origin spelling.** Decision 4 changes drawer *search*. The `origin` on
+  `agentpalace_check_duplicate` matches, and on remote add responses, keeps the bare remote name.
+  Their `provenance.held_by.origin` uses `remote:<name>`.

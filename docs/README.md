@@ -22,6 +22,8 @@ see [Migration](Migration.md) before upgrading a MemPalace installation.
 - [CLI Surface](CLI-Surface.md) — every `agentpalace` command and flag
 - [Config Schema](Config-Schema.md) — `config.json`, `projects.json`, `agentpalace.yaml`, env overrides
 - [Mined Storage](Mined-Storage.md) — locator model, repository views, stale semantics, discovery rules
+- [Provenance](Provenance.md) — the provenance object on every drawer result: holder, content origin, credential versus asserted agent, sources, palace ID
+- [Provenance phase A design](design/157-provenance-phase-a.md) — the decided design behind it (#157)
 - [Self-Continuity Across Models](Self-Continuity.md) — lineages, reviewed self-observations,
   identity packets, and model/harness migrations
 - [Federation](Federation.md) — server, client routing, federated and branch-aware mining

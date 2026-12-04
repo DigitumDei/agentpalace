@@ -433,7 +433,7 @@ async fn public_gateway_enforces_current_roles_and_persists_owner_provenance() {
     let search: Value = search.json().await.expect("search JSON");
     assert_eq!(search_status, StatusCode::OK, "{search}");
     assert_eq!(
-        search["results"][0]["provenance"]["creator"]["id"],
+        search["results"][0]["provenance"]["filed"]["owner"]["id"],
         owner_a.admission.owner.id.as_str()
     );
 
@@ -595,7 +595,7 @@ async fn public_gateway_enforces_current_roles_and_persists_owner_provenance() {
     let search_after_restart: Value =
         search_after_restart.json().await.expect("persisted ingest search");
     assert_eq!(
-        search_after_restart["results"][0]["provenance"]["creator"]["id"],
+        search_after_restart["results"][0]["provenance"]["filed"]["owner"]["id"],
         owner_a.admission.owner.id.as_str()
     );
     restarted_task.abort();

@@ -1,0 +1,835 @@
+//! Read-side provenance for drawer results (issue #157 phase A, format 1).
+//!
+//! [`RecordProvenance`] is the one object every drawer-returning retrieval path
+//! emits as `provenance`: local MCP, the CLI, the HTTP server, and combined
+//! results merged by the MCP client. It is assembled at read time from the
+//! stored row plus the reader's point of view, so the same record has the same
+//! field meanings on every path. The contract is documented in
+//! `docs/Provenance.md`; the design is `docs/design/157-provenance-phase-a.md`.
+//!
+//! The format separates who *holds* a copy (reader-relative, never stored) from
+//! where the content was *first filed*, keeps credential-authenticated
+//! identities apart from caller-asserted labels, and states unknown values as
+//! explicit nulls. It describes where material came from; it grants nothing.
+//! No field here is authorization, and the format is not a prompt-injection
+//! defence.
+//!
+//! Motivation (not the format itself) credited to Deepak Akkil et al.,
+//! *Emergence World: Adversarial Stress-Testing of Long-Horizon Multi-Agent
+//! Systems*, arXiv:2609.17320v1 (2026). The format is an AgentPalace adaptation
+//! that the authors did not propose or evaluate.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::provenance::{
+    AgentAssurance, AgentName, OwnerIdentity, OwnerSummary, PersistedProvenance,
+    ProvenanceResponse, ProvenanceResponseEvent, SourceAuthor, SourceReference, StorageOrigin,
+};
+use crate::search::DrawerRecord;
+
+/// Format number written in every [`RecordProvenance`].
+pub const RECORD_PROVENANCE_FORMAT: u32 = 1;
+
+/// Maximum number of nested `upstream` objects kept on one result. Deeper
+/// chains are cut at this depth and the cut level reports `truncated: true`.
+pub const MAX_UPSTREAM_DEPTH: usize = 4;
+
+/// The `held_by.origin` value for a copy held by the answering palace itself.
+pub const LOCAL_ORIGIN: &str = "local";
+
+/// Sentinel `origin_id` that rows written before 0.3 store for "this palace".
+pub const LEGACY_LOCAL_ORIGIN_ID: &str = "local";
+
+/// Format a remote's configured name as a reader-relative origin, `remote:<name>`.
+pub fn remote_origin(name: &str) -> String {
+    if name.starts_with("remote:") { name.to_owned() } else { format!("remote:{name}") }
+}
+
+/// Which palace holds the copy that answered, from the reader's point of view.
+///
+/// Computed at read time; never stored and never taken from a remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldBy {
+    /// `"local"` or `"remote:<name>"`, using the reader's own name for the remote.
+    pub origin: String,
+    /// Palace ID of the holding palace, or `null` when it is not known (for
+    /// example an older remote that does not report one).
+    pub palace_id: Option<String>,
+}
+
+/// Whether the content was first filed here, elsewhere, or somewhere unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentOriginKind {
+    /// First filed on the palace that holds this copy.
+    Local,
+    /// First filed on another palace and reached this one through federation.
+    Federated,
+    /// Not recorded. Rows written before 0.3 without stored provenance report this.
+    Unknown,
+}
+
+/// Where the content was first filed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentOrigin {
+    /// Local, federated or unknown.
+    pub kind: ContentOriginKind,
+    /// Palace ID of the palace where the content was first filed, or `null`.
+    pub palace_id: Option<String>,
+    /// The record's ID on that palace when it differs from this copy, or `null`.
+    pub record_id: Option<String>,
+    /// For content that crossed a hop: the reader-relative `remote:<name>` it came
+    /// through. `null` for content first filed on the holding palace.
+    pub via: Option<String>,
+}
+
+impl ContentOrigin {
+    fn unknown() -> Self {
+        Self { kind: ContentOriginKind::Unknown, palace_id: None, record_id: None, via: None }
+    }
+}
+
+/// An agent or credential label with its assurance level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLabel {
+    /// The label, verbatim.
+    pub name: String,
+    /// `caller_asserted` or `credential_authenticated`.
+    pub assurance: AgentAssurance,
+}
+
+impl AgentLabel {
+    fn asserted(name: impl Into<String>) -> Self {
+        Self { name: name.into(), assurance: AgentAssurance::CallerAsserted }
+    }
+
+    fn credential(name: &AgentName) -> Self {
+        Self { name: name.to_string(), assurance: AgentAssurance::CredentialAuthenticated }
+    }
+}
+
+/// Who filed the record and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiledProvenance {
+    /// Filing time (RFC 3339, UTC). For mined rows this is the mining time.
+    pub at: Option<String>,
+    /// How the row was written (`mcp`, `diary`, `projects`, `federation_write`, ...).
+    pub mode: Option<String>,
+    /// Owner status: authenticated, local or unknown. Never inferred from an agent.
+    pub owner: OwnerSummary,
+    /// Credential identity the transport authenticated, or `null`.
+    pub credential: Option<AgentLabel>,
+    /// Caller-asserted agent label, or `null`.
+    pub agent: Option<AgentLabel>,
+}
+
+/// What the content cites as its source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceProvenance {
+    /// Source file path as stored, or `null`.
+    pub file: Option<String>,
+    /// Author of the original source, or `null`.
+    pub author: Option<SourceAuthor>,
+    /// References recorded for the source. Empty means none were recorded, which
+    /// is not evidence that the content has no source.
+    pub refs: Vec<SourceReference>,
+    /// Authored or event date (`YYYY-MM-DD`), or `null`.
+    pub date: Option<String>,
+    /// `true` when a mined source file changed since mining.
+    pub stale: bool,
+}
+
+/// Provenance format 1 for one drawer result. See the module documentation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordProvenance {
+    /// Always [`RECORD_PROVENANCE_FORMAT`].
+    pub format: u32,
+    /// Which palace holds the copy that answered.
+    pub held_by: HeldBy,
+    /// Where the content was first filed.
+    pub content_origin: ContentOrigin,
+    /// Who filed it and when.
+    pub filed: FiledProvenance,
+    /// What it cites as its source.
+    pub source: SourceProvenance,
+    /// Later redacted attribution events.
+    #[serde(default)]
+    pub history: Vec<ProvenanceResponseEvent>,
+    /// Attributed deletion, if any.
+    #[serde(default)]
+    pub deleted_by: Option<ProvenanceResponseEvent>,
+    /// Attributed invalidation, if any.
+    #[serde(default)]
+    pub invalidated_by: Option<ProvenanceResponseEvent>,
+    /// The provenance object exactly as the holding palace reported it, when the
+    /// record crossed a hop; otherwise `null`.
+    #[serde(default)]
+    pub upstream: Option<Value>,
+    /// `true` when `upstream` nesting was cut at [`MAX_UPSTREAM_DEPTH`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Row columns used when a remote result carries no format-1 provenance.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteRowFacts {
+    /// `filed_at` as the remote reported it.
+    pub filed_at: Option<String>,
+    /// `ingest_mode` as the remote reported it.
+    pub ingest_mode: Option<String>,
+    /// `source_file` as the remote reported it.
+    pub source_file: Option<String>,
+    /// `date` as the remote reported it.
+    pub date: Option<String>,
+    /// Whether the remote reported the row stale.
+    pub stale: bool,
+    /// `added_by` as the remote reported it (older servers send none).
+    pub added_by: Option<String>,
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() { None } else { Some(value.to_owned()) }
+}
+
+fn format_utc(value: OffsetDateTime) -> Option<String> {
+    value.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()
+}
+
+/// The legacy `added_by` label, reported verbatim as one caller-asserted agent
+/// whatever its shape (local label, joined `token:claimed`, or bare token name).
+fn legacy_agent(added_by: &str) -> Option<AgentLabel> {
+    non_empty(added_by).map(AgentLabel::asserted)
+}
+
+fn content_origin_from_stored(stored: &PersistedProvenance) -> ContentOrigin {
+    if let Some(original) = &stored.federated_original {
+        return ContentOrigin {
+            kind: ContentOriginKind::Federated,
+            palace_id: None,
+            record_id: original.record_id.clone(),
+            via: Some(original.origin.origin_id().to_owned()),
+        };
+    }
+    match &stored.storage_origin {
+        StorageOrigin::Local(local) => ContentOrigin {
+            kind: ContentOriginKind::Local,
+            // The pre-0.3 sentinel is resolved later by `apply_local_palace_id`.
+            palace_id: if local.origin_id() == LEGACY_LOCAL_ORIGIN_ID {
+                None
+            } else {
+                Some(local.origin_id().to_owned())
+            },
+            record_id: None,
+            via: None,
+        },
+        StorageOrigin::Federated(federated) => ContentOrigin {
+            kind: ContentOriginKind::Federated,
+            palace_id: None,
+            record_id: federated.original_record_id().map(str::to_owned),
+            via: Some(federated.origin_id().to_owned()),
+        },
+    }
+}
+
+impl RecordProvenance {
+    /// Build the provenance of a row held by the answering palace.
+    ///
+    /// `held_by.palace_id` and a pre-0.3 `"local"` content-origin sentinel stay
+    /// `null` until [`RecordProvenance::apply_local_palace_id`] supplies the
+    /// answering palace's ID.
+    pub fn for_local_record(record: &DrawerRecord, stale: bool) -> Self {
+        let source_file = non_empty(&record.source_file);
+        let date = record.date.map(|date| {
+            format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())
+        });
+        let filed_at = format_utc(record.filed_at);
+        let mode = non_empty(&record.ingest_mode);
+        match &record.provenance {
+            Some(stored) => {
+                let response = stored.response();
+                let creator = &stored.creator;
+                let credential = creator.credential.as_ref().map(AgentLabel::credential);
+                let agent = match (&creator.agent, &creator.credential) {
+                    (Some(agent), _) => Some(AgentLabel {
+                        name: agent.agent_name.to_string(),
+                        assurance: agent.assurance,
+                    }),
+                    // A structured credential with no structured claim. Nothing was
+                    // asserted when `added_by` is just the token name; otherwise the
+                    // claim did not fit an `AgentName`, so report the verbatim label.
+                    (None, Some(credential)) => {
+                        if record.added_by == credential.as_str() {
+                            None
+                        } else {
+                            legacy_agent(&record.added_by)
+                        }
+                    }
+                    // Pre-0.3 rows carry neither: fall back to the verbatim label.
+                    (None, None) => legacy_agent(&record.added_by),
+                };
+                Self {
+                    format: RECORD_PROVENANCE_FORMAT,
+                    held_by: HeldBy { origin: LOCAL_ORIGIN.to_owned(), palace_id: None },
+                    content_origin: content_origin_from_stored(stored),
+                    filed: FiledProvenance {
+                        at: filed_at,
+                        mode,
+                        owner: OwnerSummary::from_identity(&creator.owner),
+                        credential,
+                        agent,
+                    },
+                    source: SourceProvenance {
+                        file: source_file,
+                        author: stored.source_author.clone(),
+                        refs: stored.source_refs.clone(),
+                        date,
+                        stale,
+                    },
+                    history: response.history,
+                    deleted_by: response.deleted_by,
+                    invalidated_by: response.invalidated_by,
+                    upstream: None,
+                    truncated: false,
+                }
+            }
+            None => Self {
+                format: RECORD_PROVENANCE_FORMAT,
+                held_by: HeldBy { origin: LOCAL_ORIGIN.to_owned(), palace_id: None },
+                content_origin: ContentOrigin::unknown(),
+                filed: FiledProvenance {
+                    at: filed_at,
+                    mode,
+                    owner: OwnerSummary::from_identity(&OwnerIdentity::Unknown),
+                    credential: None,
+                    agent: legacy_agent(&record.added_by),
+                },
+                source: SourceProvenance {
+                    file: source_file,
+                    author: None,
+                    refs: Vec::new(),
+                    date,
+                    stale,
+                },
+                history: Vec::new(),
+                deleted_by: None,
+                invalidated_by: None,
+                upstream: None,
+                truncated: false,
+            },
+        }
+    }
+
+    /// Fill in the answering palace's ID for a locally held row: `held_by` and a
+    /// local content origin whose ID is not recorded (the pre-0.3 `"local"`
+    /// sentinel, which meant "the palace that stored this row").
+    pub fn apply_local_palace_id(&mut self, palace_id: &str) {
+        if self.held_by.origin == LOCAL_ORIGIN && self.held_by.palace_id.is_none() {
+            self.held_by.palace_id = Some(palace_id.to_owned());
+        }
+        if self.content_origin.kind == ContentOriginKind::Local
+            && self.content_origin.palace_id.is_none()
+            && self.content_origin.via.is_none()
+        {
+            self.content_origin.palace_id = Some(palace_id.to_owned());
+        }
+    }
+
+    /// Translate a result that a remote returned into the reader's point of view.
+    ///
+    /// `reported` is the remote's `provenance` value, kept verbatim as `upstream`
+    /// (cut at [`MAX_UPSTREAM_DEPTH`]). A format-1 object supplies `filed`,
+    /// `source` and history, and its content origin is translated: the remote's
+    /// `local` becomes `federated` with the remote's palace ID; `federated` keeps
+    /// the first-filing palace ID; `unknown` stays unknown. Anything else (an
+    /// older server's response, or nothing) yields `federated` with unknown
+    /// palace and record IDs, plus whatever attribution the old shape carries.
+    pub fn from_remote(
+        remote_name: &str,
+        remote_palace_id: Option<&str>,
+        remote_drawer_id: &str,
+        reported: Option<&Value>,
+        facts: &RemoteRowFacts,
+    ) -> Self {
+        let via = remote_origin(remote_name);
+        let held_by =
+            HeldBy { origin: via.clone(), palace_id: remote_palace_id.map(str::to_owned) };
+        let (upstream, truncated) = match reported {
+            Some(value) if !value.is_null() => {
+                let (cut, truncated) = cut_upstream(value);
+                (Some(cut), truncated)
+            }
+            _ => (None, false),
+        };
+
+        let parsed = reported
+            .filter(|value| value.get("format").and_then(Value::as_u64) == Some(1))
+            .and_then(|value| serde_json::from_value::<RecordProvenance>(value.clone()).ok());
+        if let Some(remote) = parsed {
+            let content_origin = match remote.content_origin.kind {
+                ContentOriginKind::Local => ContentOrigin {
+                    kind: ContentOriginKind::Federated,
+                    palace_id: remote
+                        .content_origin
+                        .palace_id
+                        .clone()
+                        .or_else(|| remote.held_by.palace_id.clone())
+                        .or_else(|| remote_palace_id.map(str::to_owned)),
+                    record_id: non_empty(remote_drawer_id),
+                    via: Some(via),
+                },
+                ContentOriginKind::Federated => ContentOrigin {
+                    kind: ContentOriginKind::Federated,
+                    palace_id: remote.content_origin.palace_id.clone(),
+                    record_id: remote.content_origin.record_id.clone(),
+                    via: Some(via),
+                },
+                ContentOriginKind::Unknown => ContentOrigin {
+                    kind: ContentOriginKind::Unknown,
+                    palace_id: None,
+                    record_id: None,
+                    via: Some(via),
+                },
+            };
+            return Self {
+                format: RECORD_PROVENANCE_FORMAT,
+                held_by,
+                content_origin,
+                filed: remote.filed,
+                source: remote.source,
+                history: remote.history,
+                deleted_by: remote.deleted_by,
+                invalidated_by: remote.invalidated_by,
+                upstream,
+                truncated,
+            };
+        }
+
+        // An older server: its redacted `ProvenanceResponse`, or nothing at all.
+        let legacy = reported
+            .and_then(|value| serde_json::from_value::<ProvenanceResponse>(value.clone()).ok());
+        let unknown_owner = OwnerSummary::from_identity(&OwnerIdentity::Unknown);
+        let (owner, credential, agent, author, refs, history, deleted_by, invalidated_by) =
+            match legacy {
+                Some(response) => {
+                    let credential =
+                        response.creator_credential.as_ref().map(AgentLabel::credential);
+                    let agent = match (&response.creator_agent, &credential) {
+                        (Some(agent), _) => Some(AgentLabel {
+                            name: agent.agent_name.to_string(),
+                            assurance: agent.assurance,
+                        }),
+                        (None, Some(_)) => None,
+                        (None, None) => facts.added_by.as_deref().and_then(legacy_agent),
+                    };
+                    (
+                        response.creator,
+                        credential,
+                        agent,
+                        response.source_author,
+                        response.source_refs,
+                        response.history,
+                        response.deleted_by,
+                        response.invalidated_by,
+                    )
+                }
+                None => (
+                    unknown_owner,
+                    None,
+                    facts.added_by.as_deref().and_then(legacy_agent),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                ),
+            };
+        Self {
+            format: RECORD_PROVENANCE_FORMAT,
+            held_by,
+            content_origin: ContentOrigin {
+                kind: ContentOriginKind::Federated,
+                palace_id: None,
+                record_id: None,
+                via: Some(via),
+            },
+            filed: FiledProvenance {
+                at: facts.filed_at.clone(),
+                mode: facts.ingest_mode.clone(),
+                owner,
+                credential,
+                agent,
+            },
+            source: SourceProvenance {
+                file: facts.source_file.clone(),
+                author,
+                refs,
+                date: facts.date.clone(),
+                stale: facts.stale,
+            },
+            history,
+            deleted_by,
+            invalidated_by,
+            upstream,
+            truncated,
+        }
+    }
+
+    /// Serialize to JSON. Infallible in practice: every field is plain data.
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// Depth of the `upstream` chain under `value` (0 when it has none).
+fn upstream_depth(value: &Value) -> usize {
+    let mut depth = 0;
+    let mut current = value;
+    while let Some(next) = current.get("upstream").filter(|next| !next.is_null()) {
+        depth += 1;
+        current = next;
+    }
+    depth
+}
+
+/// Keep `value` verbatim unless nesting it would exceed [`MAX_UPSTREAM_DEPTH`];
+/// then cut the chain at that depth and mark the cut level `truncated: true`.
+fn cut_upstream(value: &Value) -> (Value, bool) {
+    // `value` becomes this result's upstream (depth 1), so its own chain may
+    // add at most MAX_UPSTREAM_DEPTH - 1 more levels.
+    let allowed = MAX_UPSTREAM_DEPTH.saturating_sub(1);
+    if upstream_depth(value) <= allowed {
+        return (value.clone(), false);
+    }
+    let mut cut = value.clone();
+    truncate_at(&mut cut, allowed);
+    (cut, true)
+}
+
+/// Walk `levels` steps down the `upstream` chain and cut it there.
+fn truncate_at(value: &mut Value, levels: usize) {
+    if levels > 0 {
+        if let Some(next) = value.get_mut("upstream").filter(|next| !next.is_null()) {
+            truncate_at(next, levels - 1);
+            return;
+        }
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert("upstream".to_owned(), Value::Null);
+        object.insert("truncated".to_owned(), Value::Bool(true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::provenance::{
+        AgentAttribution, AuthenticatedOwner, OwnerSummaryStatus, ProvenanceAction,
+        ProvenanceHistoryEntry, RecordingTime,
+    };
+    use crate::{DrawerId, RoomId, WingId};
+
+    fn record(
+        added_by: &str,
+        ingest_mode: &str,
+        provenance: Option<PersistedProvenance>,
+    ) -> DrawerRecord {
+        DrawerRecord {
+            id: DrawerId::new("drawer_test").expect("valid id"),
+            wing: WingId::new("wing_test").expect("valid wing"),
+            room: RoomId::new("room").expect("valid room"),
+            hall: None,
+            date: None,
+            source_file: "/src/notes.md".to_owned(),
+            chunk_index: 0,
+            ingest_mode: ingest_mode.to_owned(),
+            extract_mode: None,
+            added_by: added_by.to_owned(),
+            filed_at: datetime!(2026-11-27 09:15 UTC),
+            importance: None,
+            emotional_weight: None,
+            weight: None,
+            content: "text".to_owned(),
+            content_hash: "hash".to_owned(),
+            embedding: Vec::new(),
+            locator: None,
+            view_metadata: None,
+            provenance,
+        }
+    }
+
+    fn stored(
+        owner: OwnerIdentity,
+        origin: StorageOrigin,
+        entry: impl FnOnce(ProvenanceHistoryEntry) -> ProvenanceHistoryEntry,
+    ) -> PersistedProvenance {
+        let at = RecordingTime::try_from(datetime!(2026-11-27 09:15 UTC)).expect("valid time");
+        let creator =
+            entry(ProvenanceHistoryEntry::new(ProvenanceAction::Created, owner.clone(), at));
+        PersistedProvenance::new(
+            creator,
+            owner,
+            None,
+            Vec::new(),
+            origin,
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("valid provenance")
+    }
+
+    fn alice() -> OwnerIdentity {
+        OwnerIdentity::Authenticated(
+            AuthenticatedOwner::parse(
+                "usr_alice",
+                "https://issuer.example",
+                "sub-1",
+                "alice@example.com",
+            )
+            .expect("valid owner"),
+        )
+    }
+
+    #[test]
+    fn legacy_row_reports_explicit_unknowns_and_verbatim_label() {
+        for label in ["claude", "alice:claude", "alice:a:b", "alice"] {
+            let provenance = RecordProvenance::for_local_record(&record(label, "mcp", None), false);
+            let value = provenance.to_value();
+            assert_eq!(value["format"], 1);
+            assert_eq!(value["filed"]["owner"]["status"], "unknown");
+            assert_eq!(value["content_origin"]["kind"], "unknown");
+            assert_eq!(value["filed"]["credential"], Value::Null);
+            assert_eq!(value["filed"]["agent"]["name"], label);
+            assert_eq!(value["filed"]["agent"]["assurance"], "caller_asserted");
+            // Nulls are serialized, not omitted.
+            assert!(
+                value["source"].as_object().is_some_and(|source| source.contains_key("author"))
+            );
+            assert!(value.as_object().is_some_and(|object| object.contains_key("upstream")));
+        }
+    }
+
+    #[test]
+    fn local_write_reports_local_owner_and_own_palace() {
+        let provenance = stored(
+            OwnerIdentity::Local,
+            StorageOrigin::local("palace-a").expect("origin"),
+            |entry| entry.with_agent(AgentAttribution::caller_asserted("claude").expect("agent")),
+        );
+        let mut result =
+            RecordProvenance::for_local_record(&record("claude", "mcp", Some(provenance)), false);
+        result.apply_local_palace_id("palace-a");
+        assert_eq!(result.filed.owner.status, OwnerSummaryStatus::Local);
+        assert_eq!(result.content_origin.kind, ContentOriginKind::Local);
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-a"));
+        assert_eq!(result.held_by.palace_id.as_deref(), Some("palace-a"));
+        assert_eq!(result.filed.agent, Some(AgentLabel::asserted("claude")));
+        assert_eq!(result.filed.credential, None);
+    }
+
+    #[test]
+    fn legacy_local_sentinel_resolves_to_the_answering_palace() {
+        let provenance = stored(alice(), StorageOrigin::local_default(), |entry| entry);
+        let mut result = RecordProvenance::for_local_record(
+            &record("alice:claude", "federation_write", Some(provenance)),
+            false,
+        );
+        assert_eq!(result.content_origin.palace_id, None);
+        result.apply_local_palace_id("hub-palace");
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("hub-palace"));
+        // A pre-0.3 hub row: no structured credential, so the joined label stays asserted.
+        assert_eq!(result.filed.credential, None);
+        assert_eq!(result.filed.agent, Some(AgentLabel::asserted("alice:claude")));
+        assert_eq!(result.filed.owner.status, OwnerSummaryStatus::Authenticated);
+    }
+
+    #[test]
+    fn hub_write_keeps_credential_and_agent_apart() {
+        let token = AgentName::new("alice").expect("name");
+        let with_claim = stored(alice(), StorageOrigin::local("hub").expect("origin"), |entry| {
+            entry
+                .with_credential(token.clone())
+                .with_agent(AgentAttribution::caller_asserted("claude").expect("agent"))
+        });
+        let result = RecordProvenance::for_local_record(
+            &record("alice:claude", "federation_write", Some(with_claim)),
+            false,
+        );
+        assert_eq!(
+            result.filed.credential.as_ref().map(|c| c.assurance),
+            Some(AgentAssurance::CredentialAuthenticated)
+        );
+        assert_eq!(result.filed.credential.as_ref().map(|c| c.name.as_str()), Some("alice"));
+        assert_eq!(result.filed.agent, Some(AgentLabel::asserted("claude")));
+
+        let no_claim = stored(alice(), StorageOrigin::local("hub").expect("origin"), |entry| {
+            entry.with_credential(token)
+        });
+        let result = RecordProvenance::for_local_record(
+            &record("alice", "federation_write", Some(no_claim)),
+            false,
+        );
+        assert!(result.filed.credential.is_some());
+        assert_eq!(result.filed.agent, None);
+    }
+
+    fn hub_result(source_refs: Vec<&str>) -> Value {
+        let provenance = PersistedProvenance::new(
+            ProvenanceHistoryEntry::new(
+                ProvenanceAction::Created,
+                OwnerIdentity::Local,
+                RecordingTime::try_from(datetime!(2026-11-27 09:15 UTC)).expect("time"),
+            ),
+            OwnerIdentity::Local,
+            Some(SourceAuthor::new("Ada Author").expect("author")),
+            source_refs.into_iter().map(|r| SourceReference::new(r).expect("ref")).collect(),
+            StorageOrigin::local("palace-c").expect("origin"),
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("provenance");
+        let mut at_c =
+            RecordProvenance::for_local_record(&record("claude", "mcp", Some(provenance)), false);
+        at_c.apply_local_palace_id("palace-c");
+        at_c.to_value()
+    }
+
+    #[test]
+    fn remote_local_becomes_federated_and_sources_survive_verbatim() {
+        let reported = hub_result(vec!["https://example.com/doc"]);
+        let result = RecordProvenance::from_remote(
+            "beta",
+            Some("palace-c"),
+            "drawer_c",
+            Some(&reported),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(result.held_by.origin, "remote:beta");
+        assert_eq!(result.content_origin.kind, ContentOriginKind::Federated);
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-c"));
+        assert_eq!(result.content_origin.record_id.as_deref(), Some("drawer_c"));
+        assert_eq!(result.content_origin.via.as_deref(), Some("remote:beta"));
+        assert_eq!(result.upstream.as_ref(), Some(&reported));
+        assert_eq!(result.source.refs.len(), 1);
+        assert_eq!(
+            result.source.author.as_ref().map(ToString::to_string),
+            Some("Ada Author".to_owned())
+        );
+    }
+
+    #[test]
+    fn multi_hop_keeps_the_first_filing_palace() {
+        // C files it; B reads it from C; A reads it from B.
+        let at_c = hub_result(vec![]);
+        let at_b = RecordProvenance::from_remote(
+            "c-at-b",
+            Some("palace-c"),
+            "drawer_c",
+            Some(&at_c),
+            &RemoteRowFacts::default(),
+        )
+        .to_value();
+        let at_a = RecordProvenance::from_remote(
+            "b-at-a",
+            Some("palace-b"),
+            "drawer_b",
+            Some(&at_b),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(at_a.content_origin.palace_id.as_deref(), Some("palace-c"));
+        assert_eq!(at_a.content_origin.record_id.as_deref(), Some("drawer_c"));
+        assert_eq!(at_a.content_origin.via.as_deref(), Some("remote:b-at-a"));
+        assert_eq!(at_a.upstream.as_ref(), Some(&at_b));
+        assert_eq!(at_a.upstream.as_ref().and_then(|u| u.get("upstream")), Some(&at_c));
+    }
+
+    #[test]
+    fn remote_without_palace_id_reports_null() {
+        let mut reported = hub_result(vec![]);
+        reported["held_by"]["palace_id"] = Value::Null;
+        reported["content_origin"]["palace_id"] = Value::Null;
+        let result = RecordProvenance::from_remote(
+            "old",
+            None,
+            "d1",
+            Some(&reported),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(result.held_by.palace_id, None);
+        assert_eq!(result.content_origin.palace_id, None);
+    }
+
+    #[test]
+    fn older_server_shape_is_federated_with_unknown_ids() {
+        let legacy_response = json!({
+            "creator": { "id": "usr_alice", "email_at_write": "alice@example.com", "status": "authenticated" },
+            "authenticated_submitter": { "id": "usr_alice", "email_at_write": "alice@example.com", "status": "authenticated" },
+            "storage_origin": { "kind": "local", "origin_id": "local" }
+        });
+        let facts = RemoteRowFacts {
+            filed_at: Some("2026-11-20T10:00:00Z".to_owned()),
+            ..RemoteRowFacts::default()
+        };
+        let result =
+            RecordProvenance::from_remote("hub", None, "d1", Some(&legacy_response), &facts);
+        assert_eq!(result.content_origin.kind, ContentOriginKind::Federated);
+        assert_eq!(result.content_origin.palace_id, None);
+        assert_eq!(result.content_origin.record_id, None);
+        assert_eq!(result.filed.owner.status, OwnerSummaryStatus::Authenticated);
+        assert_eq!(result.filed.at.as_deref(), Some("2026-11-20T10:00:00Z"));
+        assert_eq!(result.upstream.as_ref(), Some(&legacy_response));
+
+        let bare = RecordProvenance::from_remote("hub", None, "d1", None, &facts);
+        assert_eq!(bare.upstream, None);
+        assert_eq!(bare.filed.owner.status, OwnerSummaryStatus::Unknown);
+    }
+
+    #[test]
+    fn deep_upstream_chains_are_cut_and_marked() {
+        let mut value = hub_result(vec![]);
+        for hop in 0..6 {
+            value = RecordProvenance::from_remote(
+                &format!("hop{hop}"),
+                None,
+                "d",
+                Some(&value),
+                &RemoteRowFacts::default(),
+            )
+            .to_value();
+        }
+        assert!(upstream_depth(&value) <= MAX_UPSTREAM_DEPTH);
+        let mut current = &value;
+        let mut found_truncated = false;
+        while let Some(next) = current.get("upstream").filter(|next| !next.is_null()) {
+            if next.get("truncated") == Some(&Value::Bool(true)) {
+                found_truncated = true;
+            }
+            current = next;
+        }
+        assert!(found_truncated || value.get("truncated") == Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn local_owner_round_trips_and_rejects_auth_fields() {
+        let local: OwnerIdentity = serde_json::from_str(r#"{"status":"local"}"#).expect("local");
+        assert_eq!(local, OwnerIdentity::Local);
+        assert_eq!(serde_json::to_value(&local).expect("serialize"), json!({"status": "local"}));
+        assert_eq!(
+            serde_json::from_str::<OwnerIdentity>(r#""local""#).expect("string form"),
+            OwnerIdentity::Local
+        );
+        assert!(serde_json::from_str::<OwnerIdentity>(
+            r#"{"status":"local","id":"usr_x","issuer":"i","subject":"s","email_at_write":"a@b.c"}"#
+        )
+        .is_err());
+    }
+}

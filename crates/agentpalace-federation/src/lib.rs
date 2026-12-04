@@ -42,6 +42,10 @@ pub struct InfoResponse {
     /// `null` of `maintenance_last_run` with explicit states.
     #[serde(default)]
     pub maintenance_status: MaintenanceStatus,
+    /// Stable palace identifier (#157), absent from servers older than 0.3.
+    /// A label for following provenance across hops, not proof of identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palace_id: Option<String>,
 }
 
 // ─── Maintenance status ────────────────────────────────────────────────────────
@@ -114,6 +118,13 @@ impl Default for MaintenanceStatus {
 /// returns `filed_at`/`date`/`ingest_mode` on search results, and ranks
 /// before excluding caller-invisible rows.
 pub const SEARCH_FRESHNESS_CAPABILITY: &str = "search_freshness";
+
+/// `/v1/info` capability: search results carry provenance format 1 (#157),
+/// `POST /drawers` stores `source_author`/`source_refs` and keeps the token's
+/// credential identity apart from the claimed `added_by`, and `/v1/info`
+/// reports `palace_id`. Clients send source fields only to servers that
+/// advertise it, because older servers silently ignore unknown request fields.
+pub const PROVENANCE_V1_CAPABILITY: &str = "provenance_v1";
 
 /// `/v1/info` capability: the server classifies duplicate matches
 /// (`exact` / `series_update` / `near_duplicate`), accepts series updates, and
@@ -248,6 +259,18 @@ pub struct AddDrawerRequest {
     /// Omitted from the JSON wire when `false` so old servers see no new field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_near_duplicate: bool,
+    /// Author of the original source the content quotes or derives from (#157).
+    ///
+    /// Only sent to servers advertising [`PROVENANCE_V1_CAPABILITY`]; omitted
+    /// from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_author: Option<String>,
+    /// References to the original source (URLs, paths, citations) (#157).
+    ///
+    /// Only sent to servers advertising [`PROVENANCE_V1_CAPABILITY`]; omitted
+    /// from the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_refs: Vec<String>,
 }
 
 /// Response body for `POST /drawers`.
@@ -1064,6 +1087,7 @@ mod tests {
     #[test]
     fn info_response_round_trips() {
         let original = InfoResponse {
+            palace_id: None,
             server_version: "2.0.0".to_owned(),
             federation_api_version: FEDERATION_API_VERSION,
             embedding_profile: "balanced".to_owned(),
@@ -1247,6 +1271,8 @@ mod tests {
     #[test]
     fn add_drawer_request_round_trips_with_replication_fields() {
         let original = AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "w".to_owned(),
             room: "r".to_owned(),
             content: "c".to_owned(),
@@ -1268,6 +1294,8 @@ mod tests {
         // A pre-replication caller sends no operation identity at all: the new
         // fields must be absent from the wire, not `null`.
         let req = AddDrawerRequest {
+            source_author: None,
+            source_refs: Vec::new(),
             wing: "w".to_owned(),
             room: "r".to_owned(),
             content: "c".to_owned(),

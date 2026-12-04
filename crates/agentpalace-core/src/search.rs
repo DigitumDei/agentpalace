@@ -183,9 +183,10 @@ pub struct SearchResult {
     /// Absent for canonical results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
-    /// Redacted durable provenance when the result came from a provenance-aware drawer.
+    /// Provenance format 1 (see [`crate::RecordProvenance`]). Search fills it for
+    /// every drawer it returns, legacy rows included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<serde_json::Value>,
+    pub provenance: Option<crate::RecordProvenance>,
     /// When the drawer was written to the palace (UTC). For mined rows this is
     /// the mining time, not when the underlying content was authored. Absent
     /// when the origin did not report it (for example an older remote).

@@ -820,12 +820,19 @@ pub struct LegacyUnknownOwner;
 ///
 /// Compatible wire representations:
 /// - Explicit unknown: `{"status": "unknown"}` or JSON `null`
+/// - Local interface: `{"status": "local"}`
 /// - Authenticated: `{"id": "...", "issuer": "...", "subject": "...", "email_at_write": "..."}`
 ///   or with explicit `{"status": "authenticated", ...}`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum OwnerIdentity {
     /// Explicitly unknown owner (e.g. legacy static-token deployments).
     Unknown,
+    /// Filed through this palace's own local interface (stdio MCP or the CLI).
+    ///
+    /// There is no account identity behind it: whoever runs the local process
+    /// filed the record. This is not a verified user and must never be treated
+    /// as authenticated.
+    Local,
     /// Authenticated human owner with verified identity context.
     Authenticated(AuthenticatedOwner),
 }
@@ -846,11 +853,16 @@ impl OwnerIdentity {
         matches!(self, Self::Unknown)
     }
 
+    /// Returns `true` if the record was filed through the local interface.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
     /// View the authenticated owner, if present.
     pub fn authenticated_owner(&self) -> Option<&AuthenticatedOwner> {
         match self {
             Self::Authenticated(owner) => Some(owner),
-            Self::Unknown => None,
+            Self::Unknown | Self::Local => None,
         }
     }
 
@@ -858,14 +870,14 @@ impl OwnerIdentity {
     pub fn owner_id(&self) -> Option<&OwnerId> {
         match self {
             Self::Authenticated(owner) => Some(&owner.id),
-            Self::Unknown => None,
+            Self::Unknown | Self::Local => None,
         }
     }
 
     /// Validate bounded invariants.
     pub fn validate(&self) -> Result<(), ProvenanceError> {
         match self {
-            Self::Unknown => Ok(()),
+            Self::Unknown | Self::Local => Ok(()),
             Self::Authenticated(owner) => owner.validate(),
         }
     }
@@ -876,14 +888,13 @@ impl Serialize for OwnerIdentity {
     where
         S: serde::Serializer,
     {
+        #[derive(Serialize)]
+        struct StatusWire {
+            status: &'static str,
+        }
         match self {
-            Self::Unknown => {
-                #[derive(Serialize)]
-                struct UnknownWire {
-                    status: &'static str,
-                }
-                UnknownWire { status: "unknown" }.serialize(serializer)
-            }
+            Self::Unknown => StatusWire { status: "unknown" }.serialize(serializer),
+            Self::Local => StatusWire { status: "local" }.serialize(serializer),
             Self::Authenticated(owner) => owner.serialize(serializer),
         }
     }
@@ -910,7 +921,7 @@ impl<'de> Visitor<'de> for OwnerIdentityVisitor {
     type Value = OwnerIdentity;
 
     fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("an owner identity (null, 'unknown', 'legacy', or owner object)")
+        formatter.write_str("an owner identity (null, 'unknown', 'legacy', 'local', or owner object)")
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E>
@@ -932,12 +943,12 @@ impl<'de> Visitor<'de> for OwnerIdentityVisitor {
         E: de::Error,
     {
         let s_lower = v.to_ascii_lowercase();
-        if s_lower == "unknown" || s_lower == "legacy" {
-            Ok(OwnerIdentity::Unknown)
-        } else {
-            Err(de::Error::custom(format!(
-                "unrecognized owner identity string `{v}`: expected 'unknown' or 'legacy'"
-            )))
+        match s_lower.as_str() {
+            "unknown" | "legacy" => Ok(OwnerIdentity::Unknown),
+            "local" => Ok(OwnerIdentity::Local),
+            _ => Err(de::Error::custom(format!(
+                "unrecognized owner identity string `{v}`: expected 'unknown', 'legacy' or 'local'"
+            ))),
         }
     }
 
@@ -987,6 +998,15 @@ impl<'de> Visitor<'de> for OwnerIdentityVisitor {
                             Ok(OwnerIdentity::Unknown)
                         }
                     }
+                    "local" => {
+                        if has_any_auth {
+                            Err(de::Error::custom(format!(
+                                "contradictory owner identity: status '{status}' cannot be combined with authenticated owner fields (id, issuer, subject, email_at_write)"
+                            )))
+                        } else {
+                            Ok(OwnerIdentity::Local)
+                        }
+                    }
                     "authenticated" => match full_auth {
                         Some(owner) => Ok(OwnerIdentity::Authenticated(owner)),
                         None => Err(de::Error::custom(
@@ -994,7 +1014,7 @@ impl<'de> Visitor<'de> for OwnerIdentityVisitor {
                         )),
                     },
                     _ => Err(de::Error::custom(format!(
-                        "unrecognized owner identity status '{status}': expected 'unknown', 'legacy', or 'authenticated'"
+                        "unrecognized owner identity status '{status}': expected 'unknown', 'legacy', 'local', or 'authenticated'"
                     ))),
                 }
             }
@@ -1039,7 +1059,7 @@ impl From<OwnerIdentity> for Option<AuthenticatedOwner> {
     fn from(identity: OwnerIdentity) -> Self {
         match identity {
             OwnerIdentity::Authenticated(owner) => Some(owner),
-            OwnerIdentity::Unknown => None,
+            OwnerIdentity::Unknown | OwnerIdentity::Local => None,
         }
     }
 }
@@ -1155,6 +1175,12 @@ pub enum AgentAssurance {
     /// Identity claimed by the caller or request body without independent cryptographic verification.
     #[default]
     CallerAsserted,
+    /// Identity established by the transport from a credential the caller presented,
+    /// such as the name of the bearer token on the HTTP server.
+    ///
+    /// It identifies the holder of a credential, not a human and not a model, and it
+    /// grants no permission by itself.
+    CredentialAuthenticated,
 }
 
 /// Caller-asserted agent attribution.
@@ -1554,10 +1580,14 @@ impl<'de> Deserialize<'de> for FederatedOrigin {
     }
 }
 
-/// Storage origin identifying where a record was originally created.
+/// Content origin: where a record was first filed.
 ///
-/// Distinguishes records created directly on this local palace node/host
-/// from those federated, imported, or replicated from remote instances.
+/// Distinguishes records first filed on this palace from those federated,
+/// imported, or replicated from remote instances. It never says which palace
+/// currently *holds* a copy; that is reader-relative and is computed at read
+/// time (see [`crate::RecordProvenance`]). A `Local` origin's `origin_id` is
+/// the palace ID of the filing palace; rows written before 0.3 carry the
+/// sentinel `"local"`, meaning "the palace that stored this row".
 ///
 /// Variant data is sealed behind validated types ([`LocalOrigin`], [`FederatedOrigin`]),
 /// preventing unchecked external construction and exposing validated constructors
@@ -2113,6 +2143,11 @@ pub struct ProvenanceHistoryEntry {
     /// Caller-asserted agent or harness, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentAttribution>,
+    /// Credential identity authenticated by the transport (for example the HTTP
+    /// token name), kept apart from the caller-asserted `agent`. Absent on
+    /// events recorded before 0.3 and on local writes, which have no credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<AgentName>,
     /// Server-assigned time of the event.
     pub recorded_at: RecordingTime,
 }
@@ -2124,7 +2159,7 @@ impl ProvenanceHistoryEntry {
         owner: OwnerIdentity,
         recorded_at: RecordingTime,
     ) -> Self {
-        Self { action, owner, agent: None, recorded_at }
+        Self { action, owner, agent: None, credential: None, recorded_at }
     }
 
     /// Attach a caller-asserted agent label.
@@ -2133,11 +2168,20 @@ impl ProvenanceHistoryEntry {
         self
     }
 
+    /// Attach the credential identity the transport authenticated.
+    pub fn with_credential(mut self, credential: AgentName) -> Self {
+        self.credential = Some(credential);
+        self
+    }
+
     /// Validate all nested provenance values at a persistence boundary.
     pub fn validate(&self) -> Result<(), ProvenanceError> {
         self.owner.validate()?;
         if let Some(agent) = &self.agent {
             agent.validate()?;
+        }
+        if let Some(credential) = &self.credential {
+            credential.validate()?;
         }
         self.recorded_at.validate()
     }
@@ -2177,7 +2221,8 @@ pub struct PersistedProvenance {
     /// References to the original file, commit, URL, or citation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<SourceReference>,
-    /// Where this copy is stored.
+    /// Where the content was first filed (despite the historical field name,
+    /// this is the content origin, not the palace holding this copy).
     pub storage_origin: StorageOrigin,
     /// Original federated provenance, if this record was copied from elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2260,6 +2305,41 @@ impl PersistedProvenance {
         };
         value.validate()?;
         Ok(value)
+    }
+
+    /// Provenance for a record filed through this palace's own local interface
+    /// (stdio MCP, the CLI, or mining): owner `local`, the caller-asserted agent
+    /// label (when it is a valid [`AgentName`]), no credential, content origin `Local` with this
+    /// palace's ID, and any source attribution the caller supplied.
+    pub fn local_write(
+        palace_id: &str,
+        agent_label: &str,
+        source_author: Option<&str>,
+        source_refs: &[String],
+        filed_at: OffsetDateTime,
+    ) -> Result<Self, ProvenanceError> {
+        let mut creator = ProvenanceHistoryEntry::new(
+            ProvenanceAction::Created,
+            OwnerIdentity::Local,
+            RecordingTime::try_from(filed_at)?,
+        );
+        // `added_by` has never been length-bounded. A label that does not fit an
+        // `AgentName` is left out here rather than failing the write; readers
+        // then fall back to the row's verbatim `added_by` (still caller asserted).
+        if let Ok(agent) = AgentAttribution::caller_asserted(agent_label) {
+            creator = creator.with_agent(agent);
+        }
+        Self::new(
+            creator,
+            OwnerIdentity::Local,
+            source_author.map(SourceAuthor::new).transpose()?,
+            source_refs.iter().map(|reference| SourceReference::new(reference.as_str())).collect::<Result<Vec<_>, _>>()?,
+            StorageOrigin::local(palace_id)?,
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
     /// Append one validated modifier or additional-submission event.
@@ -2347,6 +2427,7 @@ impl PersistedProvenance {
             creator: OwnerSummary::from_identity(&self.creator.owner),
             authenticated_submitter: OwnerSummary::from_identity(&self.authenticated_submitter),
             creator_agent: self.creator.agent.clone(),
+            creator_credential: self.creator.credential.clone(),
             source_author: self.source_author.clone(),
             source_refs: self.source_refs.clone(),
             storage_origin: self.storage_origin.clone(),
@@ -2461,6 +2542,9 @@ pub struct ProvenanceResponse {
     /// Caller-asserted agent on the creation event, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_agent: Option<AgentAttribution>,
+    /// Credential identity the transport authenticated on the creation event, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_credential: Option<AgentName>,
     /// Original source author and references.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_author: Option<SourceAuthor>,
@@ -2511,6 +2595,11 @@ impl OwnerSummary {
                 email_at_write: None,
                 status: OwnerSummaryStatus::Unknown,
             },
+            OwnerIdentity::Local => Self {
+                id: None,
+                email_at_write: None,
+                status: OwnerSummaryStatus::Local,
+            },
         }
     }
 }
@@ -2524,6 +2613,9 @@ pub enum OwnerSummaryStatus {
     /// The record predates authenticated ownership or otherwise has no known owner.
     /// This status is explicit and is never inferred from an agent or source author.
     Unknown,
+    /// Filed through the palace's own local interface (stdio MCP or the CLI),
+    /// with no account identity. Never inferred for rows written before 0.3.
+    Local,
 }
 
 /// Redacted history entry for an ordinary shared response.
@@ -2537,6 +2629,9 @@ pub struct ProvenanceResponseEvent {
     /// Caller-asserted agent or harness, if supplied; this is not the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentAttribution>,
+    /// Credential identity the transport authenticated for this event, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<AgentName>,
     /// Server-assigned UTC time at which the event was recorded.
     pub recorded_at: RecordingTime,
 }
@@ -2547,6 +2642,7 @@ impl From<&ProvenanceHistoryEntry> for ProvenanceResponseEvent {
             action: entry.action,
             owner: OwnerSummary::from_identity(&entry.owner),
             agent: entry.agent.clone(),
+            credential: entry.credential.clone(),
             recorded_at: entry.recorded_at,
         }
     }
@@ -2709,7 +2805,13 @@ impl ProvenanceEnvelope {
                     actual: op_owner.to_string(),
                 });
             }
-            (OwnerIdentity::Unknown, None) => {}
+            (OwnerIdentity::Local, Some(op_owner)) => {
+                return Err(ProvenanceError::OwnerScopeMismatch {
+                    expected: "local".to_string(),
+                    actual: op_owner.to_string(),
+                });
+            }
+            (OwnerIdentity::Unknown | OwnerIdentity::Local, None) => {}
         }
         Ok(())
     }

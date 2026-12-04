@@ -10,7 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use agentpalace_config::{ConfigLoader, ProjectConfig, ProjectRoomConfig};
-use agentpalace_core::{DrawerId, DrawerRecord, RoomId, SourceLocator, WingId};
+use agentpalace_core::{
+    DrawerId, DrawerRecord, PersistedProvenance, RoomId, SourceLocator, WingId,
+};
 use agentpalace_embeddings::{EmbeddingProvider, EmbeddingRequest};
 pub use agentpalace_federation;
 use agentpalace_federation::{IngestChunkDto, IngestFileDto};
@@ -408,6 +410,8 @@ pub enum IngestError {
     BranchDeltaUnavailable { reason: String },
     #[error("could not enumerate the tracked index for `{path}`: {reason}")]
     GitIndexUnavailable { path: PathBuf, reason: String },
+    #[error("provenance error: {0}")]
+    Provenance(String),
 }
 
 pub type Result<T> = std::result::Result<T, IngestError>;
@@ -1691,8 +1695,24 @@ async fn replace_source_drawers(
     source_file: &str,
     ingest_kind: &str,
     content_hash: String,
-    drawers: Vec<DrawerRecord>,
+    mut drawers: Vec<DrawerRecord>,
 ) -> Result<()> {
+    // Mined rows are filed through this palace's local interface (#157): owner
+    // `local`, the miner's agent label as a caller assertion, this palace's ID.
+    for drawer in &mut drawers {
+        if drawer.provenance.is_none() {
+            drawer.provenance = Some(
+                PersistedProvenance::local_write(
+                    engine.palace_id(),
+                    &drawer.added_by,
+                    None,
+                    &[],
+                    drawer.filed_at,
+                )
+                .map_err(|error| IngestError::Provenance(error.to_string()))?,
+            );
+        }
+    }
     engine
         .replace_source_drawers(ingest_kind, source_key, source_file, content_hash, drawers)
         .await

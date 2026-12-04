@@ -24,7 +24,8 @@ use agentpalace_config::{
 };
 use agentpalace_core::{
     DIARY_HALL, DIARY_ROOM, DIARY_SUMMARY_MAX_CHARS, DIARY_TOPIC_PREFIX, DrawerId, DrawerRecord,
-    EmbeddingProfile, Freshness, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery, WingId,
+    EmbeddingProfile, Freshness, PersistedProvenance, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery,
+    WingId,
 };
 use agentpalace_core::near_duplicate::{DuplicateCandidate, IncomingDrawer, classify_duplicate};
 use agentpalace_embeddings::{
@@ -220,6 +221,8 @@ pub enum McpError {
     Federation(String),
     #[error("replication state error: {0}")]
     Replication(String),
+    #[error("provenance error: {0}")]
+    Provenance(String),
     #[error("invalid {LINEAGE_ID_ENV}: {0}")]
     InvalidLineageBinding(String),
     #[error("io error at {path}: {source}")]
@@ -675,7 +678,7 @@ impl ToolName {
             },
             Self::AddDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`.",
+                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -685,7 +688,9 @@ impl ToolName {
                         "source_file":{"type":"string","description":"Where this came from (optional)"},
                         "added_by":{"type":"string","description":"Who is filing this (default: mcp)"},
                         "operation_id":{"type":"string","description":"Stable idempotency key for a remote or durable dual-write retry (optional)"},
-                        "allow_near_duplicate":{"type":"boolean","description":"File even when a near-duplicate exists (never overrides an exact duplicate). Default false."}
+                        "allow_near_duplicate":{"type":"boolean","description":"File even when a near-duplicate exists (never overrides an exact duplicate). Default false."},
+                        "source_author":{"type":"string","maxLength":256,"description":"Author of the original source this content quotes or derives from (optional, at most 256 bytes). Recorded as source provenance, separate from added_by: filing a quotation does not make the filer its author."},
+                        "source_refs":{"type":"array","items":{"type":"string"},"maxItems":128,"description":"References to the original source: URLs, file paths, commits, citations (optional, at most 128, each at most 2048 bytes). A remote or write:both target must advertise provenance_v1 or the add fails rather than dropping them."}
                     },
                     "required":["wing","room","content"]
                 }),
@@ -2244,6 +2249,7 @@ where
         content: &str,
         source_file: Option<&str>,
         added_by: Option<&str>,
+        source: &federation::SourceAttribution,
     ) -> Result<Option<DrawerId>> {
         let Some(operation) = self.outbox.find_by_key(OUTBOX_ACTOR, requested_operation_id)? else {
             return Ok(None);
@@ -2270,6 +2276,10 @@ where
             || staged.content != content
             || staged.source_file.as_deref() != source_file
             || staged.added_by.as_deref() != added_by
+            // Source attribution is part of the staged mutation (#157): a retry naming a
+            // different source must not reuse this intent's target or replay its success.
+            || staged.source_author != source.author
+            || staged.source_refs != source.refs
         {
             return Ok(None);
         }
@@ -2294,6 +2304,7 @@ where
         content: &str,
         source_file: Option<&str>,
         added_by: Option<&str>,
+        source: &federation::SourceAttribution,
     ) -> Result<Option<Value>> {
         let Some(operation) = self.outbox.find_by_key(OUTBOX_ACTOR, requested_operation_id)? else {
             return Ok(None);
@@ -2316,6 +2327,10 @@ where
             || staged.content != content
             || staged.source_file.as_deref() != source_file
             || staged.added_by.as_deref() != added_by
+            // Source attribution is part of the staged mutation (#157): a retry naming a
+            // different source must not reuse this intent's target or replay its success.
+            || staged.source_author != source.author
+            || staged.source_refs != source.refs
         {
             return Ok(None);
         }
@@ -2463,6 +2478,7 @@ where
         let mut payload = json!({
             "total_drawers": total_drawers,
             "wings": wings,
+            "palace_id": self.storage.palace_id(),
             "palace_path": self.config.palace_path,
             "protocol": PALACE_PROTOCOL,
             "aaak_dialect": AAAK_SPEC,
@@ -3186,6 +3202,7 @@ where
         // Resolve once so every origin ranks with the caller's intent.
         let freshness = prefer.unwrap_or(self.config.search.freshness_default);
         let retrieved_at = format_rfc3339(OffsetDateTime::now_utc())?;
+        let palace_id = self.storage.palace_id().to_owned();
 
         // ── Federation path ──
         if let Some(router) = &self.federation {
@@ -3235,6 +3252,7 @@ where
                                     obj["view"] = json!(v);
                                 }
                                 insert_temporal_fields(&mut obj, &result);
+                                insert_local_provenance(&mut obj, &result, &palace_id);
                                 obj
                             })
                             .collect()
@@ -3317,6 +3335,7 @@ where
                     obj["view"] = json!(v);
                 }
                 insert_temporal_fields(&mut obj, &result);
+                insert_local_provenance(&mut obj, &result, &palace_id);
                 obj
             }).collect::<Vec<_>>()
         });
@@ -3402,6 +3421,7 @@ where
         let added_by = optional_string(arguments, "added_by")?.unwrap_or_else(|| "mcp".to_owned());
         let requested_operation_id = optional_string(arguments, "operation_id")?;
         let allow_near_duplicate = optional_bool(arguments, "allow_near_duplicate")?.unwrap_or(false);
+        let source = parse_source_attribution(arguments)?;
         let content_hash = hash_text(&content);
 
         // ── Resolve federation route once, reuse for dual-write decisions ──
@@ -3422,7 +3442,7 @@ where
             if let Some(router) = &self.federation {
                 if let Some(route) = &route {
                     if let Some(remote_resp) = router
-                        .add_drawer_remote_with_operation(
+                        .add_drawer_remote_with_source(
                             wing.as_str(),
                             room.as_str(),
                             &content,
@@ -3432,11 +3452,29 @@ where
                             DEFAULT_DUPLICATE_THRESHOLD,
                             requested_operation_id.as_deref(),
                             allow_near_duplicate,
+                            &source,
                         )
                         .await?
                     {
                         return Ok(remote_resp);
                     }
+                }
+            }
+        }
+
+        // write:both replicates later through the outbox. When the remote is already
+        // known not to store source attribution, refuse now instead of filing locally
+        // and dead-lettering the replica; delivery re-checks for remotes unreachable now.
+        if is_both && !source.is_empty() {
+            if let (Some(router), Some(remote)) =
+                (&self.federation, route.as_ref().and_then(|value| value.remote.clone()))
+            {
+                if router
+                    .remote_has_capability(&remote, agentpalace_federation::PROVENANCE_V1_CAPABILITY)
+                    .await
+                    == Some(false)
+                {
+                    return Err(federation::source_unsupported_error(&remote));
                 }
             }
         }
@@ -3453,6 +3491,7 @@ where
                         &content,
                         (!source_file.is_empty()).then_some(source_file.as_str()),
                         Some(added_by.as_str()),
+                        &source,
                     )
                     .await
                     .map_tool()?
@@ -3498,7 +3537,10 @@ where
                     else {
                         continue;
                     };
-                    if stored.source_file != source_file || stored.added_by != added_by {
+                    if stored.source_file != source_file
+                        || stored.added_by != added_by
+                        || stored_source_attribution(&stored) != source
+                    {
                         continue;
                     }
                     let remote =
@@ -3521,6 +3563,8 @@ where
                             existing_drawer_id.to_owned(),
                             ReplicationMutation::DrawerAdd {
                                 request: AddDrawerRequest {
+                                    source_author: source.author.clone(),
+                                    source_refs: source.refs.clone(),
                                     wing: wing.as_str().to_owned(),
                                     room: room.as_str().to_owned(),
                                     content: content.clone(),
@@ -3592,6 +3636,7 @@ where
                         &content,
                         staged_source_file.as_deref(),
                         Some(added_by.as_str()),
+                        &source,
                     )
                     .await
                     .map_tool()?,
@@ -3625,6 +3670,8 @@ where
                     drawer_id.as_str().to_owned(),
                     ReplicationMutation::DrawerAdd {
                         request: AddDrawerRequest {
+                            source_author: source.author.clone(),
+                            source_refs: source.refs.clone(),
                             wing: wing.as_str().to_owned(),
                             room: room.as_str().to_owned(),
                             content: content.clone(),
@@ -3655,6 +3702,21 @@ where
                 now,
             )
             .await
+            .and_then(|mut record| {
+                if !source.is_empty() {
+                    record.provenance = Some(
+                        PersistedProvenance::local_write(
+                            self.storage.palace_id(),
+                            &added_by,
+                            source.author.as_deref(),
+                            &source.refs,
+                            now,
+                        )
+                        .map_err(|error| ToolError::InvalidParams(error.to_string()))?,
+                    );
+                }
+                Ok(record)
+            })
         {
             Ok(record) => record,
             Err(error) => {
@@ -4878,6 +4940,7 @@ where
                 entry["reason"] = json!(reason);
             }
             insert_temporal_fields(&mut entry, &result);
+            insert_local_provenance(&mut entry, &result, self.storage.palace_id());
             matches.push(entry);
         }
         Ok(matches)
@@ -4915,7 +4978,6 @@ where
             chunk_index: 0,
             ingest_mode,
             extract_mode: None,
-            added_by,
             filed_at,
             importance: None,
             emotional_weight: None,
@@ -4925,7 +4987,19 @@ where
             embedding,
             locator: None,
             view_metadata: None,
-            provenance: None,
+            // Every local write records who filed it (#157). Callers that keep an
+            // existing row's provenance (diary updates) overwrite this.
+            provenance: Some(
+                PersistedProvenance::local_write(
+                    self.storage.palace_id(),
+                    &added_by,
+                    None,
+                    &[],
+                    filed_at,
+                )
+                .map_err(|error| ToolError::Internal(McpError::Provenance(error.to_string())))?,
+            ),
+            added_by,
         })
     }
 
@@ -5472,6 +5546,7 @@ where
     /// maintenance is configured as enabled.
     fn local_info_response(&self) -> InfoResponse {
         InfoResponse {
+            palace_id: Some(self.storage.palace_id().to_owned()),
             server_version: SERVER_VERSION.to_owned(),
             federation_api_version: FEDERATION_API_VERSION,
             embedding_profile: self.config.embedding_profile.as_str().to_owned(),
@@ -6403,6 +6478,16 @@ pub(crate) fn duplicate_match_blocks(entry: &Value, allow_near_duplicate: bool) 
 /// RFC 3339, when the drawer was written; for mined rows, the mining time),
 /// `date` (authored or event date, when recorded) and `ingest_mode`. Unknown
 /// values are left out rather than invented.
+/// Attach provenance format 1 to a locally held search result, resolving the
+/// holding palace and any pre-0.3 `"local"` content-origin sentinel to this palace.
+fn insert_local_provenance(obj: &mut Value, result: &agentpalace_core::SearchResult, palace_id: &str) {
+    if let Some(provenance) = &result.provenance {
+        let mut provenance = provenance.clone();
+        provenance.apply_local_palace_id(palace_id);
+        obj["provenance"] = provenance.to_value();
+    }
+}
+
 fn insert_temporal_fields(obj: &mut Value, result: &agentpalace_core::SearchResult) {
     if let Some(filed_at) = result
         .filed_at
@@ -6535,6 +6620,41 @@ fn required_string_array(
         )));
     }
     Ok(parsed)
+}
+
+/// Parse and validate `source_author`/`source_refs` with the shared provenance bounds.
+fn parse_source_attribution(arguments: &Value) -> ToolResult<federation::SourceAttribution> {
+    // Normalize as storage does (`SourceAuthor` trims; `optional_string_array` already trims
+    // each ref), so replay and duplicate-reuse comparisons see the stored form.
+    let author = optional_string(arguments, "source_author")?.map(|author| author.trim().to_owned());
+    let refs = optional_string_array(arguments, "source_refs")?;
+    if let Some(author) = &author {
+        agentpalace_core::SourceAuthor::new(author.as_str())
+            .map_err(|error| ToolError::InvalidParams(format!("source_author: {error}")))?;
+    }
+    if refs.len() > agentpalace_core::provenance::MAX_SOURCE_REFS {
+        return Err(ToolError::InvalidParams(format!(
+            "source_refs: at most {} references are allowed, got {}",
+            agentpalace_core::provenance::MAX_SOURCE_REFS,
+            refs.len()
+        )));
+    }
+    for reference in &refs {
+        agentpalace_core::SourceReference::new(reference.as_str())
+            .map_err(|error| ToolError::InvalidParams(format!("source_refs: {error}")))?;
+    }
+    Ok(federation::SourceAttribution { author, refs })
+}
+
+/// The source attribution stored on an existing drawer, for replay comparisons.
+fn stored_source_attribution(record: &DrawerRecord) -> federation::SourceAttribution {
+    match &record.provenance {
+        Some(provenance) => federation::SourceAttribution {
+            author: provenance.source_author.as_ref().map(ToString::to_string),
+            refs: provenance.source_refs.iter().map(ToString::to_string).collect(),
+        },
+        None => federation::SourceAttribution::default(),
+    }
 }
 
 fn optional_string_array(arguments: &Value, field: &'static str) -> ToolResult<Vec<String>> {
@@ -8954,6 +9074,94 @@ mod tests {
                 .iter()
                 .all(|result| result.get("similarity").is_some())
         );
+    }
+
+    #[tokio::test]
+    async fn search_reports_provenance_for_new_and_legacy_rows() {
+        let harness = test_harness().await;
+        let added = harness
+            .server
+            .handle_request(tool_call(
+                1,
+                "agentpalace_add_drawer",
+                json!({
+                    "wing": "wing_research",
+                    "room": "papers",
+                    "content": "a quoted passage about retained adversarial content in agents",
+                    "added_by": "claude",
+                    "source_author": "Ada Author",
+                    "source_refs": ["https://example.org/paper", "doi:10.0000/example"]
+                }),
+            ))
+            .await;
+        assert_eq!(decode_tool_payload(&added).unwrap()["success"], true, "{added}");
+
+        let status = decode_tool_payload(
+            &harness.server.handle_request(tool_call(2, "agentpalace_status", json!({}))).await,
+        )
+        .unwrap();
+        let palace_id = status["palace_id"].as_str().expect("status reports palace_id").to_owned();
+
+        let search = decode_tool_payload(
+            &harness
+                .server
+                .handle_request(tool_call(
+                    3,
+                    "agentpalace_search",
+                    json!({"query": "retained adversarial content", "wing": "wing_research"}),
+                ))
+                .await,
+        )
+        .unwrap();
+        let provenance = &search["results"][0]["provenance"];
+        assert_eq!(provenance["format"], 1, "{search}");
+        assert_eq!(provenance["held_by"], json!({"origin": "local", "palace_id": palace_id}));
+        assert_eq!(provenance["content_origin"]["kind"], "local");
+        assert_eq!(provenance["content_origin"]["palace_id"], palace_id.as_str());
+        assert_eq!(provenance["filed"]["owner"]["status"], "local");
+        assert_eq!(provenance["filed"]["credential"], Value::Null);
+        assert_eq!(provenance["filed"]["agent"]["name"], "claude");
+        assert_eq!(provenance["filed"]["agent"]["assurance"], "caller_asserted");
+        assert_eq!(provenance["source"]["author"], "Ada Author");
+        assert_eq!(provenance["source"]["refs"].as_array().map(Vec::len), Some(2));
+
+        // Fixture rows predate stored provenance: unknown, never upgraded.
+        let legacy = decode_tool_payload(
+            &harness
+                .server
+                .handle_request(tool_call(
+                    4,
+                    "agentpalace_search",
+                    json!({"query": "auth migration parity", "wing": "wing_code"}),
+                ))
+                .await,
+        )
+        .unwrap();
+        let legacy = &legacy["results"][0]["provenance"];
+        assert_eq!(legacy["filed"]["owner"]["status"], "unknown", "{legacy}");
+        assert_eq!(legacy["content_origin"]["kind"], "unknown", "{legacy}");
+        assert_eq!(legacy["filed"]["agent"]["assurance"], "caller_asserted", "{legacy}");
+    }
+
+    #[tokio::test]
+    async fn add_drawer_rejects_out_of_bound_source_fields() {
+        let harness = test_harness().await;
+        let too_many: Vec<String> = (0..129).map(|i| format!("ref-{i}")).collect();
+        for extra in [
+            json!({"source_refs": too_many}),
+            json!({"source_author": "a".repeat(257)}),
+            json!({"source_refs": ["x".repeat(2049)]}),
+        ] {
+            let mut arguments = json!({"wing": "wing_research", "room": "papers", "content": "bounded source"});
+            if let (Some(arguments), Some(extra)) = (arguments.as_object_mut(), extra.as_object()) {
+                arguments.extend(extra.clone());
+            }
+            let response = harness
+                .server
+                .handle_request(tool_call(1, "agentpalace_add_drawer", arguments))
+                .await;
+            assert_eq!(response["error"]["code"], json!(-32602), "{extra}: {response}");
+        }
     }
 
     #[tokio::test]
@@ -13786,8 +13994,20 @@ mod tests {
                 harness_default.server.handle_request(tool_call(2000, tool, args.clone())).await;
             let none_fed_resp =
                 harness_none_fed.server.handle_request(tool_call(2001, tool, args.clone())).await;
-            let mut default_payload = decode_tool_payload(&default_resp).unwrap();
-            let mut none_fed_payload = decode_tool_payload(&none_fed_resp).unwrap();
+            // Each harness is its own palace, so each has its own random palace ID
+            // (status, and provenance on search results); normalize it away.
+            let normalize = |payload: Value, palace_id: &str| -> Value {
+                serde_json::from_str(&payload.to_string().replace(palace_id, "<palace-id>"))
+                    .unwrap()
+            };
+            let default_id =
+                harness_default.server.runtime.lock().await.storage.palace_id().to_owned();
+            let none_fed_id =
+                harness_none_fed.server.runtime.lock().await.storage.palace_id().to_owned();
+            let mut default_payload =
+                normalize(decode_tool_payload(&default_resp).unwrap(), &default_id);
+            let mut none_fed_payload =
+                normalize(decode_tool_payload(&none_fed_resp).unwrap(), &none_fed_id);
             // Strip palace_path — each harness uses its own TempDir — and
             // search's retrieved_at, which is the wall clock at each call.
             for payload in [&mut default_payload, &mut none_fed_payload] {
@@ -14289,7 +14509,7 @@ mod tests {
             .await;
         let payload = decode_tool_payload(&response).unwrap();
         assert_eq!(payload["results"].as_array().unwrap().len(), 1);
-        assert_eq!(payload["results"][0]["origin"], "hub");
+        assert_eq!(payload["results"][0]["origin"], "remote:hub");
     }
 
     fn make_dto_event(
@@ -15132,6 +15352,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_add_drawer_write_both_keyed_replay_requires_matching_source_attribution() {
+        // Codex review on #211: a completed keyed write:both add whose local drawer was later
+        // removed is replayed from its outbox operation. A retry under the same operation_id
+        // that names a different source must not receive that success replay.
+        let mock = Arc::new(DeleteDrawerMock {
+            delete_succeeds: true,
+            delete_call_count: AtomicU64::new(0),
+            delete_unknown_outcome: false,
+        });
+        let remotes =
+            BTreeMap::from([("alpha".to_owned(), mock as Arc<dyn agentpalace_remote::RemoteApi>)]);
+        let mut ctx = make_delete_drawer_ctx(remotes, WriteTarget::Both).await;
+
+        let pinned_id = DrawerId::new("drawer_wing_code_source-room_0123456789abcdef").unwrap();
+        let staged = ctx
+            .runtime
+            .stage_replication(
+                "op-source-replay".to_owned(),
+                "drawer_added",
+                pinned_id.as_str().to_owned(),
+                "alpha".to_owned(),
+                pinned_id.as_str().to_owned(),
+                ReplicationMutation::DrawerAdd {
+                    request: AddDrawerRequest {
+                        source_author: Some("Ada Author".to_owned()),
+                        source_refs: vec!["https://example.org/a".to_owned()],
+                        wing: "wing_code".to_owned(),
+                        room: "source-room".to_owned(),
+                        content: "quoted content".to_owned(),
+                        source_file: None,
+                        added_by: Some("mcp".to_owned()),
+                        drawer_id: Some(pinned_id.as_str().to_owned()),
+                        operation_id: None,
+                        allow_near_duplicate: false,
+                    },
+                },
+            )
+            .unwrap();
+        ctx.runtime.activate_replication(&staged).unwrap();
+        assert!(ctx.runtime.storage.drawer_store().get_drawer(&pinned_id).await.unwrap().is_none());
+
+        let different = ctx
+            .runtime
+            .tool_add_drawer(&json!({
+                "wing": "wing_code",
+                "room": "source-room",
+                "content": "quoted content",
+                "source_author": "Someone Else",
+                "source_refs": ["https://example.org/b"],
+                "operation_id": "op-source-replay",
+            }))
+            .await;
+        assert!(
+            different.is_err(),
+            "a retry naming a different source must not replay the original success; got: {different:?}"
+        );
+
+        let same = ctx
+            .runtime
+            .tool_add_drawer(&json!({
+                "wing": "wing_code",
+                "room": "source-room",
+                "content": "quoted content",
+                "source_author": "Ada Author",
+                "source_refs": ["https://example.org/a"],
+                "operation_id": "op-source-replay",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(same["success"], true, "{same}");
+        assert_eq!(same["drawer_id"], pinned_id.as_str(), "{same}");
+    }
+
+    #[tokio::test]
     async fn tool_add_drawer_write_both_retry_after_cancelled_intent_reuses_pinned_target() {
         // A write:both add stages a durable outbox intent keyed by the caller's
         // operation_id before committing locally; a failed local commit cancels that
@@ -15162,6 +15456,8 @@ mod tests {
                 pinned_id.as_str().to_owned(),
                 ReplicationMutation::DrawerAdd {
                     request: AddDrawerRequest {
+                        source_author: None,
+                        source_refs: Vec::new(),
                         wing: "wing_code".to_owned(),
                         room: "retry-room".to_owned(),
                         content: "retry content".to_owned(),
