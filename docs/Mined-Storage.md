@@ -49,7 +49,7 @@ Self-continuity data is operational state, not mined vector content. Migration
 Foreign keys keep observations and migrations attached to an existing lineage.
 Promoting an observation that names `supersedes_observation_id` updates the old
 (promoted or provisional) observation and writes both review records in the same
-SQLite transaction. Lineage writes and observation reviews use expected revisions;
+SQLite transaction; an old observation that is already retired is left unchanged. Lineage writes and observation reviews use expected revisions;
 conflicts make no change and return the actual revision to the MCP caller. A review
 takes the write lock before it reads, so of two concurrent reviews of one observation
 the second waits, sees the first one's revision, and is refused with it.

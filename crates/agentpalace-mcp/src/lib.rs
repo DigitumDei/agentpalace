@@ -1082,7 +1082,7 @@ impl ToolName {
             },
             Self::SelfObservationReview => ToolDefinition {
                 name: self.as_str(),
-                description: "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction. retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
+                description: "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction; if that observation was already retired it is left as it is. The response's supersession member reports the outcome (superseded or already_retired). retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -3061,7 +3061,26 @@ where
             ),
         });
 
-        Ok(json!({"success": true, "observation": observation_view(&observation, now)?}))
+        let mut payload =
+            json!({"success": true, "observation": observation_view(&observation, now)?});
+        // Report what promotion did to the predecessor. A retired predecessor is left as it is,
+        // and a retired row is terminal, so reading it after the commit is exact.
+        if observation.status == SelfObservationStatus::Promoted
+            && let Some(predecessor_id) = &observation.supersedes_observation_id
+            && let Some(predecessor) = self
+                .storage
+                .operational_store()
+                .get_self_observation(predecessor_id)
+                .map_tool_internal()?
+        {
+            let outcome = if predecessor.status == SelfObservationStatus::Retired {
+                "already_retired"
+            } else {
+                "superseded"
+            };
+            payload["supersession"] = json!({"observation_id": predecessor_id, "outcome": outcome});
+        }
+        Ok(payload)
     }
 
     async fn tool_identity_packet(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -12012,6 +12031,132 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("must currently be promoted or provisional")
+        );
+    }
+
+    /// Every stored column of one observation and its review history, rendered for an exact
+    /// before/after comparison.
+    async fn observation_row_and_reviews(harness: &TestHarness, id: &str) -> Vec<String> {
+        let path = {
+            let runtime = harness.server.runtime.lock().await;
+            runtime.storage.operational_store().path().to_path_buf()
+        };
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let render = |sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([id], |row| {
+                    (0..columns)
+                        .map(|index| {
+                            row.get::<_, rusqlite::types::Value>(index)
+                                .map(|value| format!("{value:?}"))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map(|values| values.join("|"))
+                })
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        let mut rendered = render("SELECT * FROM self_observations WHERE observation_id = ?1");
+        rendered.extend(render(
+            "SELECT * FROM self_observation_reviews WHERE observation_id = ?1 ORDER BY review_id",
+        ));
+        rendered
+    }
+
+    #[tokio::test]
+    async fn promoting_a_replacement_of_a_retired_provisional_observation_succeeds() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7500, "codex-dion", true).await;
+        let first = call_tool(
+            &harness,
+            7501,
+            "agentpalace_self_observation_propose",
+            propose_arguments("codex-dion", "First experiment."),
+        )
+        .await;
+        let first_id = first["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let mut arguments = propose_arguments("codex-dion", "Revised experiment.");
+        arguments["supersedes_observation_id"] = json!(first_id);
+        let second =
+            call_tool(&harness, 7502, "agentpalace_self_observation_propose", arguments).await;
+        let second_id = second["observation"]["observation_id"].as_str().unwrap().to_owned();
+
+        let retired = call_tool(
+            &harness,
+            7503,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": first_id,
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The first wording did not help."
+            }),
+        )
+        .await;
+        assert_eq!(retired["observation"]["status"], "retired");
+        assert!(retired.get("supersession").is_none());
+        let before = observation_row_and_reviews(&harness, &first_id).await;
+        assert_eq!(before.len(), 2, "one row and one review: {before:?}");
+
+        let promoted = call_tool(
+            &harness,
+            7504,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": second_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The revised wording helped."
+            }),
+        )
+        .await;
+        assert_eq!(promoted["success"], true, "{promoted}");
+        assert_eq!(promoted["observation"]["status"], "promoted");
+        assert_eq!(promoted["observation"]["supersedes_observation_id"], first_id.as_str());
+        assert_eq!(
+            promoted["supersession"],
+            json!({"observation_id": first_id, "outcome": "already_retired"})
+        );
+        assert_eq!(observation_row_and_reviews(&harness, &first_id).await, before);
+
+        let packet = call_tool(&harness, 7505, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![second_id.clone()]);
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+        assert_eq!(packet["provisional_observations"]["expired_without_review_count"], 0);
+        assert!(observation_ids(&packet["provisional_observations"]["observations"]).is_empty());
+        assert!(packet["candidates"].is_null());
+        // B names A only as history; A itself is not listed anywhere in the packet.
+        let listed =
+            packet.to_string().matches(&format!("\"observation_id\":\"{first_id}\"")).count();
+        assert_eq!(listed, 0, "the retired predecessor is not listed");
+
+        // An ordinary supersession reports its outcome too.
+        let mut arguments = propose_arguments("codex-dion", "Third wording.");
+        arguments["supersedes_observation_id"] = json!(second_id);
+        let third =
+            call_tool(&harness, 7506, "agentpalace_self_observation_propose", arguments).await;
+        let third_id = third["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let promoted_third = call_tool(
+            &harness,
+            7507,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": third_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "Better again."
+            }),
+        )
+        .await;
+        assert_eq!(
+            promoted_third["supersession"],
+            json!({"observation_id": second_id, "outcome": "superseded"})
         );
     }
 

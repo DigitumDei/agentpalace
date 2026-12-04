@@ -665,7 +665,7 @@
     }
   },
   "mempalace_self_observation_review": {
-    "description": "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction. retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
+    "description": "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction; if that observation was already retired it is left as it is. The response's supersession member reports the outcome (superseded or already_retired). retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
     "input_schema": {
       "properties": {
         "decision": {

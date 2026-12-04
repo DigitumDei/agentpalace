@@ -2407,37 +2407,43 @@ impl SelfModelStore for SqliteOperationalStore {
                     "superseded observation `{superseded_id}` belongs to another lineage"
                 )));
             }
-            if !matches!(
-                superseded.status,
-                SelfObservationStatus::Promoted | SelfObservationStatus::Provisional
-            ) {
-                return Err(StorageError::Invariant(format!(
-                    "superseded observation `{superseded_id}` must currently be promoted or provisional"
-                )));
+            // A provisional predecessor can be retired on its own before its replacement is
+            // promoted. Its influence has already ended, so the promotion goes ahead and the
+            // retired row is left exactly as it is; the replacement keeps
+            // `supersedes_observation_id` as history.
+            if superseded.status != SelfObservationStatus::Retired {
+                if !matches!(
+                    superseded.status,
+                    SelfObservationStatus::Promoted | SelfObservationStatus::Provisional
+                ) {
+                    return Err(StorageError::Invariant(format!(
+                        "superseded observation `{superseded_id}` must currently be promoted or provisional"
+                    )));
+                }
+                let next_revision = superseded.revision + 1;
+                let updated = transaction.execute(
+                    "UPDATE self_observations
+                     SET status = 'superseded', revision = ?2, updated_at = ?3
+                     WHERE observation_id = ?1 AND status IN ('promoted', 'provisional')
+                       AND revision = ?4",
+                    params![superseded_id, next_revision, encode_time(now), superseded.revision],
+                )?;
+                if updated != 1 {
+                    return Err(StorageError::Invariant(format!(
+                        "superseded observation `{superseded_id}` changed before it could be superseded"
+                    )));
+                }
+                insert_self_observation_review(
+                    &transaction,
+                    superseded_id,
+                    next_revision,
+                    superseded.status,
+                    SelfObservationStatus::Superseded,
+                    reviewer,
+                    &format!("superseded by `{observation_id}`: {reason}"),
+                    now,
+                )?;
             }
-            let next_revision = superseded.revision + 1;
-            let updated = transaction.execute(
-                "UPDATE self_observations
-                 SET status = 'superseded', revision = ?2, updated_at = ?3
-                 WHERE observation_id = ?1 AND status IN ('promoted', 'provisional')
-                   AND revision = ?4",
-                params![superseded_id, next_revision, encode_time(now), superseded.revision],
-            )?;
-            if updated != 1 {
-                return Err(StorageError::Invariant(format!(
-                    "superseded observation `{superseded_id}` changed before it could be superseded"
-                )));
-            }
-            insert_self_observation_review(
-                &transaction,
-                superseded_id,
-                next_revision,
-                superseded.status,
-                SelfObservationStatus::Superseded,
-                reviewer,
-                &format!("superseded by `{observation_id}`: {reason}"),
-                now,
-            )?;
         }
 
         transaction.commit()?;
@@ -3308,7 +3314,8 @@ mod tests {
     use super::{
         ChangeCursor, ChangeEvent, ChangeLogStore, ChangePage, DiaryStore, EntityRegistryStore,
         GraphStore, IngestManifestStore, KnowledgeGraphStore, MIGRATIONS, MaintenanceLeaseStore,
-        SelfModelStore, SqliteOperationalStore, ToolStateStore, decode_time, encode_change_time,
+        SELF_OBSERVATION_COLUMNS, SelfModelStore, SqliteOperationalStore, ToolStateStore,
+        decode_time, encode_change_time,
         encode_lease_time,
     };
     use crate::types::{
@@ -4727,6 +4734,124 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
+    }
+
+    /// A provisional predecessor retired on its own must not block promotion of the observation
+    /// that names it: the replacement is promoted and the retired row is left untouched.
+    #[test]
+    fn promoting_a_replacement_of_a_retired_provisional_leaves_the_predecessor_untouched() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+        store.propose_self_observation(&provisional_observation("selfobs-a", now)).unwrap();
+        store
+            .propose_self_observation(&SelfObservationRecord {
+                supersedes_observation_id: Some("selfobs-a".to_owned()),
+                ..provisional_observation("selfobs-b", now + Duration::minutes(1))
+            })
+            .unwrap();
+        store
+            .review_self_observation(
+                "selfobs-a",
+                1,
+                SelfObservationStatus::Retired,
+                "dion",
+                "the first experiment did not help",
+                now + Duration::minutes(2),
+            )
+            .unwrap();
+
+        let snapshot = |store: &SqliteOperationalStore| {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            let row = rendered_rows(
+                &conn,
+                &format!(
+                    "SELECT {SELF_OBSERVATION_COLUMNS} FROM self_observations
+                     WHERE observation_id = 'selfobs-a'"
+                ),
+                17,
+            );
+            let reviews = rendered_rows(
+                &conn,
+                "SELECT review_id, observation_id, revision, prior_status, new_status, reviewer,
+                        reason, reviewed_at
+                 FROM self_observation_reviews WHERE observation_id = 'selfobs-a'
+                 ORDER BY review_id",
+                8,
+            );
+            (row, reviews)
+        };
+        let before = snapshot(&store);
+        assert_eq!(before.1.len(), 1);
+
+        let RevisionedWrite::Applied(promoted) = store
+            .review_self_observation(
+                "selfobs-b",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "the revised experiment helped",
+                now + Duration::minutes(3),
+            )
+            .unwrap()
+        else {
+            panic!("promotion must apply");
+        };
+        assert_eq!(promoted.status, SelfObservationStatus::Promoted);
+        assert_eq!(promoted.expires_at, None);
+        assert_eq!(promoted.supersedes_observation_id.as_deref(), Some("selfobs-a"));
+        assert_eq!(snapshot(&store), before, "the retired predecessor is left exactly as it is");
+        let retired = store.get_self_observation("selfobs-a").unwrap().unwrap();
+        assert_eq!(retired.status, SelfObservationStatus::Retired);
+        assert_eq!(retired.revision, 2);
+        assert_eq!(
+            review_history(&store, "selfobs-b"),
+            vec![(2, "provisional".to_owned(), "promoted".to_owned())]
+        );
+    }
+
+    /// Today's behaviour, kept on purpose: a replacement whose predecessor was already
+    /// superseded by another promoted replacement cannot be promoted, and nothing changes.
+    #[test]
+    fn promoting_a_second_replacement_of_an_already_superseded_observation_is_refused() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+        store.propose_self_observation(&provisional_observation("selfobs-a", now)).unwrap();
+        for id in ["selfobs-b", "selfobs-c"] {
+            store
+                .propose_self_observation(&SelfObservationRecord {
+                    supersedes_observation_id: Some("selfobs-a".to_owned()),
+                    ..provisional_observation(id, now + Duration::minutes(1))
+                })
+                .unwrap();
+        }
+        store
+            .review_self_observation(
+                "selfobs-b",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "first replacement",
+                now + Duration::minutes(2),
+            )
+            .unwrap();
+        let error = store
+            .review_self_observation(
+                "selfobs-c",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "second replacement",
+                now + Duration::minutes(3),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::Invariant(message) if message.contains("must currently be promoted or provisional")
+        ));
+        let second = store.get_self_observation("selfobs-c").unwrap().unwrap();
+        assert_eq!(second.status, SelfObservationStatus::Provisional);
+        assert_eq!(second.revision, 1);
+        assert!(review_history(&store, "selfobs-c").is_empty());
     }
 
     /// 0016 rebuilds both observation tables: existing candidate, promoted, superseded and

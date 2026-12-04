@@ -218,8 +218,13 @@ supersedes nothing; while it is provisional, both appear in the packet, the repl
 tentative section with `supersedes_observation_id` naming the one it would replace. Promoting
 the replacement atomically marks the old observation `superseded`, preserving the history
 without loading both accounts as current. Retiring the replacement leaves the old one as it
-was. This is also how a durable observation is replaced or withdrawn: propose its replacement,
-try it, and promote it.
+was. If the old observation was a provisional one that has since been retired, promoting the
+replacement still succeeds and leaves the retired observation exactly as it is; the replacement
+keeps `supersedes_observation_id` as history. The review response's `supersession` member
+(`observation_id` and `outcome`: `superseded` or `already_retired`) says which happened. A
+replacement whose predecessor was already superseded by another promoted replacement cannot be
+promoted; retire it instead. This is also how a durable observation is replaced or withdrawn:
+propose its replacement, try it, and promote it.
 
 The lifecycle is:
 
