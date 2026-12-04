@@ -85,17 +85,29 @@ maintenance on the scalar and vector indexes. What a failure does depends on the
   maintenance failed`); the next write, or `ensure_schema` at the next open, retries it.
   `DuplicateStrategy::Ignore` runs no index maintenance.
 - **The `add` call fails under `DuplicateStrategy::Error`.** The `add` may have made rows
-  visible before failing, so the request's drawer IDs are looked up again:
-  - All present: the rows are this call's (the duplicate check found none of them before the
-    `add`). The run commits and the write succeeds, with a warning (`drawer add reported an
-    error but wrote every row; committing its ingest run`).
-  - None present: the run is marked `failed` and the caller gets the error.
-  - Some present, or the lookup fails: the run is marked `failed` and the caller gets the
-    error, with a warning naming the IDs found (`drawer add failed after writing some rows`)
-    or the lookup error. The rows that were written stay in LanceDB and stay visible to search
-    and the duplicate check; nothing prunes them. Remove them by ID if unwanted.
+  visible before failing, so the rows stored under the request's drawer IDs are read back and
+  checked against the requested drawers, not just their IDs: each must have the requested
+  content hash, wing, room, source file and `added_by` (a writer racing between the duplicate
+  check and the `add` can store a different drawer under the same ID).
+  - Every requested drawer stored and every row matching: the run commits and the write
+    succeeds, with a warning (`drawer add reported an error but wrote every row; committing
+    its ingest run`).
+  - Nothing stored: the run is marked `failed` and the caller gets the error.
+  - Only some stored, a row that does not match, or the read fails: the run is marked `failed`
+    and the caller gets the error, with a warning naming the IDs found (`drawer add failed
+    after writing some rows`), the mismatching IDs (`rows under its IDs are not the requested
+    drawers`), or the read error. Rows already stored stay in LanceDB and stay visible to
+    search and the duplicate check; nothing prunes them. Remove them by ID if unwanted.
 - **A check fails before the `add`, or the `add` fails under `Ignore` or `Overwrite`.** The
   run is marked `failed` with the error as `failed_reason`, as before.
+
+Diary writes (`StorageEngine::commit_diary_ingest`, used by `agentpalace_diary_write` with
+`DuplicateStrategy::Error`) follow the same rules for their single drawer. An index failure
+after the `add`, or a failed `add` whose row is stored and matches, commits the run and keeps
+the diary summary. Any other failure deletes the summary written with the run, marks the run
+`failed` and returns the error. Unlike other failed runs, a stale failed diary run is pruned
+at open: its drawer, if no committed run lists it, and any leftover summary are removed and the
+run moves to `finalized`.
 
 No write error leaves a run `pending`. Reconcile, at open, prunes only the drawers of stale
 `pending` runs (interrupted writes) and of stale `failed` diary runs, and never a drawer that

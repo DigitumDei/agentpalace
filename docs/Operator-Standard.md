@@ -494,11 +494,13 @@ A drawer add that hits a LanceDB error leaves one of these traces (issue #218; d
   committed; only index maintenance failed. The next write or open retries it. No action is
   needed unless the warning repeats, which points at the LanceDB indexes themselves.
 - `WARN drawer add reported an error but wrote every row; committing its ingest run` — the
-  LanceDB `add` returned an error but every row is stored, so the run committed and the caller
-  got success. `WARN drawer add failed after writing some rows; marking its ingest run failed
-  and leaving those rows in place` — the caller got an error, the run is `failed`, and the
-  warning's `found` field lists the rows that were written. Reconcile never removes them;
-  delete them by ID if they are unwanted. No failed write leaves a run `pending`.
+  LanceDB `add` returned an error but every row is stored and matches the requested drawer,
+  so the run committed and the caller got success (diary writes keep their summary).
+  `WARN drawer add failed after writing some rows; ...` (field `found`) or `WARN drawer add
+  failed and rows under its IDs are not the requested drawers; ...` (field `mismatched`) — the
+  caller got an error, the run is `failed`, and the listed rows stay. Reconcile never removes
+  them for a non-diary run; delete them by ID if they are unwanted. A failed diary run's drawer
+  is pruned by the stale failed diary run step above. No failed write leaves a run `pending`.
 - A non-diary run in `failed` status with the write's error as `failed_reason` — usually the
   write failed before anything was added (for example a duplicate ID or wrong embedding
   dimensions); it can also be a failed `add` (see the previous item). Reconcile leaves

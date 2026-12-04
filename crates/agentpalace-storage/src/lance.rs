@@ -123,6 +123,9 @@ pub(crate) enum TestFault {
     FailWithoutAdd,
     /// The `add` call writes only the first row of the batch, then reports an error.
     FailAfterPartialAdd,
+    /// A racing writer stores a different drawer (other content and hash) under each
+    /// requested ID; this call's own `add` then fails without writing.
+    ForeignRowThenFail,
     /// Index maintenance after a successful `add` fails.
     IndexStep,
 }
@@ -327,6 +330,21 @@ impl LanceDrawerStore {
                 let partial = drawers_to_reader(self.schema(), first)
                     .map_err(PutDrawersError::before_write)?;
                 table.add(partial).execute().await.map_err(PutDrawersError::during_write)?;
+                return Err(PutDrawersError::during_write(error));
+            }
+            if let Err(error) = self.take_fault(TestFault::ForeignRowThenFail) {
+                let foreign = rows
+                    .iter()
+                    .map(|row| {
+                        let mut other = row.clone();
+                        other.content = format!("foreign {}", row.content);
+                        other.content_hash = format!("foreign-{}", row.content_hash);
+                        other
+                    })
+                    .collect::<Vec<_>>();
+                let reader = drawers_to_reader(self.schema(), &foreign)
+                    .map_err(PutDrawersError::before_write)?;
+                table.add(reader).execute().await.map_err(PutDrawersError::during_write)?;
                 return Err(PutDrawersError::during_write(error));
             }
         }
