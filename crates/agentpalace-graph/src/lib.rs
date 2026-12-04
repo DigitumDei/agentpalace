@@ -1,15 +1,21 @@
 #![allow(missing_docs)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use aho_corasick::AhoCorasick;
-use agentpalace_core::{DrawerId, DrawerRecord, PersistedProvenance, ProvenanceResponse};
+use agentpalace_core::{
+    DrawerId, DrawerRecord, PersistedProvenance, ProvenanceResponse,
+    is_repository_mined_ingest_mode,
+};
 use agentpalace_storage::{
     DrawerFilter, DrawerStore, EntityRecord, EntityRegistryStore, GraphDocument, GraphStore,
-    KnowledgeGraphFact, KnowledgeGraphStore, ToolStateStore, core::AgentPalaceError,
+    KnowledgeGraphFact, KnowledgeGraphStore, RoomGraphRow, ToolStateStore,
+    core::AgentPalaceError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -19,7 +25,9 @@ pub use agentpalace_core as core;
 pub use agentpalace_storage as storage;
 
 const REGISTRY_SCHEMA_VERSION: u32 = 1;
-const PALACE_GRAPH_KEY: &str = "palace_graph:v1";
+/// `graph_documents` key of the persisted palace graph (see [`PersistedPalaceGraph`]). The
+/// key predates the snapshot format number and is kept so older documents are replaced.
+pub const PALACE_GRAPH_KEY: &str = "palace_graph:v1";
 const REGISTRY_MODE_CONFIG_KEY: &str = "entity_registry.mode";
 const DEFAULT_ENTITY_READ_CHARS: usize = 5_000;
 const PERSON_CONTEXT_PATTERNS: &[&str] = &[
@@ -435,6 +443,33 @@ pub struct EntityDetectionReport {
     pub uncertain: Vec<EntityCandidate>,
 }
 
+/// Whether a palace room was filled by repository mining or by hand (issue #132).
+///
+/// Ordering is significant: `Curated` sorts before `Mined`, which is how every graph listing
+/// puts curated rooms first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomOrigin {
+    /// At least one drawer in the room was not written by repository mining.
+    #[default]
+    Curated,
+    /// Every drawer in the room was written by repository mining
+    /// ([`agentpalace_core::REPOSITORY_MINED_INGEST_MODES`]): a directory-room.
+    Mined,
+}
+
+impl RoomOrigin {
+    /// Classify a room from its drawer count and how many of those drawers were mined.
+    pub fn classify(count: usize, mined_count: usize) -> Self {
+        if count > 0 && mined_count == count { Self::Mined } else { Self::Curated }
+    }
+
+    /// `true` for [`RoomOrigin::Mined`].
+    pub fn is_mined(self) -> bool {
+        self == Self::Mined
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PalaceRoomNode {
     pub room: String,
@@ -442,6 +477,12 @@ pub struct PalaceRoomNode {
     pub halls: Vec<String>,
     pub count: usize,
     pub dates: Vec<String>,
+    /// Drawers in this room written by repository mining.
+    #[serde(default)]
+    pub mined_count: usize,
+    /// `mined` when every drawer in the room is mined, otherwise `curated`.
+    #[serde(default)]
+    pub origin: RoomOrigin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,6 +492,8 @@ pub struct PalaceTunnel {
     pub halls: Vec<String>,
     pub count: usize,
     pub recent: Option<String>,
+    #[serde(default)]
+    pub origin: RoomOrigin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,6 +505,11 @@ pub struct PalaceTraversalStep {
     pub hop: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connected_via: Vec<String>,
+    #[serde(default)]
+    pub origin: RoomOrigin,
+    /// Set on the start step (hop 0) only, and only when `limit` cut steps: how many were cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +519,12 @@ pub struct PalaceGraphStats {
     pub total_edges: usize,
     pub rooms_per_wing: BTreeMap<String, usize>,
     pub top_tunnels: Vec<PalaceTunnelSummary>,
+    /// Rooms whose drawers are all mined (counted in `total_rooms`).
+    #[serde(default)]
+    pub mined_rooms: usize,
+    /// Tunnel rooms whose drawers are all mined (counted in `tunnel_rooms`).
+    #[serde(default)]
+    pub mined_tunnel_rooms: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,6 +532,38 @@ pub struct PalaceTunnelSummary {
     pub room: String,
     pub wings: Vec<String>,
     pub count: usize,
+    #[serde(default)]
+    pub origin: RoomOrigin,
+}
+
+/// Default number of steps `traverse_graph` returns, the start room included.
+pub const DEFAULT_TRAVERSE_LIMIT: usize = 50;
+/// Largest accepted traversal `limit`.
+pub const MAX_TRAVERSE_LIMIT: usize = 200;
+/// Number of tunnels listed in `PalaceGraphStats::top_tunnels`.
+pub const TOP_TUNNELS: usize = 10;
+
+/// Clamp a caller-supplied traversal limit to `1..=MAX_TRAVERSE_LIMIT`, defaulting to
+/// [`DEFAULT_TRAVERSE_LIMIT`].
+pub fn clamp_traverse_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_TRAVERSE_LIMIT).clamp(1, MAX_TRAVERSE_LIMIT)
+}
+
+/// Options for [`traverse_graph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraverseOptions {
+    /// List mined rooms (after curated ones within each hop). When `false`, mined rooms are
+    /// neither listed nor walked through; the start room is always listed.
+    pub include_mined: bool,
+    /// Maximum steps returned, the start room included. Callers should clamp it with
+    /// [`clamp_traverse_limit`]; zero is treated as one.
+    pub limit: usize,
+}
+
+impl Default for TraverseOptions {
+    fn default() -> Self {
+        Self { include_mined: true, limit: DEFAULT_TRAVERSE_LIMIT }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -767,215 +853,501 @@ pub fn detect_entities_in_files(
     Ok(detect_entities_in_texts(&texts))
 }
 
-pub fn derive_palace_graph(drawers: &[DrawerRecord]) -> PalaceGraphSnapshot {
-    let mut room_data = BTreeMap::<String, RoomAccumulator>::new();
-    let mut edges = BTreeSet::<(String, String, String, String)>::new();
-
-    for drawer in drawers {
-        let room = drawer.room.as_str();
-        if room == "general" {
-            continue;
-        }
-        let entry = room_data.entry(room.to_owned()).or_default();
-        entry.count += 1;
-        entry.wings.insert(drawer.wing.as_str().to_owned());
-        if let Some(hall) = &drawer.hall {
-            entry.halls.insert(hall.clone());
-        }
-        if let Some(date) = drawer.date {
-            entry.dates.insert(format_date(date));
-        }
-    }
-
-    for (room, data) in &room_data {
-        let wings = data.wings.iter().cloned().collect::<Vec<_>>();
-        if wings.len() < 2 {
-            continue;
-        }
-        let halls = if data.halls.is_empty() {
-            vec![String::new()]
-        } else {
-            data.halls.iter().cloned().collect::<Vec<_>>()
-        };
-        for (index, left) in wings.iter().enumerate() {
-            for right in wings.iter().skip(index + 1) {
-                for hall in &halls {
-                    edges.insert((room.clone(), left.clone(), right.clone(), hall.clone()));
-                }
-            }
-        }
-    }
-
-    let mut nodes = BTreeMap::new();
-    let mut rooms_per_wing = BTreeMap::<String, usize>::new();
-    let mut tunnels = Vec::new();
-
-    for (room, data) in room_data {
-        for wing in &data.wings {
-            *rooms_per_wing.entry(wing.clone()).or_default() += 1;
-        }
-        let node = PalaceRoomNode {
-            room: room.clone(),
-            wings: data.wings.iter().cloned().collect(),
-            halls: data.halls.iter().cloned().collect(),
-            count: data.count,
-            dates: data
-                .dates
-                .iter()
-                .rev()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect(),
-        };
-        if node.wings.len() >= 2 {
-            tunnels.push(PalaceTunnel {
-                room: room.clone(),
-                wings: node.wings.clone(),
-                halls: node.halls.clone(),
-                count: node.count,
-                recent: node.dates.last().cloned(),
-            });
-        }
-        nodes.insert(room, node);
-    }
-
-    tunnels.sort_by(|left, right| right.count.cmp(&left.count).then(left.room.cmp(&right.room)));
-    let top_tunnels = tunnels
-        .iter()
-        .take(10)
-        .map(|tunnel| PalaceTunnelSummary {
-            room: tunnel.room.clone(),
-            wings: tunnel.wings.clone(),
-            count: tunnel.count,
-        })
-        .collect::<Vec<_>>();
-
-    let stats = PalaceGraphStats {
-        total_rooms: nodes.len(),
-        tunnel_rooms: tunnels.len(),
-        total_edges: edges.len(),
-        rooms_per_wing,
-        top_tunnels,
-    };
-
-    PalaceGraphSnapshot { nodes, tunnels, stats }
+/// Builds a [`PalaceGraphSnapshot`] one drawer at a time from the columns the graph needs.
+///
+/// Rooms are grouped by name; a room present in two or more wings is a tunnel. The `general`
+/// room is skipped. A room's [`RoomOrigin`] is `mined` only when every drawer in it was written
+/// by repository mining ([`agentpalace_core::is_repository_mined_ingest_mode`]).
+#[derive(Debug, Default)]
+pub struct PalaceGraphBuilder {
+    rooms: BTreeMap<String, RoomAccumulator>,
 }
 
+impl PalaceGraphBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Account for one drawer.
+    pub fn add(&mut self, row: RoomGraphRow<'_>) {
+        if row.room == "general" {
+            return;
+        }
+        if !self.rooms.contains_key(row.room) {
+            self.rooms.insert(row.room.to_owned(), RoomAccumulator::default());
+        }
+        let Some(entry) = self.rooms.get_mut(row.room) else {
+            return;
+        };
+        entry.count += 1;
+        if is_repository_mined_ingest_mode(row.ingest_mode) {
+            entry.mined_count += 1;
+        }
+        if !entry.wings.contains(row.wing) {
+            entry.wings.insert(row.wing.to_owned());
+        }
+        if let Some(hall) = row.hall
+            && !entry.halls.contains(hall)
+        {
+            entry.halls.insert(hall.to_owned());
+        }
+        if let Some(date) = row.date {
+            entry.dates.insert(date);
+        }
+    }
+
+    /// Account for one full drawer record.
+    pub fn add_drawer(&mut self, drawer: &DrawerRecord) {
+        self.add(RoomGraphRow {
+            wing: drawer.wing.as_str(),
+            room: drawer.room.as_str(),
+            hall: drawer.hall.as_deref(),
+            date: drawer.date,
+            ingest_mode: &drawer.ingest_mode,
+        });
+    }
+
+    pub fn finish(self) -> PalaceGraphSnapshot {
+        let mut nodes = BTreeMap::new();
+        let mut rooms_per_wing = BTreeMap::<String, usize>::new();
+        let mut tunnels = Vec::new();
+        let mut total_edges = 0usize;
+        let mut mined_rooms = 0usize;
+
+        for (room, data) in self.rooms {
+            for wing in &data.wings {
+                *rooms_per_wing.entry(wing.clone()).or_default() += 1;
+            }
+            let wing_count = data.wings.len();
+            if wing_count >= 2 {
+                // One edge per unordered wing pair per hall (or one when the room has no hall).
+                let pairs = wing_count * (wing_count - 1) / 2;
+                total_edges += pairs * data.halls.len().max(1);
+            }
+            let origin = RoomOrigin::classify(data.count, data.mined_count);
+            if origin.is_mined() {
+                mined_rooms += 1;
+            }
+            let recent_dates = data.dates.iter().rev().take(5).copied().collect::<Vec<_>>();
+            let node = PalaceRoomNode {
+                room: room.clone(),
+                wings: data.wings.into_iter().collect(),
+                halls: data.halls.into_iter().collect(),
+                count: data.count,
+                dates: recent_dates.into_iter().rev().map(format_date).collect(),
+                mined_count: data.mined_count,
+                origin,
+            };
+            if node.wings.len() >= 2 {
+                tunnels.push(PalaceTunnel {
+                    room: room.clone(),
+                    wings: node.wings.clone(),
+                    halls: node.halls.clone(),
+                    count: node.count,
+                    recent: node.dates.last().cloned(),
+                    origin,
+                });
+            }
+            nodes.insert(room, node);
+        }
+
+        tunnels.sort_by(tunnel_order);
+        let stats = PalaceGraphStats {
+            total_rooms: nodes.len(),
+            tunnel_rooms: tunnels.len(),
+            total_edges,
+            rooms_per_wing,
+            top_tunnels: top_tunnel_summaries(&tunnels, false),
+            mined_rooms,
+            mined_tunnel_rooms: tunnels.iter().filter(|tunnel| tunnel.origin.is_mined()).count(),
+        };
+
+        PalaceGraphSnapshot { nodes, tunnels, stats }
+    }
+}
+
+pub fn derive_palace_graph(drawers: &[DrawerRecord]) -> PalaceGraphSnapshot {
+    let mut builder = PalaceGraphBuilder::new();
+    for drawer in drawers {
+        builder.add_drawer(drawer);
+    }
+    builder.finish()
+}
+
+/// Derive the palace graph from the canonical view of `store`, streaming only the projected
+/// columns the graph needs (wing, room, hall, date, ingest mode).
 pub async fn derive_palace_graph_from_store<S>(store: &S) -> Result<PalaceGraphSnapshot>
 where
-    S: DrawerStore,
+    S: DrawerStore + ?Sized,
 {
-    let drawers = store.list_drawers(&DrawerFilter::default()).await?;
-    Ok(derive_palace_graph(&drawers))
+    let mut builder = PalaceGraphBuilder::new();
+    store.visit_room_graph_rows(&DrawerFilter::default(), &mut |row| builder.add(row)).await?;
+    Ok(builder.finish())
 }
 
+/// Walk the rooms reachable from `start_room` through shared wings, up to `max_hops` hops.
+///
+/// The start room is always the first step (hop 0). Every later step is ordered by: hop
+/// ascending; curated before mined; wings shared with the room it was reached from
+/// (`connected_via`) descending; wings the room spans descending; drawer count descending;
+/// room name. A room reachable from several rooms of the previous hop is reached from the one
+/// it shares most wings with. At most `options.limit` steps are returned, the start room
+/// included; when steps are cut, the start step's `omitted` says how many.
 pub fn traverse_graph(
     snapshot: &PalaceGraphSnapshot,
     start_room: &str,
     max_hops: usize,
+    options: TraverseOptions,
 ) -> Vec<PalaceTraversalStep> {
     let Some(start) = snapshot.nodes.get(start_room) else {
         return Vec::new();
     };
 
-    let mut visited = BTreeSet::from([start_room.to_owned()]);
-    let mut frontier = VecDeque::from([(start_room.to_owned(), 0usize)]);
-    let mut steps = vec![PalaceTraversalStep {
-        room: start_room.to_owned(),
-        wings: start.wings.clone(),
-        halls: start.halls.clone(),
-        count: start.count,
-        hop: 0,
-        connected_via: Vec::new(),
-    }];
+    let candidates = snapshot
+        .nodes
+        .values()
+        .filter(|node| options.include_mined || !node.origin.is_mined())
+        .collect::<Vec<_>>();
+    let mut visited = BTreeSet::from([start.room.as_str()]);
+    let mut steps = vec![traversal_step(start, 0, Vec::new())];
+    let mut level = vec![start];
 
-    while let Some((current_room, depth)) = frontier.pop_front() {
-        if depth >= max_hops {
-            continue;
+    for hop in 1..=max_hops {
+        let mut next = Vec::<(&PalaceRoomNode, Vec<String>)>::new();
+        for &node in &candidates {
+            if visited.contains(node.room.as_str()) {
+                continue;
+            }
+            let mut best = Vec::new();
+            for parent in &level {
+                let shared = shared_wings(&parent.wings, &node.wings);
+                if shared.len() > best.len() {
+                    best = shared;
+                }
+            }
+            if !best.is_empty() {
+                next.push((node, best));
+            }
         }
-
-        let current = snapshot.nodes.get(&current_room).expect("frontier room must exist");
-        let current_wings = current.wings.iter().cloned().collect::<BTreeSet<_>>();
-
-        for (room, node) in &snapshot.nodes {
-            if visited.contains(room) {
-                continue;
-            }
-            let shared = node
-                .wings
-                .iter()
-                .filter(|wing| current_wings.contains(*wing))
-                .cloned()
-                .collect::<Vec<_>>();
-            if shared.is_empty() {
-                continue;
-            }
-            visited.insert(room.clone());
-            steps.push(PalaceTraversalStep {
-                room: room.clone(),
-                wings: node.wings.clone(),
-                halls: node.halls.clone(),
-                count: node.count,
-                hop: depth + 1,
-                connected_via: shared,
-            });
-            frontier.push_back((room.clone(), depth + 1));
+        if next.is_empty() {
+            break;
+        }
+        next.sort_by(|left, right| {
+            step_rank(left.0, &left.1).cmp(&step_rank(right.0, &right.1))
+        });
+        level = Vec::with_capacity(next.len());
+        for (node, shared) in next {
+            visited.insert(node.room.as_str());
+            level.push(node);
+            steps.push(traversal_step(node, hop, shared));
         }
     }
 
-    steps.sort_by(|left, right| {
-        left.hop.cmp(&right.hop).then(right.count.cmp(&left.count)).then(left.room.cmp(&right.room))
-    });
-    steps.truncate(50);
+    let limit = options.limit.max(1);
+    let omitted = steps.len().saturating_sub(limit);
+    steps.truncate(limit);
+    if omitted > 0
+        && let Some(first) = steps.first_mut()
+    {
+        first.omitted = Some(omitted);
+    }
     steps
 }
 
+/// Tunnels whose wings include `wing_a` and `wing_b` (each optional), ordered curated before
+/// mined, then by wings spanned descending, drawer count descending, and room name.
 pub fn find_tunnels(
     snapshot: &PalaceGraphSnapshot,
     wing_a: Option<&str>,
     wing_b: Option<&str>,
+    include_mined: bool,
 ) -> Vec<PalaceTunnel> {
     let mut tunnels = snapshot
         .tunnels
         .iter()
         .filter(|tunnel| {
-            wing_a.is_none_or(|wing| tunnel.wings.iter().any(|candidate| candidate == wing))
+            (include_mined || !tunnel.origin.is_mined())
+                && wing_a.is_none_or(|wing| tunnel.wings.iter().any(|candidate| candidate == wing))
                 && wing_b.is_none_or(|wing| tunnel.wings.iter().any(|candidate| candidate == wing))
         })
         .cloned()
         .collect::<Vec<_>>();
-    tunnels.sort_by(|left, right| right.count.cmp(&left.count).then(left.room.cmp(&right.room)));
+    tunnels.sort_by(tunnel_order);
     tunnels
+}
+
+/// The snapshot's stats with `top_tunnels` listing curated tunnels only, or every tunnel when
+/// `include_mined`. All counts always cover every room.
+pub fn palace_graph_stats(snapshot: &PalaceGraphSnapshot, include_mined: bool) -> PalaceGraphStats {
+    let mut stats = snapshot.stats.clone();
+    stats.top_tunnels = top_tunnel_summaries(&snapshot.tunnels, include_mined);
+    stats
+}
+
+/// Format number of the persisted palace graph document. Documents with any other format,
+/// including the bare snapshots older builds wrote, are ignored and replaced.
+pub const PALACE_GRAPH_FORMAT: u32 = 2;
+
+/// The persisted palace graph document: a snapshot and the drawer data version it describes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedPalaceGraph {
+    pub format: u32,
+    /// [`DrawerStore::data_version`] of the drawer data the snapshot was derived from.
+    pub data_version: String,
+    pub snapshot: PalaceGraphSnapshot,
 }
 
 pub fn persist_palace_graph<S>(
     store: &S,
     snapshot: &PalaceGraphSnapshot,
+    data_version: &str,
     updated_at: OffsetDateTime,
 ) -> Result<()>
 where
-    S: GraphStore,
+    S: GraphStore + ?Sized,
 {
     store.put_graph_document(&GraphDocument {
         graph_key: PALACE_GRAPH_KEY.to_owned(),
-        payload: serde_json::to_value(snapshot)?,
+        payload: serde_json::to_value(PersistedPalaceGraph {
+            format: PALACE_GRAPH_FORMAT,
+            data_version: data_version.to_owned(),
+            snapshot: snapshot.clone(),
+        })?,
         updated_at,
     })?;
     Ok(())
 }
 
-pub fn load_palace_graph<S>(store: &S) -> Result<Option<PalaceGraphSnapshot>>
+/// The persisted palace graph document, or `None` when there is none or it is not in the
+/// current [`PALACE_GRAPH_FORMAT`] (for example one written by an older build).
+pub fn load_palace_graph<S>(store: &S) -> Result<Option<PersistedPalaceGraph>>
 where
-    S: GraphStore,
+    S: GraphStore + ?Sized,
 {
-    store
-        .get_graph_document(PALACE_GRAPH_KEY)?
-        .map(|document| serde_json::from_value(document.payload))
-        .transpose()
-        .map_err(GraphError::from)
+    Ok(store.get_graph_document(PALACE_GRAPH_KEY)?.and_then(|document| {
+        if !is_current_graph_document(&document.payload, None) {
+            return None;
+        }
+        serde_json::from_value::<PersistedPalaceGraph>(document.payload).ok()
+    }))
+}
+
+/// The persisted snapshot only when it is in the current format and records `data_version`.
+fn load_palace_graph_for_version<S>(
+    store: &S,
+    data_version: &str,
+) -> Result<Option<PalaceGraphSnapshot>>
+where
+    S: GraphStore + ?Sized,
+{
+    Ok(store.get_graph_document(PALACE_GRAPH_KEY)?.and_then(|document| {
+        // Check the cheap envelope members before decoding the whole snapshot.
+        if !is_current_graph_document(&document.payload, Some(data_version)) {
+            return None;
+        }
+        serde_json::from_value::<PersistedPalaceGraph>(document.payload)
+            .ok()
+            .map(|persisted| persisted.snapshot)
+    }))
+}
+
+fn is_current_graph_document(payload: &serde_json::Value, data_version: Option<&str>) -> bool {
+    payload.get("format").and_then(serde_json::Value::as_u64)
+        == Some(u64::from(PALACE_GRAPH_FORMAT))
+        && match (payload.get("data_version").and_then(serde_json::Value::as_str), data_version) {
+            (Some(stored), Some(wanted)) => stored == wanted,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+}
+
+/// Where [`PalaceGraphCache::snapshot`] found the snapshot it returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PalaceGraphSource {
+    /// The in-memory snapshot was for the current data version.
+    Memory,
+    /// The persisted document was for the current data version.
+    Persisted,
+    /// Derived from the drawer store.
+    Derived,
+}
+
+/// The result of [`PalaceGraphCache::snapshot`].
+#[derive(Debug)]
+pub struct PalaceGraphLookup {
+    pub snapshot: Arc<PalaceGraphSnapshot>,
+    pub source: PalaceGraphSource,
+    /// The drawer data version the snapshot describes; `None` when the store cannot tell.
+    pub data_version: Option<String>,
+    /// Failures reading or writing the persisted document. They never fail the lookup; the
+    /// caller should log them.
+    pub warnings: Vec<GraphError>,
+}
+
+/// Reuses a palace graph snapshot while the drawer data has not changed (issue #132).
+///
+/// Each lookup reads the drawer store's current [`DrawerStore::data_version`]. A snapshot is
+/// reused only when it records exactly that version: first the one in memory, then the
+/// persisted document. Otherwise the graph is derived, kept in memory and persisted with its
+/// version. When the store cannot report a version the graph is derived on every lookup.
+///
+/// The version is read *before* deriving. A write that lands during the derivation can only
+/// make the snapshot newer than the version it is filed under, and since every write produces
+/// a token never seen before, that version can never be current again, so the snapshot is
+/// never served for data it does not describe.
+#[derive(Debug, Default)]
+pub struct PalaceGraphCache {
+    memory: Option<(String, Arc<PalaceGraphSnapshot>)>,
+    derivations: u64,
+}
+
+impl PalaceGraphCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many times this cache has derived the graph from the drawer store.
+    pub fn derivations(&self) -> u64 {
+        self.derivations
+    }
+
+    pub async fn snapshot<D, G>(&mut self, drawers: &D, documents: &G) -> Result<PalaceGraphLookup>
+    where
+        D: DrawerStore + ?Sized,
+        G: GraphStore + Sync + ?Sized,
+    {
+        let Some(version) = drawers.data_version().await? else {
+            self.memory = None;
+            let snapshot = Arc::new(self.derive(drawers).await?);
+            return Ok(PalaceGraphLookup {
+                snapshot,
+                source: PalaceGraphSource::Derived,
+                data_version: None,
+                warnings: Vec::new(),
+            });
+        };
+
+        if let Some((cached, snapshot)) = &self.memory
+            && *cached == version
+        {
+            return Ok(PalaceGraphLookup {
+                snapshot: snapshot.clone(),
+                source: PalaceGraphSource::Memory,
+                data_version: Some(version),
+                warnings: Vec::new(),
+            });
+        }
+
+        let mut warnings = Vec::new();
+        match load_palace_graph_for_version(documents, &version) {
+            Ok(Some(snapshot)) => {
+                let snapshot = Arc::new(snapshot);
+                self.memory = Some((version.clone(), snapshot.clone()));
+                return Ok(PalaceGraphLookup {
+                    snapshot,
+                    source: PalaceGraphSource::Persisted,
+                    data_version: Some(version),
+                    warnings,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => warnings.push(error),
+        }
+
+        let snapshot = Arc::new(self.derive(drawers).await?);
+        if let Err(error) =
+            persist_palace_graph(documents, &snapshot, &version, OffsetDateTime::now_utc())
+        {
+            warnings.push(error);
+        }
+        self.memory = Some((version.clone(), snapshot.clone()));
+        Ok(PalaceGraphLookup {
+            snapshot,
+            source: PalaceGraphSource::Derived,
+            data_version: Some(version),
+            warnings,
+        })
+    }
+
+    async fn derive<D>(&mut self, drawers: &D) -> Result<PalaceGraphSnapshot>
+    where
+        D: DrawerStore + ?Sized,
+    {
+        self.derivations += 1;
+        derive_palace_graph_from_store(drawers).await
+    }
+}
+
+fn traversal_step(node: &PalaceRoomNode, hop: usize, connected_via: Vec<String>) -> PalaceTraversalStep {
+    PalaceTraversalStep {
+        room: node.room.clone(),
+        wings: node.wings.clone(),
+        halls: node.halls.clone(),
+        count: node.count,
+        hop,
+        connected_via,
+        origin: node.origin,
+        omitted: None,
+    }
+}
+
+/// Sort key within one hop: curated first, then shared wings, wings spanned and drawer count
+/// (all descending), then room name.
+fn step_rank<'a>(
+    node: &'a PalaceRoomNode,
+    shared: &[String],
+) -> (RoomOrigin, Reverse<usize>, Reverse<usize>, Reverse<usize>, &'a str) {
+    (
+        node.origin,
+        Reverse(shared.len()),
+        Reverse(node.wings.len()),
+        Reverse(node.count),
+        node.room.as_str(),
+    )
+}
+
+fn tunnel_order(left: &PalaceTunnel, right: &PalaceTunnel) -> Ordering {
+    left.origin
+        .cmp(&right.origin)
+        .then(right.wings.len().cmp(&left.wings.len()))
+        .then(right.count.cmp(&left.count))
+        .then(left.room.cmp(&right.room))
+}
+
+fn top_tunnel_summaries(tunnels: &[PalaceTunnel], include_mined: bool) -> Vec<PalaceTunnelSummary> {
+    let mut selected = tunnels
+        .iter()
+        .filter(|tunnel| include_mined || !tunnel.origin.is_mined())
+        .collect::<Vec<_>>();
+    selected.sort_by(|left, right| tunnel_order(left, right));
+    selected
+        .into_iter()
+        .take(TOP_TUNNELS)
+        .map(|tunnel| PalaceTunnelSummary {
+            room: tunnel.room.clone(),
+            wings: tunnel.wings.clone(),
+            count: tunnel.count,
+            origin: tunnel.origin,
+        })
+        .collect()
+}
+
+/// Wings present in both sorted lists, in order.
+fn shared_wings(left: &[String], right: &[String]) -> Vec<String> {
+    let mut shared = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                shared.push(left[i].clone());
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared
 }
 
 pub struct KnowledgeGraphRuntime<'a, S> {
@@ -1306,12 +1678,13 @@ where
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RoomAccumulator {
     wings: BTreeSet<String>,
     halls: BTreeSet<String>,
-    dates: BTreeSet<String>,
+    dates: BTreeSet<Date>,
     count: usize,
+    mined_count: usize,
 }
 
 fn insert_registry_entry(map: &mut BTreeMap<String, RegistryEntry>, entry: RegistryEntry) {
@@ -1689,8 +2062,9 @@ mod tests {
         ];
 
         let snapshot = derive_palace_graph(&drawers);
-        let tunnels = find_tunnels(&snapshot, Some("wing_code"), Some("wing_team"));
-        let traversal = traverse_graph(&snapshot, "auth-migration", 2);
+        let tunnels = find_tunnels(&snapshot, Some("wing_code"), Some("wing_team"), true);
+        let traversal =
+            traverse_graph(&snapshot, "auth-migration", 2, TraverseOptions::default());
 
         assert_eq!(snapshot.stats.total_rooms, 5);
         assert_eq!(snapshot.stats.tunnel_rooms, 1);
@@ -1726,9 +2100,19 @@ mod tests {
             drawer("wing_code", "auth-migration", Some("hall_a"), Some(date!(2026 - 04 - 02))),
             drawer("wing_team", "auth-migration", Some("hall_b"), Some(date!(2026 - 04 - 03))),
         ]);
-        persist_palace_graph(&store, &snapshot, datetime!(2026-04-12 00:00:00 UTC)).unwrap();
+        persist_palace_graph(&store, &snapshot, "v7", datetime!(2026-04-12 00:00:00 UTC))
+            .unwrap();
 
-        assert_eq!(load_palace_graph(&store).unwrap(), Some(snapshot));
+        assert_eq!(
+            load_palace_graph(&store).unwrap(),
+            Some(PersistedPalaceGraph {
+                format: PALACE_GRAPH_FORMAT,
+                data_version: "v7".to_owned(),
+                snapshot: snapshot.clone(),
+            })
+        );
+        assert_eq!(load_palace_graph_for_version(&store, "v7").unwrap(), Some(snapshot));
+        assert_eq!(load_palace_graph_for_version(&store, "v8").unwrap(), None);
     }
 
     #[test]
@@ -1740,7 +2124,7 @@ mod tests {
             drawer("strategy_convos", "launch-plan", None, None),
         ]);
 
-        let tunnels = find_tunnels(&snapshot, None, None);
+        let tunnels = find_tunnels(&snapshot, None, None, true);
 
         assert_eq!(tunnels.len(), snapshot.tunnels.len());
         assert_eq!(tunnels[0].room, "auth-migration");
@@ -1749,7 +2133,9 @@ mod tests {
     #[test]
     fn traversal_returns_empty_for_unknown_room() {
         let snapshot = derive_palace_graph(&[drawer("wing_code", "auth-migration", None, None)]);
-        assert!(traverse_graph(&snapshot, "missing-room", 2).is_empty());
+        assert!(
+            traverse_graph(&snapshot, "missing-room", 2, TraverseOptions::default()).is_empty()
+        );
     }
 
     #[test]
@@ -2051,6 +2437,448 @@ mod tests {
         )]);
         let snapshot = derive_palace_graph_from_store(&store).await.unwrap();
         assert_eq!(snapshot.stats.total_rooms, 1);
+    }
+
+    fn row<'a>(wing: &'a str, room: &'a str, ingest_mode: &'a str) -> RoomGraphRow<'a> {
+        RoomGraphRow { wing, room, hall: None, date: None, ingest_mode }
+    }
+
+    #[test]
+    fn rooms_are_mined_only_when_every_drawer_is_repository_mined() {
+        let mut builder = PalaceGraphBuilder::new();
+        for _ in 0..3 {
+            builder.add(row("w1", "src", "projects"));
+        }
+        builder.add(row("w2", "branchy", "projects-branch"));
+        builder.add(row("w1", "mixed", "projects"));
+        builder.add(row("w1", "mixed", "projects"));
+        builder.add(row("w2", "mixed", "mcp"));
+        builder.add(row("w1", "notes", "mcp"));
+        builder.add(row("w1", "notes", "diary"));
+        builder.add(row("w1", "chats", "convos"));
+        let snapshot = builder.finish();
+
+        let node = |room: &str| snapshot.nodes.get(room).unwrap();
+        assert_eq!((node("src").origin, node("src").mined_count, node("src").count), (RoomOrigin::Mined, 3, 3));
+        assert_eq!(node("branchy").origin, RoomOrigin::Mined);
+        assert_eq!((node("mixed").origin, node("mixed").mined_count, node("mixed").count), (RoomOrigin::Curated, 2, 3));
+        assert_eq!((node("notes").origin, node("notes").mined_count), (RoomOrigin::Curated, 0));
+        // Conversation mining files topic rooms, not directories: curated.
+        assert_eq!((node("chats").origin, node("chats").mined_count), (RoomOrigin::Curated, 0));
+        assert_eq!(snapshot.stats.mined_rooms, 2);
+        assert_eq!(snapshot.stats.mined_tunnel_rooms, 0);
+        assert_eq!(snapshot.stats.tunnel_rooms, 1);
+        assert_eq!(snapshot.tunnels[0].origin, RoomOrigin::Curated);
+        assert_eq!(RoomOrigin::classify(0, 0), RoomOrigin::Curated);
+        assert_eq!(serde_json::to_value(RoomOrigin::Mined).unwrap(), "mined");
+        assert_eq!(serde_json::to_value(RoomOrigin::Curated).unwrap(), "curated");
+    }
+
+    const CURATED_ROOMS: [&str; 6] =
+        ["operations", "decisions", "reference", "architecture", "configuration", "diary"];
+
+    /// A palace shaped like issue #132's: a curated start room in 8 wings, curated rooms with a
+    /// few drawers each spanning 3-7 wings, one wing with 40 mined single-wing directory-rooms of
+    /// 300 drawers each, and mined multi-wing directory-rooms.
+    fn issue_shaped_palace(reverse: bool) -> PalaceGraphSnapshot {
+        let wings = (0..8).map(|index| format!("wing_{index}")).collect::<Vec<_>>();
+        let mut rows = Vec::<(String, String, &'static str)>::new();
+        for wing in &wings {
+            rows.push((wing.clone(), "investigations".to_owned(), "mcp"));
+        }
+        for (offset, room) in CURATED_ROOMS.iter().enumerate() {
+            for wing in wings.iter().skip(offset % 2).take(3 + offset % 5) {
+                for _ in 0..3 {
+                    rows.push((wing.clone(), (*room).to_owned(), "mcp"));
+                }
+            }
+        }
+        for patch in 0..40 {
+            for _ in 0..300 {
+                rows.push(("wing_0".to_owned(), format!("banking_{patch:02}_patch"), "projects"));
+            }
+        }
+        for (room, span) in [("src", 4), ("documentation", 3), (".pipelines", 2)] {
+            for wing in wings.iter().take(span) {
+                for _ in 0..500 {
+                    rows.push((wing.clone(), room.to_owned(), "projects"));
+                }
+            }
+        }
+        if reverse {
+            rows.reverse();
+        }
+        let mut builder = PalaceGraphBuilder::new();
+        for (wing, room, mode) in &rows {
+            builder.add(row(wing, room, mode));
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn traversal_lists_curated_tunnels_before_mined_directory_rooms() {
+        let snapshot = issue_shaped_palace(false);
+        let steps =
+            traverse_graph(&snapshot, "investigations", 1, TraverseOptions::default());
+
+        assert_eq!(steps[0].room, "investigations");
+        assert_eq!(steps[0].hop, 0);
+        assert!(steps[1..].iter().all(|step| step.hop == 1));
+        let position = |room: &str| steps.iter().position(|step| step.room == room);
+        let last_curated = CURATED_ROOMS
+            .iter()
+            .map(|room| position(room).unwrap_or_else(|| panic!("{room} missing")))
+            .max()
+            .unwrap();
+        assert!(last_curated < 10, "every curated room must be in the first 10 steps");
+        let first_single_wing_mined = steps
+            .iter()
+            .position(|step| step.origin == RoomOrigin::Mined && step.wings.len() == 1)
+            .unwrap();
+        assert!(last_curated < first_single_wing_mined);
+        // Curated rooms come first, ranked by shared wings; then mined multi-wing rooms ahead of
+        // the single-wing directory-rooms despite those having fewer drawers per wing.
+        assert!(steps[1..=6].iter().all(|step| step.origin == RoomOrigin::Curated));
+        assert!(
+            steps[1..=6]
+                .windows(2)
+                .all(|pair| pair[0].connected_via.len() >= pair[1].connected_via.len())
+        );
+        assert_eq!(
+            steps[7..10].iter().map(|step| step.room.as_str()).collect::<Vec<_>>(),
+            ["src", "documentation", ".pipelines"]
+        );
+        assert!(steps[10..].iter().all(|step| step.origin == RoomOrigin::Mined));
+
+        // 1 start + 6 curated + 3 multi-wing mined + 40 patches = 50: exactly the default limit.
+        assert_eq!(steps.len(), 50);
+        assert_eq!(steps[0].omitted, None);
+        assert!(steps.iter().all(|step| step.omitted.is_none()));
+    }
+
+    #[test]
+    fn traversal_limit_reports_omitted_steps_and_include_mined_false_drops_mined_rooms() {
+        let snapshot = issue_shaped_palace(false);
+
+        let limited = traverse_graph(
+            &snapshot,
+            "investigations",
+            1,
+            TraverseOptions { include_mined: true, limit: 5 },
+        );
+        assert_eq!(limited.len(), 5);
+        assert_eq!(limited[0].room, "investigations");
+        assert_eq!(limited[0].omitted, Some(45));
+        assert!(limited[1..].iter().all(|step| step.omitted.is_none()));
+
+        let only_start = traverse_graph(
+            &snapshot,
+            "investigations",
+            1,
+            TraverseOptions { include_mined: true, limit: 0 },
+        );
+        assert_eq!(only_start.len(), 1);
+        assert_eq!(only_start[0].omitted, Some(49));
+
+        let curated = traverse_graph(
+            &snapshot,
+            "investigations",
+            3,
+            TraverseOptions { include_mined: false, limit: DEFAULT_TRAVERSE_LIMIT },
+        );
+        assert_eq!(curated.len(), 7);
+        assert!(curated.iter().all(|step| step.origin == RoomOrigin::Curated));
+        assert_eq!(curated[0].omitted, None);
+
+        // A mined start room is still listed when mined rooms are excluded.
+        let from_mined = traverse_graph(
+            &snapshot,
+            "banking_00_patch",
+            1,
+            TraverseOptions { include_mined: false, limit: DEFAULT_TRAVERSE_LIMIT },
+        );
+        assert_eq!(from_mined[0].room, "banking_00_patch");
+        assert_eq!(from_mined[0].origin, RoomOrigin::Mined);
+        assert!(from_mined[1..].iter().all(|step| step.origin == RoomOrigin::Curated));
+
+        assert_eq!(clamp_traverse_limit(None), 50);
+        assert_eq!(clamp_traverse_limit(Some(0)), 1);
+        assert_eq!(clamp_traverse_limit(Some(10_000)), MAX_TRAVERSE_LIMIT);
+    }
+
+    #[test]
+    fn traversal_reaches_each_room_from_the_previous_hop_room_it_shares_most_wings_with() {
+        let snapshot = derive_palace_graph(&[
+            drawer("a", "start", None, None),
+            drawer("a", "narrow", None, None),
+            drawer("z", "narrow", None, None),
+            drawer("a", "wide", None, None),
+            drawer("b", "wide", None, None),
+            drawer("c", "wide", None, None),
+            drawer("b", "far", None, None),
+            drawer("c", "far", None, None),
+            drawer("z", "far", None, None),
+        ]);
+        let steps = traverse_graph(&snapshot, "start", 2, TraverseOptions::default());
+        let far = steps.iter().find(|step| step.room == "far").unwrap();
+        assert_eq!(far.hop, 2);
+        assert_eq!(far.connected_via, vec!["b".to_owned(), "c".to_owned()]);
+        assert_eq!(steps[1].room, "wide");
+    }
+
+    #[test]
+    fn graph_derivation_and_traversal_are_deterministic() {
+        let forward = issue_shaped_palace(false);
+        let reverse = issue_shaped_palace(true);
+        assert_eq!(forward, reverse);
+        for options in [
+            TraverseOptions::default(),
+            TraverseOptions { include_mined: false, limit: 3 },
+            TraverseOptions { include_mined: true, limit: MAX_TRAVERSE_LIMIT },
+        ] {
+            assert_eq!(
+                traverse_graph(&forward, "investigations", 2, options),
+                traverse_graph(&reverse, "investigations", 2, options)
+            );
+        }
+        assert_eq!(find_tunnels(&forward, None, None, true), find_tunnels(&reverse, None, None, true));
+    }
+
+    #[test]
+    fn tunnels_and_top_tunnels_rank_curated_first_and_hide_mined_by_default() {
+        let snapshot = issue_shaped_palace(false);
+
+        let all = find_tunnels(&snapshot, None, None, true);
+        let names = all.iter().map(|tunnel| tunnel.room.as_str()).collect::<Vec<_>>();
+        let first_mined = all.iter().position(|tunnel| tunnel.origin == RoomOrigin::Mined).unwrap();
+        assert_eq!(first_mined, 7, "{names:?}");
+        assert!(all[..first_mined].iter().all(|tunnel| tunnel.origin == RoomOrigin::Curated));
+        assert!(all[first_mined..].iter().all(|tunnel| tunnel.origin == RoomOrigin::Mined));
+        assert_eq!(names[0], "investigations");
+        assert!(all[..first_mined].windows(2).all(|pair| pair[0].wings.len() >= pair[1].wings.len()));
+        assert_eq!(&names[first_mined..], ["src", "documentation", ".pipelines"]);
+
+        let curated = find_tunnels(&snapshot, None, None, false);
+        assert_eq!(curated, all[..first_mined].to_vec());
+        let between = find_tunnels(&snapshot, Some("wing_0"), Some("wing_1"), true);
+        assert!(between.iter().all(|tunnel| {
+            tunnel.wings.contains(&"wing_0".to_owned()) && tunnel.wings.contains(&"wing_1".to_owned())
+        }));
+
+        let default_stats = palace_graph_stats(&snapshot, false);
+        assert_eq!(default_stats, snapshot.stats);
+        assert_eq!(default_stats.top_tunnels.len(), 7);
+        assert!(default_stats.top_tunnels.iter().all(|tunnel| tunnel.origin == RoomOrigin::Curated));
+        assert_eq!(default_stats.total_rooms, 1 + 6 + 40 + 3);
+        assert_eq!(default_stats.tunnel_rooms, 10);
+        assert_eq!(default_stats.mined_rooms, 43);
+        assert_eq!(default_stats.mined_tunnel_rooms, 3);
+
+        let with_mined = palace_graph_stats(&snapshot, true);
+        assert_eq!(with_mined.top_tunnels.len(), TOP_TUNNELS);
+        assert_eq!(with_mined.top_tunnels[7].room, "src");
+        assert_eq!(with_mined.top_tunnels[7].origin, RoomOrigin::Mined);
+        assert_eq!(
+            (with_mined.total_rooms, with_mined.tunnel_rooms, with_mined.total_edges),
+            (default_stats.total_rooms, default_stats.tunnel_rooms, default_stats.total_edges)
+        );
+    }
+
+    #[test]
+    fn edge_count_matches_wing_pairs_per_hall() {
+        let snapshot = derive_palace_graph(&[
+            drawer("a", "room", Some("h1"), None),
+            drawer("b", "room", Some("h2"), None),
+            drawer("c", "room", None, None),
+            drawer("a", "bare", None, None),
+            drawer("b", "bare", None, None),
+        ]);
+        // `room`: 3 wing pairs x 2 halls; `bare`: 1 pair x 1.
+        assert_eq!(snapshot.stats.total_edges, 7);
+    }
+
+    struct VersionedStore {
+        rows: std::sync::Mutex<Vec<(String, String, String)>>,
+        version: std::sync::Mutex<Option<String>>,
+        scans: std::sync::atomic::AtomicUsize,
+    }
+
+    impl VersionedStore {
+        fn new(version: Option<&str>) -> Self {
+            Self {
+                rows: std::sync::Mutex::new(vec![
+                    ("w1".to_owned(), "shared".to_owned(), "mcp".to_owned()),
+                    ("w2".to_owned(), "shared".to_owned(), "mcp".to_owned()),
+                ]),
+                version: std::sync::Mutex::new(version.map(str::to_owned)),
+                scans: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn write(&self, wing: &str, room: &str, version: &str) {
+            self.rows.lock().unwrap().push((wing.to_owned(), room.to_owned(), "mcp".to_owned()));
+            *self.version.lock().unwrap() = Some(version.to_owned());
+        }
+    }
+
+    #[async_trait]
+    impl DrawerStore for VersionedStore {
+        async fn ensure_schema(&self) -> agentpalace_storage::Result<()> {
+            Ok(())
+        }
+        async fn put_drawers(
+            &self,
+            _drawers: &[DrawerRecord],
+            _strategy: agentpalace_storage::DuplicateStrategy,
+        ) -> agentpalace_storage::Result<()> {
+            Ok(())
+        }
+        async fn get_drawer(&self, _id: &DrawerId) -> agentpalace_storage::Result<Option<DrawerRecord>> {
+            Ok(None)
+        }
+        async fn delete_drawers(&self, _ids: &[DrawerId]) -> agentpalace_storage::Result<usize> {
+            Ok(0)
+        }
+        async fn search_drawers(
+            &self,
+            _request: &agentpalace_storage::SearchRequest,
+        ) -> agentpalace_storage::Result<Vec<agentpalace_storage::DrawerMatch>> {
+            Ok(Vec::new())
+        }
+        async fn list_drawers(
+            &self,
+            _filter: &DrawerFilter,
+        ) -> agentpalace_storage::Result<Vec<DrawerRecord>> {
+            panic!("the graph must not materialize drawers");
+        }
+        async fn data_version(&self) -> agentpalace_storage::Result<Option<String>> {
+            Ok(self.version.lock().unwrap().clone())
+        }
+        async fn visit_room_graph_rows(
+            &self,
+            _filter: &DrawerFilter,
+            visit: &mut (dyn for<'r> FnMut(RoomGraphRow<'r>) + Send),
+        ) -> agentpalace_storage::Result<()> {
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let rows = self.rows.lock().unwrap().clone();
+            for (wing, room, mode) in &rows {
+                visit(row(wing, room, mode));
+            }
+            Ok(())
+        }
+    }
+
+    struct FailingDocuments;
+
+    impl GraphStore for FailingDocuments {
+        fn put_graph_document(&self, _graph: &GraphDocument) -> agentpalace_storage::Result<()> {
+            Err(agentpalace_storage::StorageError::Invariant("disk full".to_owned()))
+        }
+        fn get_graph_document(
+            &self,
+            _graph_key: &str,
+        ) -> agentpalace_storage::Result<Option<GraphDocument>> {
+            Err(agentpalace_storage::StorageError::Invariant("unreadable".to_owned()))
+        }
+    }
+
+    fn documents(tempdir: &tempfile::TempDir) -> agentpalace_storage::SqliteOperationalStore {
+        let store =
+            agentpalace_storage::SqliteOperationalStore::new(tempdir.path().join("state.sqlite3"));
+        store.ensure_schema().unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn cache_reuses_a_snapshot_only_for_the_same_data_version() {
+        let tempdir = tempdir().unwrap();
+        let documents = documents(&tempdir);
+        let drawers = VersionedStore::new(Some("v1"));
+        let mut cache = PalaceGraphCache::new();
+
+        let first = cache.snapshot(&drawers, &documents).await.unwrap();
+        assert_eq!(first.source, PalaceGraphSource::Derived);
+        assert!(first.warnings.is_empty());
+        let second = cache.snapshot(&drawers, &documents).await.unwrap();
+        assert_eq!(second.source, PalaceGraphSource::Memory);
+        assert_eq!(cache.derivations(), 1);
+        assert_eq!(load_palace_graph(&documents).unwrap().unwrap().data_version, "v1");
+
+        // Another process on the same palace: nothing in memory, the persisted one is current.
+        let mut other = PalaceGraphCache::new();
+        let reused = other.snapshot(&drawers, &documents).await.unwrap();
+        assert_eq!(reused.source, PalaceGraphSource::Persisted);
+        assert_eq!(reused.snapshot, first.snapshot);
+        assert_eq!(other.derivations(), 0);
+
+        // A write changes the version: both caches re-derive and see the new room.
+        drawers.write("w3", "fresh", "v2");
+        let after = cache.snapshot(&drawers, &documents).await.unwrap();
+        assert_eq!(after.source, PalaceGraphSource::Derived);
+        assert!(after.snapshot.nodes.contains_key("fresh"));
+        let other_after = other.snapshot(&drawers, &documents).await.unwrap();
+        assert_eq!(other_after.source, PalaceGraphSource::Persisted);
+        assert!(other_after.snapshot.nodes.contains_key("fresh"));
+        assert_eq!(drawers.scans.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cache_derives_every_time_when_the_version_is_unknown() {
+        let tempdir = tempdir().unwrap();
+        let documents = documents(&tempdir);
+        let drawers = VersionedStore::new(None);
+        let mut cache = PalaceGraphCache::new();
+        for _ in 0..3 {
+            let lookup = cache.snapshot(&drawers, &documents).await.unwrap();
+            assert_eq!(lookup.source, PalaceGraphSource::Derived);
+            assert_eq!(lookup.data_version, None);
+        }
+        assert_eq!(cache.derivations(), 3);
+        assert_eq!(documents.get_graph_document(PALACE_GRAPH_KEY).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn cache_ignores_and_replaces_an_old_format_document() {
+        let tempdir = tempdir().unwrap();
+        let documents = documents(&tempdir);
+        let drawers = VersionedStore::new(Some("v1"));
+        // What an older build wrote: the bare snapshot, no format or data version.
+        let stale = derive_palace_graph(&[drawer("old", "ghost", None, None)]);
+        documents
+            .put_graph_document(&GraphDocument {
+                graph_key: PALACE_GRAPH_KEY.to_owned(),
+                payload: serde_json::to_value(&stale).unwrap(),
+                updated_at: datetime!(2026-01-01 00:00:00 UTC),
+            })
+            .unwrap();
+        assert_eq!(load_palace_graph(&documents).unwrap(), None);
+
+        // A current-format document for another version is ignored too.
+        let mut cache = PalaceGraphCache::new();
+        let lookup = cache.snapshot(&drawers, &documents).await.unwrap();
+        assert_eq!(lookup.source, PalaceGraphSource::Derived);
+        assert!(!lookup.snapshot.nodes.contains_key("ghost"));
+        let persisted = load_palace_graph(&documents).unwrap().unwrap();
+        assert_eq!((persisted.format, persisted.data_version.as_str()), (PALACE_GRAPH_FORMAT, "v1"));
+
+        persist_palace_graph(&documents, &stale, "v0", datetime!(2026-01-01 00:00:00 UTC)).unwrap();
+        let mut fresh = PalaceGraphCache::new();
+        let lookup = fresh.snapshot(&drawers, &documents).await.unwrap();
+        assert_eq!(lookup.source, PalaceGraphSource::Derived);
+        assert!(!lookup.snapshot.nodes.contains_key("ghost"));
+    }
+
+    #[tokio::test]
+    async fn cache_reports_persistence_failures_without_failing() {
+        let drawers = VersionedStore::new(Some("v1"));
+        let mut cache = PalaceGraphCache::new();
+        let lookup = cache.snapshot(&drawers, &FailingDocuments).await.unwrap();
+        assert_eq!(lookup.source, PalaceGraphSource::Derived);
+        assert_eq!(lookup.warnings.len(), 2, "{:?}", lookup.warnings);
+        assert!(lookup.snapshot.nodes.contains_key("shared"));
+        // The in-memory snapshot still serves the next call.
+        let again = cache.snapshot(&drawers, &FailingDocuments).await.unwrap();
+        assert_eq!(again.source, PalaceGraphSource::Memory);
     }
 
     fn drawer(wing: &str, room: &str, hall: Option<&str>, date: Option<Date>) -> DrawerRecord {

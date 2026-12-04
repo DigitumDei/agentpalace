@@ -216,6 +216,41 @@ retry would treat as a no-op.
 The entry's `diary:<id>` ingest manifest keeps the original content hash; reconcile
 matches committed drawer ids, not hashes.
 
+### Palace graph snapshot
+
+The palace graph behind `agentpalace_traverse`, `agentpalace_find_tunnels` and
+`agentpalace_graph_stats` (issue #132) is derived from the canonical view of the drawers table
+(branch-view `projects-branch` rows excluded, as for search), reading only the `wing`, `room`,
+`hall`, `date` and `ingest_mode` columns; bodies and embeddings are never read. A room is
+`mined` when every drawer in it has ingest mode `projects` or `projects-branch`
+(`agentpalace_core::REPOSITORY_MINED_INGEST_MODES`), otherwise `curated`.
+
+The derived snapshot is persisted in the `graph_documents` SQLite table under the key
+`palace_graph:v1` as `{ "format": 2, "data_version": "...", "snapshot": { ... } }`. No
+migration adds it: the table already existed. `data_version` is the drawers table's data
+version, `lance:v<table version>:t<commit time in nanoseconds>`, read from the latest committed
+LanceDB manifest. Every committed write (add, delete, move or replace, diary write or update,
+mining, prune) creates a new table version, so the token changes. The commit time is part of
+the token so that a drawers table rebuilt from scratch, whose version numbers start again, never
+matches an older document.
+
+On each graph tool call the MCP server reads the current data version and then:
+
+1. uses its in-memory snapshot if that was derived or loaded for exactly this version;
+2. otherwise uses the persisted document if it has `format` 2 and exactly this `data_version`;
+3. otherwise derives the graph, keeps it in memory, and overwrites the persisted document.
+
+The version is read before deriving. A write that lands during a derivation can only make the
+snapshot newer than the version it is filed under, and that version is never current again, so
+a snapshot is never served for data it does not describe. This holds across processes: a server
+whose in-memory snapshot predates another process's write sees a new version and re-derives
+(or loads the document the other process persisted for that version). Index optimisation,
+compaction and version pruning may create a table version without changing rows; the next
+graph call then re-derives once. A document written by an older build (a bare snapshot with no
+`format` or `data_version`) is ignored and replaced. A failure to read or write the document is
+logged as `WARN palace graph snapshot persistence failed` and never fails the tool call. A
+drawer store that cannot report a data version derives the graph on every call.
+
 ### Locator fields
 
 | Field | Type | Description |

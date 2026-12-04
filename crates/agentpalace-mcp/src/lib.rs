@@ -40,8 +40,9 @@ use agentpalace_federation::{
     NewTaskResultRequest as WireNewTaskResultRequest, TaskLeaseRequest, TransitionTaskRequest,
 };
 use agentpalace_graph::{
-    AddFactRequest, EntityKind, KnowledgeGraphRuntime, PalaceGraphSnapshot, QueryDirection,
-    derive_palace_graph_from_store, find_tunnels, traverse_graph,
+    AddFactRequest, EntityKind, KnowledgeGraphRuntime, PalaceGraphCache, PalaceGraphSnapshot,
+    QueryDirection, TraverseOptions, clamp_traverse_limit, find_tunnels, palace_graph_stats,
+    traverse_graph,
 };
 use agentpalace_mcp_tasks::{
     CreateTaskResult, McpTaskStatus, McpTasksError, NewTaskInputs as McpTasksNewTaskInputs,
@@ -645,31 +646,39 @@ impl ToolName {
             },
             Self::Traverse => ToolDefinition {
                 name: self.as_str(),
-                description: "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Local palace only; not federated in v1.",
+                description: "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Returns an array of steps; the first is the start room (hop 0). Each step carries `origin`: `mined` when every drawer in the room was written by repository mining (a directory-room), otherwise `curated`. Within each hop, curated rooms come before mined ones, then rooms sharing more wings with the room they were reached from (`connected_via`), then rooms spanning more wings, then larger drawer counts, then name. At most `limit` steps are returned, the start room included; when steps are cut, the start step carries `omitted` with how many. Local palace only; not federated in v1.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "start_room":{"type":"string","description":"Room to start from (e.g. 'chromadb-setup', 'riley-school')"},
-                        "max_hops":{"type":"integer","description":"How many connections to follow (default: 2)"}
+                        "max_hops":{"type":"integer","description":"How many connections to follow (default: 2)"},
+                        "include_mined":{"type":"boolean","description":"List and walk through mined directory-rooms, after curated rooms within each hop (default: true). When false, only curated rooms are listed and walked; the start room is always listed."},
+                        "limit":{"type":"integer","description":"Maximum steps returned, the start room included (default: 50, clamped to 1-200)"}
                     },
                     "required":["start_room"]
                 }),
             },
             Self::FindTunnels => ToolDefinition {
                 name: self.as_str(),
-                description: "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Local palace only; not federated in v1.",
+                description: "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Each tunnel carries `origin` (`mined` when every drawer in the room was written by repository mining, otherwise `curated`). Ordered curated before mined, then by number of wings descending, drawer count descending, and room name. Local palace only; not federated in v1.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "wing_a":{"type":"string","description":"First wing (optional)"},
-                        "wing_b":{"type":"string","description":"Second wing (optional)"}
+                        "wing_b":{"type":"string","description":"Second wing (optional)"},
+                        "include_mined":{"type":"boolean","description":"Include mined directory-room tunnels, listed after curated ones (default: true)"}
                     }
                 }),
             },
             Self::GraphStats => ToolDefinition {
                 name: self.as_str(),
-                description: "Palace graph overview: total rooms, tunnel connections, edges between wings. Local palace only; not federated in v1.",
-                input_schema: json!({"type":"object","properties":{}}),
+                description: "Palace graph overview: total rooms, tunnel connections, edges between wings. `top_tunnels` lists up to 10 curated tunnels by default (most wings first); pass `include_mined: true` to rank mined directory-room tunnels too, after the curated ones. `mined_rooms` and `mined_tunnel_rooms` count the rooms whose drawers were all written by repository mining; `total_rooms`, `tunnel_rooms` and `total_edges` always count every room. Local palace only; not federated in v1.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "include_mined":{"type":"boolean","description":"Let mined directory-room tunnels appear in `top_tunnels`, after curated ones (default: false)"}
+                    }
+                }),
             },
             Self::Search => ToolDefinition {
                 name: self.as_str(),
@@ -1652,7 +1661,7 @@ where
                     }
                     ToolName::Traverse => runtime.tool_traverse(&arguments).await,
                     ToolName::FindTunnels => runtime.tool_find_tunnels(&arguments).await,
-                    ToolName::GraphStats => runtime.tool_graph_stats().await,
+                    ToolName::GraphStats => runtime.tool_graph_stats(&arguments).await,
                     ToolName::IdentityRead => runtime.tool_identity_read().await,
                     ToolName::IdentityUpdate => runtime.tool_identity_update(&arguments).await,
                     ToolName::LineageSet => runtime.tool_lineage_set(&arguments).await,
@@ -1950,6 +1959,8 @@ struct McpRuntime<P> {
     search: SearchRuntime<P>,
     federation: Option<FederationRouter>,
     metrics: PhaseMeter,
+    /// Palace graph snapshot reused while the drawer data version is unchanged (issue #132).
+    graph_cache: PalaceGraphCache,
 }
 
 impl<P> McpRuntime<P>
@@ -1993,6 +2004,7 @@ where
             outbox,
             federation,
             metrics: PhaseMeter::default(),
+            graph_cache: PalaceGraphCache::new(),
         };
         runtime.reconcile_staged_replication().await?;
         Ok(runtime)
@@ -4445,6 +4457,10 @@ where
     async fn tool_traverse(&mut self, arguments: &Value) -> ToolResult<Value> {
         let start_room = required_string(arguments, "start_room")?;
         let max_hops = optional_usize(arguments, "max_hops")?.unwrap_or(2);
+        let options = TraverseOptions {
+            include_mined: optional_bool(arguments, "include_mined")?.unwrap_or(true),
+            limit: clamp_traverse_limit(optional_usize(arguments, "limit")?),
+        };
         let snapshot = self.graph_snapshot().await?;
         if !snapshot.nodes.contains_key(&start_room) {
             return Ok(json!({
@@ -4452,7 +4468,7 @@ where
                 "suggestions": fuzzy_match_rooms(&start_room, &snapshot),
             }));
         }
-        Ok(json!(traverse_graph(&snapshot, &start_room, max_hops)))
+        Ok(json!(traverse_graph(&snapshot, &start_room, max_hops, options)))
     }
 
     async fn tool_find_tunnels(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -4462,13 +4478,16 @@ where
         let wing_b = optional_string(arguments, "wing_b")?
             .map(|value| parse_wing_id(&value).map(|wing| wing.as_str().to_owned()))
             .transpose()?;
+        let include_mined = optional_bool(arguments, "include_mined")?.unwrap_or(true);
         let snapshot = self.graph_snapshot().await?;
-        Ok(json!(find_tunnels(&snapshot, wing_a.as_deref(), wing_b.as_deref())))
+        Ok(json!(find_tunnels(&snapshot, wing_a.as_deref(), wing_b.as_deref(), include_mined)))
     }
 
-    async fn tool_graph_stats(&mut self) -> ToolResult<Value> {
+    async fn tool_graph_stats(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let include_mined = optional_bool(arguments, "include_mined")?.unwrap_or(false);
         let snapshot = self.graph_snapshot().await?;
-        Ok(serde_json::to_value(snapshot.stats).map_tool_internal()?)
+        Ok(serde_json::to_value(palace_graph_stats(&snapshot, include_mined))
+            .map_tool_internal()?)
     }
 
     async fn tool_kg_query(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -4910,8 +4929,25 @@ where
         self.storage.drawer_store().list_drawers(&DrawerFilter::default()).await.map_tool()
     }
 
-    async fn graph_snapshot(&self) -> ToolResult<PalaceGraphSnapshot> {
-        derive_palace_graph_from_store(self.storage.drawer_store()).await.map_tool_internal()
+    /// The palace graph for the drawer data as it is now (issue #132): reused from memory or
+    /// from the persisted document while the drawer data version is unchanged, otherwise
+    /// derived from projected drawer metadata and persisted. Failing to read or write the
+    /// persisted document is logged and never fails the call.
+    async fn graph_snapshot(&mut self) -> ToolResult<Arc<PalaceGraphSnapshot>> {
+        let lookup = self
+            .graph_cache
+            .snapshot(self.storage.drawer_store(), self.storage.operational_store())
+            .await
+            .map_tool_internal()?;
+        for warning in &lookup.warnings {
+            tracing::warn!(error = %warning, "palace graph snapshot persistence failed");
+        }
+        tracing::debug!(
+            source = ?lookup.source,
+            data_version = lookup.data_version.as_deref().unwrap_or("unknown"),
+            "palace graph snapshot"
+        );
+        Ok(lookup.snapshot)
     }
 
     /// Semantic matches at or above `threshold`, each classified against the
@@ -17322,4 +17358,7 @@ mod tests {
 
     /// Drawer correction tools and search (issue #156 PR 2): `src/tests/corrections.rs`.
     mod corrections;
+
+    /// Palace graph ranking and snapshot reuse (issue #132): `src/tests/graph.rs`.
+    mod graph;
 }
