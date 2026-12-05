@@ -1185,7 +1185,7 @@ mod tests {
 
         let held = remote.get_drawer(id).await.unwrap();
         assert_eq!((held["wing"].as_str(), held["room"].as_str()), (Some("wing_moved"), Some("archive")), "{held}");
-        // Delivered again (a lost acknowledgement), the move is a harmless `moved: false`.
+        // Delivered again (a lost acknowledgement), the hub replays its stored answer.
         deliver(&remote, &moved, LOCAL_PALACE).await.unwrap();
         handle.abort();
     }

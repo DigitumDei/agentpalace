@@ -928,9 +928,13 @@ async fn move_drawer_round_trip() {
     let drawer = client.get_drawer(&id).await.unwrap();
     assert_eq!((drawer["wing"].as_str(), drawer["room"].as_str()), (Some("wing_other"), Some("archive")));
 
-    // A replay is harmless; a refusal is data, not an error.
-    let replay = client.move_drawer(request).await.unwrap();
-    assert_eq!(replay["moved"], false, "{replay}");
+    // A replay with the same operation ID returns the original answer and moves nothing; the
+    // same move without one finds the drawer already in place. A refusal is data, not an error.
+    let replay = client.move_drawer(request.clone()).await.unwrap();
+    assert_eq!(replay, moved, "{replay}");
+    let unkeyed = agentpalace_federation::DrawerMoveRequest { operation_id: None, ..request };
+    let again = client.move_drawer(unkeyed).await.unwrap();
+    assert_eq!(again["moved"], false, "{again}");
     let refused = client
         .move_drawer(agentpalace_federation::DrawerMoveRequest {
             drawer_id: "drawer_absent".to_owned(),
