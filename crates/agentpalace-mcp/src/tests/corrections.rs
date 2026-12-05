@@ -641,7 +641,7 @@ async fn mined_foreign_missing_and_exact_copy_corrections_are_refused() {
 }
 
 #[tokio::test]
-async fn corrections_of_remote_routed_wings_are_refused_and_store_nothing() {
+async fn corrections_follow_the_wings_write_routing() {
     let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
     remotes.insert("hub".to_owned(), Arc::new(LibMockRemote::default()));
     let mut router = make_lib_router(remotes);
@@ -655,22 +655,32 @@ async fn corrections_of_remote_routed_wings_are_refused_and_store_nothing() {
         commit(&h, &authored(id, wing, "notes", &format!("Routed note: a drawer in {wing}."))).await;
     }
 
-    for (id, routing) in [("drawer_r", "(remote)"), ("drawer_b", "(write: both)")] {
-        let error = correct_error(
-            &h,
-            json!({"targets": [id], "kind": "corrected", "reason": "x", "content": "Routed note: fixed."}),
-        )
-        .await;
-        assert!(error.contains("not supported yet") && error.contains(routing), "{error}");
-        assert_eq!(get_drawer(&h, id).await["corrections"], json!([]));
-    }
-    // Nothing was filed for the refused replacements.
+    // A `remote`-routed wing sends the correction to its remote. This mock does not support
+    // corrections (the `RemoteApi` default reports `drawer_corrections_v1` missing), so it
+    // is refused and nothing is stored anywhere.
+    let error = correct_error(
+        &h,
+        json!({"targets": ["drawer_r"], "kind": "corrected", "reason": "x", "content": "Routed note: fixed."}),
+    )
+    .await;
+    assert!(error.contains("does not support drawer corrections") && error.contains("hub"), "{error}");
+    assert_eq!(get_drawer(&h, "drawer_r").await["corrections"], json!([]));
     let checked =
         call(&h, "agentpalace_check_duplicate", json!({"content": "Routed note: fixed."})).await;
     assert!(
         checked["matches"].as_array().unwrap().iter().all(|entry| entry["relation"] != "exact"),
         "{checked}"
     );
+
+    // A `write: both` wing files locally and queues the replication (the mock's capability is
+    // unknown, so the local write is not blocked).
+    let both = correct(
+        &h,
+        json!({"targets": ["drawer_b"], "kind": "corrected", "reason": "x", "content": "Routed note: fixed in both."}),
+    )
+    .await;
+    assert_eq!(both["replication"]["remote"], "hub", "{both}");
+    assert_eq!(get_drawer(&h, "drawer_b").await["corrections"][0]["correction_id"], both["correction_id"]);
 
     // A locally routed wing is corrected as usual.
     correct_ok(&h, json!({"targets": ["drawer_h"], "kind": "retracted", "reason": "x"})).await;
@@ -757,6 +767,7 @@ async fn a_resumed_attempt_is_not_refused_by_its_own_partial_replacement() {
                 credential: None,
             },
             operation_id: "op-resume".to_owned(),
+            correction_id: None,
         };
         let BeginCorrection::Fresh(_) = runtime.storage.begin_correction(&request).await.unwrap()
         else {

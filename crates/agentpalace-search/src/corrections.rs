@@ -39,7 +39,7 @@ use agentpalace_core::{
 };
 use agentpalace_storage::{
     CorrectionActor, CorrectionChain, CorrectionChainEnd, CorrectionKind, CorrectionRecord,
-    DrawerCorrectionStore, DrawerFilter, DrawerStore, StorageError,
+    CorrectionRejection, DrawerCorrectionStore, DrawerFilter, DrawerStore, StorageError,
 };
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -537,6 +537,341 @@ where
     Ok(markers)
 }
 
+// ─── Response JSON shared by the MCP tools and the HTTP server ────────────────────────────
+//
+// `agentpalace_correct_drawer` / `agentpalace_get_drawer` and `POST /v1/drawers/corrections` /
+// `GET /v1/drawers/{id}` answer with the same members, so both build them here.
+
+/// One correction or withdrawal row as `agentpalace_get_drawer` reports it. With `drawer`, the
+/// entry also says whether that drawer's stored body differs from the body the row pinned.
+pub fn correction_record_json(
+    record: &CorrectionRecord,
+    drawer: Option<(&DrawerId, &str)>,
+) -> Value {
+    let mut value = json!({
+        "correction_id": record.correction_id,
+        "action": record.action.as_str(),
+        "kind": record.kind.map(CorrectionKind::as_str),
+        "wing": record.wing.as_str(),
+        "room": record.room.as_str(),
+        "reason": record.reason,
+        "valid_to": record.valid_to.map(|date| date.to_string()),
+        "recorded_at": format_time(record.recorded_at),
+        "by": correction_actor_json(&record.actor),
+        "targets": record.targets.iter().map(|target| json!({
+            "drawer_id": target.target_id.as_str(),
+            "content_hash": target.content_hash,
+        })).collect::<Vec<_>>(),
+        "replacement_drawer_id": record.replacement_id.as_ref().map(DrawerId::as_str),
+    });
+    if record.withdraws_id.is_some() {
+        value["withdraws"] = json!(record.withdraws_id);
+    } else {
+        value["withdrawn"] = record
+            .withdrawal
+            .as_ref()
+            .map_or(Value::Null, |withdrawal| correction_record_json(withdrawal, None));
+    }
+    if let Some((drawer_id, stored_hash)) = drawer
+        && let Some(target) = record.targets.iter().find(|target| target.target_id == *drawer_id)
+    {
+        value["target_changed"] = json!(target.content_hash != stored_hash);
+    }
+    value
+}
+
+/// The result of a committed (or replayed) correction.
+pub fn correction_response_json(record: &CorrectionRecord, replayed: bool) -> Value {
+    let mut value = json!({
+        "success": true,
+        "action": "correct",
+        "correction_id": record.correction_id,
+        "kind": record.kind.map(CorrectionKind::as_str),
+        "wing": record.wing.as_str(),
+        "room": record.room.as_str(),
+        "targets": record.targets.iter().map(|target| target.target_id.as_str()).collect::<Vec<_>>(),
+        "replacement_drawer_id": record.replacement_id.as_ref().map(DrawerId::as_str),
+        "reason": record.reason,
+        "valid_to": record.valid_to.map(|date| date.to_string()),
+        "recorded_at": format_time(record.recorded_at),
+        "by": correction_actor_json(&record.actor),
+        "operation_id": record.operation_id,
+        "replayed": replayed,
+    });
+    if let Some(withdrawal) = &record.withdrawal {
+        value["withdrawn"] = json!({
+            "withdrawal_id": withdrawal.correction_id,
+            "reason": withdrawal.reason,
+            "recorded_at": format_time(withdrawal.recorded_at),
+            "by": correction_actor_json(&withdrawal.actor),
+        });
+        value["message"] = json!(
+            "this operation_id already filed this correction, and it has since been withdrawn; nothing was written. Pass a new operation_id to file it again."
+        );
+    }
+    value
+}
+
+/// The result of a committed (or replayed) withdrawal.
+pub fn withdrawal_response_json(record: &CorrectionRecord, replayed: bool) -> Value {
+    json!({
+        "success": true,
+        "action": "withdraw",
+        "withdrawal_id": record.correction_id,
+        "correction_id": record.withdraws_id,
+        "wing": record.wing.as_str(),
+        "room": record.room.as_str(),
+        "reason": record.reason,
+        "recorded_at": format_time(record.recorded_at),
+        "by": correction_actor_json(&record.actor),
+        "operation_id": record.operation_id,
+        "replayed": replayed,
+    })
+}
+
+/// Wording that differs between the palace answering a refusal: the local MCP tool (with or
+/// without federation) or the HTTP server.
+#[derive(Debug, Clone, Copy)]
+pub struct RejectionWording<'a> {
+    /// `message` of a `targets_missing` refusal.
+    pub targets_missing: &'a str,
+    /// `message` of a `correction_not_found` refusal.
+    pub correction_not_found: &'a str,
+}
+
+/// A storage refusal of a correction or withdrawal as response data: `success: false` with a
+/// `reason` and the members that explain it. Nothing was stored in any case.
+/// [`CorrectionRejection::InvalidInput`] is not data but a parameter error, returned as `Err`
+/// with its message.
+///
+/// `reason: "targets_missing"` is the "target missing" answer federation tells apart from
+/// every other refusal (see `docs/Federation.md`).
+pub fn correction_rejection_json(
+    rejection: CorrectionRejection,
+    wording: RejectionWording<'_>,
+) -> std::result::Result<Value, String> {
+    let mut value = match rejection {
+        CorrectionRejection::InvalidInput { message } => return Err(message),
+        CorrectionRejection::HeadMismatch { mismatches } => json!({
+            "reason": "head_mismatch",
+            "message": "expected_heads does not match the targets' current heads; nothing was stored. Pass, for each target that is already corrected, its actual head (`actual_head`), and no entry for a target that is not.",
+            "mismatches": mismatches.iter().map(|mismatch| json!({
+                "target_id": mismatch.target_id.as_str(),
+                "expected_head": mismatch.expected,
+                "actual_head": mismatch.actual,
+            })).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::Cycle { replacement_id, target_id } => json!({
+            "reason": "cycle",
+            "message": format!("the replacement `{replacement_id}` already leads back to target `{target_id}`; nothing was stored"),
+            "replacement_drawer_id": replacement_id.as_str(),
+            "target_id": target_id.as_str(),
+        }),
+        CorrectionRejection::TargetsMissing { target_ids } => json!({
+            "reason": "targets_missing",
+            "message": wording.targets_missing,
+            "target_ids": target_ids.iter().map(DrawerId::as_str).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::TargetNotCorrectable { targets } => json!({
+            "reason": "target_not_correctable",
+            "message": "only authored and diary drawers can be corrected; mined or imported drawers are fixed at their source. Nothing was stored.",
+            "targets": targets.iter().map(|target| json!({
+                "target_id": target.target_id.as_str(),
+                "ingest_mode": target.ingest_mode,
+            })).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::TargetInAnotherWing { targets } => json!({
+            "reason": "target_in_another_wing",
+            "message": "all targets of one correction must be in one wing; nothing was stored",
+            "targets": targets.iter().map(|target| json!({
+                "target_id": target.target_id.as_str(),
+                "wing": target.wing.as_str(),
+            })).collect::<Vec<_>>(),
+        }),
+        CorrectionRejection::ReplacementExists { drawer_id } => json!({
+            "reason": "replacement_exists",
+            "message": "the replacement ID is already in use; retry with a new operation_id",
+            "replacement_drawer_id": drawer_id.as_str(),
+        }),
+        CorrectionRejection::ReplacementIdTaken { drawer_id, content_hash } => json!({
+            "reason": "replacement_id_taken",
+            "message": "the replacement ID pinned by this operation holds another body; the correction stays pending and was not committed",
+            "replacement_drawer_id": drawer_id.as_str(),
+            "content_hash": content_hash,
+        }),
+        CorrectionRejection::OperationReused { operation_id, .. } => json!({
+            "reason": "operation_reused",
+            "message": "this operation_id was already used with a different request; nothing was stored",
+            "operation_id": operation_id,
+        }),
+        CorrectionRejection::CorrectionIdTaken { correction_id } => json!({
+            "reason": "correction_id_taken",
+            "message": "the supplied correction ID is already used by another request; nothing was stored",
+            "correction_id": correction_id,
+        }),
+        CorrectionRejection::CorrectionNotFound { correction_id } => json!({
+            "reason": "correction_not_found",
+            "message": wording.correction_not_found,
+            "correction_id": correction_id,
+        }),
+        CorrectionRejection::CorrectionInAnotherWing { correction_id, wing } => json!({
+            "reason": "correction_in_another_wing",
+            "message": "the correction is in another wing; nothing was stored",
+            "correction_id": correction_id,
+            "wing": wing.as_str(),
+        }),
+        CorrectionRejection::AlreadyWithdrawn { correction_id, withdrawal_id } => json!({
+            "reason": "already_withdrawn",
+            "message": "the correction was already withdrawn; nothing was stored",
+            "correction_id": correction_id,
+            "withdrawal_id": withdrawal_id,
+        }),
+    };
+    value["success"] = json!(false);
+    Ok(value)
+}
+
+/// The correction members of an exact-ID drawer read (`agentpalace_get_drawer`,
+/// `GET /v1/drawers/{id}`): `head_correction_id`, `target_changed`, `corrections` (every
+/// committed correction naming the drawer, each with its withdrawal), `introduced_by` (the
+/// correction whose replacement it is) and `chain` (links with `target_changed` or `missing`,
+/// and how the chain ends).
+pub async fn drawer_correction_members<C, S>(
+    record: &DrawerRecord,
+    corrections: &C,
+    store: &S,
+) -> Result<Map<String, Value>>
+where
+    C: DrawerCorrectionStore,
+    S: DrawerStore,
+{
+    drawer_correction_members_visible(record, corrections, store, None::<KeepEveryRecord>).await
+}
+
+/// The filter type of an unfiltered [`drawer_correction_members_visible`] call.
+type KeepEveryRecord = fn(&CorrectionRecord, &HashMap<DrawerId, DrawerRecord>) -> bool;
+
+/// Every drawer a correction record names: its targets, then its replacement.
+pub fn correction_named_drawers(record: &CorrectionRecord) -> impl Iterator<Item = &DrawerId> {
+    record.targets.iter().map(|target| &target.target_id).chain(record.replacement_id.as_ref())
+}
+
+/// [`drawer_correction_members`], keeping only the correction records `visible` accepts.
+/// `visible` gets each record and the stored drawers that the reported records name
+/// ([`correction_named_drawers`]); a named drawer that no longer exists is absent from the map.
+/// `None` keeps every record and reads nothing extra.
+///
+/// The HTTP server hides a record in a wing the token may not read (a correction's wing is
+/// where it was filed, which is not always the drawer's current wing: a drawer may move,
+/// issue #88, once its corrections are withdrawn, and its history keeps them) or naming a
+/// diary drawer. A hidden record is left out of `corrections` and `introduced_by`, and a
+/// chain with any hidden link is left out whole (with its head); what is left then reads as
+/// a drawer with less, or no, history.
+pub async fn drawer_correction_members_visible<C, S, F>(
+    record: &DrawerRecord,
+    corrections: &C,
+    store: &S,
+    visible: Option<F>,
+) -> Result<Map<String, Value>>
+where
+    C: DrawerCorrectionStore,
+    S: DrawerStore,
+    F: Fn(&CorrectionRecord, &HashMap<DrawerId, DrawerRecord>) -> bool,
+{
+    let drawer_id = &record.id;
+    let mut history = corrections.correction_history(drawer_id)?;
+    let mut chain =
+        corrections.correction_chains(std::slice::from_ref(drawer_id))?.remove(drawer_id);
+    if let Some(visible) = visible {
+        let reported = history
+            .corrections
+            .iter()
+            .chain(history.introduced_by.as_ref())
+            .chain(chain.iter().flat_map(|chain| chain.links.iter().map(|link| &link.correction)));
+        let named = reported
+            .flat_map(correction_named_drawers)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let named = load_drawers(store, named).await?;
+        history.corrections.retain(|correction| visible(correction, &named));
+        if history.introduced_by.as_ref().is_some_and(|correction| !visible(correction, &named)) {
+            history.introduced_by = None;
+        }
+        chain = chain
+            .filter(|chain| chain.links.iter().all(|link| visible(&link.correction, &named)));
+    }
+    // Stored bodies of the chain's later links, to say where a link no longer applies.
+    let later = chain
+        .as_ref()
+        .map(|chain| {
+            chain.links.iter().skip(1).map(|link| link.target_id.clone()).collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let stored: HashMap<DrawerId, String> = load_drawers(store, later)
+        .await?
+        .into_iter()
+        .map(|(id, drawer)| (id, drawer.content_hash))
+        .collect();
+    let head = chain.as_ref().and_then(|chain| chain.links.first());
+    let target_changed = head.is_some_and(|link| link.target_content_hash != record.content_hash);
+    let chain_json = chain.as_ref().map(|chain| {
+        let links = chain
+            .links
+            .iter()
+            .enumerate()
+            .map(|(index, link)| {
+                let stored_hash = if index == 0 {
+                    Some(record.content_hash.as_str())
+                } else {
+                    stored.get(&link.target_id).map(String::as_str)
+                };
+                let mut entry = json!({
+                    "drawer_id": link.target_id.as_str(),
+                    "correction_id": link.correction.correction_id,
+                    "kind": link.correction.kind.map(CorrectionKind::as_str),
+                });
+                match stored_hash {
+                    Some(hash) => entry["target_changed"] = json!(hash != link.target_content_hash),
+                    None => entry["missing"] = json!(true),
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
+        let end = match &chain.end {
+            CorrectionChainEnd::Current(id) => json!({"kind": "current", "drawer_id": id.as_str()}),
+            CorrectionChainEnd::Retracted => json!({"kind": "retracted"}),
+            CorrectionChainEnd::Truncated { next } => {
+                json!({"kind": "truncated", "drawer_id": next.as_str()})
+            }
+        };
+        json!({"links": links, "end": end})
+    });
+    let own = Some((drawer_id, record.content_hash.as_str()));
+    let mut members = Map::new();
+    members.insert(
+        "head_correction_id".to_owned(),
+        json!(head.map(|link| link.correction.correction_id.as_str())),
+    );
+    members.insert("target_changed".to_owned(), json!(target_changed));
+    members.insert(
+        "corrections".to_owned(),
+        Value::Array(
+            history.corrections.iter().map(|correction| correction_record_json(correction, own)).collect(),
+        ),
+    );
+    members.insert(
+        "introduced_by".to_owned(),
+        history
+            .introduced_by
+            .as_ref()
+            .map_or(Value::Null, |correction| correction_record_json(correction, None)),
+    );
+    members.insert("chain".to_owned(), chain_json.unwrap_or(Value::Null));
+    Ok(members)
+}
+
 fn format_time(value: Option<OffsetDateTime>) -> Option<String> {
     value.and_then(|value| value.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok())
 }
@@ -656,6 +991,7 @@ mod tests {
             valid_to: None,
             actor: actor(),
             operation_id: operation_id.to_owned(),
+            correction_id: None,
         };
         let BeginCorrection::Fresh(record) = engine.begin_correction(&request).await.unwrap()
         else {
@@ -925,6 +1261,7 @@ mod tests {
                 reason: "wrong".to_owned(),
                 actor: actor(),
                 operation_id: "w".to_owned(),
+                withdrawal_id: None,
             })
             .await
             .unwrap()

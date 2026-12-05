@@ -4,7 +4,11 @@ mod corrections;
 
 pub use corrections::{
     CORRECTION_FETCH_FACTOR, CorrectedResult, CorrectedSearch, CorrectionMarker, CorrectionNote,
-    ReplacedHit, RetractedHit, apply_corrections, correction_actor_json, correction_markers,
+    RejectionWording, ReplacedHit, RetractedHit, apply_corrections, correction_actor_json,
+    correction_markers, correction_record_json, correction_rejection_json,
+    correction_named_drawers, correction_response_json, drawer_correction_members,
+    drawer_correction_members_visible,
+    withdrawal_response_json,
 };
 
 use std::cmp::Ordering;
@@ -450,9 +454,27 @@ where
         S: DrawerStore,
         C: DrawerCorrectionStore,
     {
+        self.search_corrected_filtered(store, corrections, query, |_| true).await
+    }
+
+    /// [`Self::search_corrected`] over [`Self::search_filtered`]: `keep` drops candidates the
+    /// caller must not see before ranking (the HTTP server's diary and wing-scope filter), and
+    /// the correction step then runs on what remains.
+    pub async fn search_corrected_filtered<S, C, F>(
+        &mut self,
+        store: &S,
+        corrections: &C,
+        query: &SearchQuery,
+        keep: F,
+    ) -> Result<CorrectedSearch>
+    where
+        S: DrawerStore,
+        C: DrawerCorrectionStore,
+        F: Fn(&DrawerRecord) -> bool,
+    {
         let mut widened = query.clone();
         widened.limit = query.limit.saturating_mul(CORRECTION_FETCH_FACTOR);
-        let hits = self.search(store, &widened).await?;
+        let hits = self.search_filtered(store, &widened, keep).await?;
         apply_corrections(hits, corrections, store, query.limit).await
     }
 

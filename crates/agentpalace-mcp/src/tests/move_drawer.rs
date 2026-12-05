@@ -304,6 +304,7 @@ async fn drawers_held_by_corrections_are_refused_until_withdrawn() {
                 credential: None,
             },
             operation_id: "op-pending-move".to_owned(),
+            correction_id: None,
         };
         match runtime.storage.begin_correction(&request).await.unwrap() {
             BeginCorrection::Fresh(record) => record.correction_id,

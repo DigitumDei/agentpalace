@@ -58,7 +58,8 @@ use agentpalace_federation::{
     ChangesResponse, CheckDuplicateRequest, CheckDuplicateResponse, CoordinationArtifactDto,
     CoordinationEventDto, CoordinationEventsQuery, CoordinationEventsResponse,
     CoordinationMessageDto, CoordinationTaskDto, CoordinationTaskResultDto, CoordinationTaskState,
-    DeleteDrawerQuery, DrawerSearchRequest, DrawerSearchResponse, ErrorBody,
+    DeleteDrawerQuery, DrawerCorrectionRequest, DrawerSearchRequest, DrawerSearchResponse,
+    ErrorBody,
     FEDERATION_API_VERSION, InboxPageResponse, InboxQuery, InfoResponse, IngestBatchRequest,
     IngestBatchResponse, IngestFileResult, KgAddFactRequest, KgInvalidateRequest, KgQueryRequest,
     ListDrawersQuery, ListDrawersResponse, MaintenanceAbortReason as FedMaintenanceAbortReason,
@@ -80,6 +81,14 @@ use agentpalace_storage::{
     ReceiptState, RevisionedWrite, StorageEngine, Task as CoordinationTask,
     TaskResult as CoordinationTaskResult, TaskState, UNSCOPED_WING,
 };
+use agentpalace_storage::{
+    BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionKind, CorrectionRejection,
+    CorrectionState, DERIVED_OPERATION_ID_PREFIX, DrawerCorrectionStore, MAX_CORRECTION_TARGETS,
+    NewCorrection, NewWithdrawal, ProposedReplacement, WithdrawCorrection,
+    correction_idempotency_scope, derived_correction_operation_id,
+    derived_withdrawal_operation_id, is_valid_correction_id,
+};
+use std::collections::{BTreeMap, HashMap};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -1315,19 +1324,32 @@ where
 
     let protected = Router::new()
         .route("/v1/info", get(route_info::<P>))
+        // `/v1/drawers/{search,check_duplicate,corrections}` are static siblings of
+        // `/v1/drawers/{id}`, so a drawer whose ID is one of those names would be shadowed.
+        // GET and DELETE on them reach the ordinary drawer handlers with that ID.
         .route(
             "/v1/drawers/search",
-            post(route_drawers_search::<P>).layer(middleware::from_fn(require_read)),
+            post(route_drawers_search::<P>)
+                .layer(middleware::from_fn(require_read))
+                .merge(shadowed_drawer_id_routes::<P>()),
         )
         .route(
             "/v1/drawers/check_duplicate",
-            post(route_drawers_check_duplicate::<P>).layer(middleware::from_fn(require_read)),
+            post(route_drawers_check_duplicate::<P>)
+                .layer(middleware::from_fn(require_read))
+                .merge(shadowed_drawer_id_routes::<P>()),
         )
         .route(
             "/v1/drawers",
             post(route_drawers_add::<P>).layer(middleware::from_fn(require_write)),
         )
         .route("/v1/drawers", get(route_drawers_list::<P>).layer(middleware::from_fn(require_read)))
+        .route(
+            "/v1/drawers/corrections",
+            post(route_drawers_corrections::<P>)
+                .layer(middleware::from_fn(require_write))
+                .merge(shadowed_drawer_id_routes::<P>()),
+        )
         .route(
             "/v1/drawers/{id}",
             get(route_drawers_get::<P>).layer(middleware::from_fn(require_read)),
@@ -1639,6 +1661,7 @@ where
             agentpalace_federation::DUPLICATE_SERIES_CAPABILITY.to_owned(),
             agentpalace_federation::PROVENANCE_V1_CAPABILITY.to_owned(),
             agentpalace_federation::CHANGES_COMMIT_ORDER_CAPABILITY.to_owned(),
+            agentpalace_federation::DRAWER_CORRECTIONS_V1_CAPABILITY.to_owned(),
         ],
         maintenance_enabled: state.config.maintenance.enabled,
         maintenance_background_enabled: state.config.maintenance.background_enabled,
@@ -1697,60 +1720,118 @@ where
     // runtime, before ranking: they neither take result slots (the runtime
     // widens its candidate window instead) nor set a freshness reference time,
     // so what another scope filed cannot change the order this caller sees.
-    let results = {
+    //
+    // Committed drawer corrections (issue #156) are then applied to the ranked hits, exactly
+    // as the local `agentpalace_search` does: a corrected hit is shown as its current account
+    // with a `replaces` entry, a retracted hit moves to the response-level `retracted` list.
+    // The correction step reads `2 × limit` hits so a page of collapsed duplicates still fills.
+    let keep = |record: &DrawerRecord| {
+        !is_diary_wing_or_room(record.wing.as_str(), record.room.as_str())
+            && visibility.as_ref().is_none_or(|v| v.contains(record.wing.as_str()))
+    };
+    let page = {
         let mut search = state.search.lock().await;
         search
-            .search_filtered(
+            .search_corrected_filtered(
                 state.storage.drawer_store(),
+                state.storage.operational_store(),
                 &SearchQuery {
                     text: body.query,
-                    wing,
+                    wing: wing.clone(),
                     room,
                     limit,
                     profile: state.config.embedding_profile,
                     view,
                     freshness,
                 },
-                |record| {
-                    !is_diary_wing_or_room(record.wing.as_str(), record.room.as_str())
-                        && visibility.as_ref().is_none_or(|v| v.contains(record.wing.as_str()))
-                },
+                keep,
             )
             .await?
     };
+    // A correction filed in this palace's own local path may name a diary entry together
+    // with ordinary drawers (targets share a wing, not a room), so a chain can pass through a
+    // diary replacement. The pointers into a chain that a hit returned as itself carries
+    // (`correction.current_drawer_id`, a retraction's `chain_end_id`) are left out when they
+    // name a drawer this token may not be served.
+    let mut page = page;
+    let pointers = page
+        .results
+        .iter()
+        .filter_map(|corrected| corrected.correction.as_ref()?.current_drawer_id.clone())
+        .chain(page.retracted.iter().filter_map(|hit| hit.chain_end_id.clone()))
+        .collect::<Vec<_>>();
+    let unservable = unservable_drawer_ids(&state, &auth.0, pointers).await?;
+    for corrected in &mut page.results {
+        if let Some(marker) = &mut corrected.correction
+            && marker.current_drawer_id.as_ref().is_some_and(|id| unservable.contains(id))
+        {
+            marker.current_drawer_id = None;
+        }
+    }
+    for hit in &mut page.retracted {
+        if hit.chain_end_id.as_ref().is_some_and(|id| unservable.contains(id)) {
+            hit.chain_end_id = None;
+        }
+    }
 
-    let results: Vec<RemoteDrawerResult> = results
+    // A correction and its replacement share one wing, and the hits were filtered above, so a
+    // swap cannot reach a drawer this token may not read. Check the shown drawer anyway: the
+    // invariant is storage's, and a result is the one place a leak would surface.
+    let shown_visible = |result: &agentpalace_core::SearchResult| {
+        !is_diary_wing_or_room(result.wing.as_str(), result.room.as_str())
+            && wing.as_ref().is_none_or(|w| w.as_str() == result.wing.as_str())
+            && auth.0.allows_wing(Operation::Read, result.wing.as_str())
+    };
+    let retracted = page
+        .retracted
+        .iter()
+        .filter(|hit| auth.0.allows_wing(Operation::Read, hit.wing.as_str()))
+        .map(agentpalace_search::RetractedHit::to_json)
+        .collect::<Vec<_>>();
+    let results: Vec<RemoteDrawerResult> = page
+        .results
         .into_iter()
+        .filter(|corrected| shown_visible(&corrected.result))
         .take(limit)
         .enumerate()
-        .map(|(index, result)| RemoteDrawerResult {
-            drawer_id: result
-                .drawer_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned())
-                .unwrap_or_default(),
-            wing: result.wing.as_str().to_owned(),
-            room: result.room.as_str().to_owned(),
-            rank: index + 1,
-            score: result.score,
-            content: result.content,
-            source_file: Some(result.source_file).filter(|s| !s.is_empty()),
-            content_hash: result.content_hash,
-            filed_at: result
-                .filed_at
-                .and_then(|value| value.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()),
-            added_by: None,
-            provenance: result.provenance.map(|mut provenance| {
-                provenance.apply_local_palace_id(state.storage.palace_id());
-                provenance.to_value()
-            }),
-            stale: result.stale,
-            date: result.date.map(|value| value.to_string()),
-            ingest_mode: result.ingest_mode,
+        .map(|(index, corrected)| {
+            let mut members = json!({});
+            corrected.annotate_json(&mut members);
+            let result = corrected.result;
+            RemoteDrawerResult {
+                drawer_id: result
+                    .drawer_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned())
+                    .unwrap_or_default(),
+                wing: result.wing.as_str().to_owned(),
+                room: result.room.as_str().to_owned(),
+                rank: index + 1,
+                score: result.score,
+                content: result.content,
+                source_file: Some(result.source_file).filter(|s| !s.is_empty()),
+                content_hash: result.content_hash,
+                filed_at: result
+                    .filed_at
+                    .and_then(|value| value.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()),
+                added_by: None,
+                provenance: result.provenance.map(|mut provenance| {
+                    provenance.apply_local_palace_id(state.storage.palace_id());
+                    provenance.to_value()
+                }),
+                stale: result.stale,
+                date: result.date.map(|value| value.to_string()),
+                ingest_mode: result.ingest_mode,
+                replaces: members["replaces"].as_array().cloned().unwrap_or_default(),
+                similarity_source: members["similarity_source"].as_str().map(str::to_owned),
+                correction: members.get("correction").cloned(),
+                replacement_missing: members["replacement_missing"].as_bool().unwrap_or(false),
+                correction_id: members["correction_id"].as_str().map(str::to_owned),
+            }
         })
         .collect();
 
-    Ok(Json(DrawerSearchResponse { results }))
+    Ok(Json(DrawerSearchResponse { results, retracted }))
 }
 
 // ─── Drawers: add ────────────────────────────────────────────────────────────
@@ -1963,9 +2044,9 @@ where
     )
     .await?;
     if !duplicates.is_empty() {
-        return Err(ServerError::Duplicate(
-            serde_json::to_value(&duplicates).unwrap_or(Value::Array(vec![])),
-        ));
+        let mut duplicates = duplicates;
+        annotate_duplicate_corrections(&state, &auth.0, &mut duplicates).await?;
+        return Err(ServerError::Duplicate(Value::Array(duplicates)));
     }
     let now = OffsetDateTime::now_utc();
     // When an operation_id is present the identity was pinned by the receipt's `target_id` on the
@@ -2063,7 +2144,7 @@ where
     // No wing or source here, so only the content-based classifier rules apply.
     let matches = find_duplicates(&state, &body.content, threshold, None, None).await?;
     // Filter diary matches and matches outside the token's visible wings.
-    let matches: Vec<Value> = matches
+    let mut matches: Vec<Value> = matches
         .into_iter()
         .filter(|m| {
             let wing = m.get("wing").and_then(Value::as_str).unwrap_or("");
@@ -2071,12 +2152,54 @@ where
             !is_diary_wing_or_room(wing, room) && visibility.contains(wing)
         })
         .collect();
+    annotate_duplicate_corrections(&state, &auth.0, &mut matches).await?;
     // A series update is not a duplicate.
     let is_duplicate = matches.iter().any(|m| duplicate_relation_blocks(m, false));
     Ok(Json(CheckDuplicateResponse { is_duplicate, matches: Value::Array(matches) }))
 }
 
 // ─── Drawers: get by id ───────────────────────────────────────────────────────
+
+/// GET and DELETE for a static `/v1/drawers/<name>` route, answering for the drawer whose ID
+/// is `<name>` exactly as `/v1/drawers/{id}` does, with the same operation layers.
+fn shadowed_drawer_id_routes<P>() -> axum::routing::MethodRouter<Arc<ServerState<P>>>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    get(route_shadowed_drawer_get::<P>)
+        .layer(middleware::from_fn(require_read))
+        .merge(delete(route_shadowed_drawer_delete::<P>).layer(middleware::from_fn(require_delete)))
+}
+
+/// The drawer ID a static `/v1/drawers/<name>` route stands for: its last path segment.
+fn shadowed_drawer_id(uri: &axum::http::Uri) -> String {
+    uri.path().rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+async fn route_shadowed_drawer_get<P>(
+    state: State<Arc<ServerState<P>>>,
+    auth: axum::extract::Extension<AuthIdentity>,
+    uri: axum::http::Uri,
+) -> Result<axum::response::Response, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    route_drawers_get(state, auth, Path(shadowed_drawer_id(&uri))).await.map(IntoResponse::into_response)
+}
+
+async fn route_shadowed_drawer_delete<P>(
+    state: State<Arc<ServerState<P>>>,
+    auth: axum::extract::Extension<AuthIdentity>,
+    uri: axum::http::Uri,
+    query: Query<DeleteDrawerQuery>,
+) -> Result<axum::response::Response, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    route_drawers_delete(state, auth, Path(shadowed_drawer_id(&uri)), query)
+        .await
+        .map(IntoResponse::into_response)
+}
 
 async fn route_drawers_get<P>(
     State(state): State<Arc<ServerState<P>>>,
@@ -2110,7 +2233,512 @@ where
     let stale_flags = resolve_records(std::slice::from_mut(&mut drawer));
     let stale = stale_flags.first().copied().unwrap_or(false);
 
-    Ok(Json(drawer_record_to_json_with_stale(&drawer, stale)))
+    let mut response = drawer_record_to_json_with_stale(&drawer, stale);
+    // The correction members of `agentpalace_get_drawer` (issue #156), added only when the
+    // drawer has a correction history, is a replacement, or heads a chain, so an uncorrected
+    // drawer reads exactly as it did before. A correction lives in the wing it was filed in,
+    // which is not always the drawer's current wing: a drawer can move (issue #88) once its
+    // corrections are withdrawn, and its history keeps them. So each correction record is
+    // shown only if this caller may read that record's own wing. A record filed in this
+    // palace's own local path may also name a diary entry (targets share a wing, not a room),
+    // and diary drawers are never served: a record naming one, or naming a drawer that no
+    // longer exists (whose room cannot be checked), is hidden whole rather than shown with a
+    // target list that would misstate it. With none left the drawer reads as one with no
+    // history.
+    let members = agentpalace_search::drawer_correction_members_visible(
+        &drawer,
+        state.storage.operational_store(),
+        state.storage.drawer_store(),
+        Some(|record: &agentpalace_storage::CorrectionRecord, named: &HashMap<DrawerId, DrawerRecord>| {
+            auth.0.allows_wing(Operation::Read, record.wing.as_str())
+                && agentpalace_search::correction_named_drawers(record).all(|id| {
+                    named.get(id).is_some_and(|drawer| {
+                        !is_diary_wing_or_room(drawer.wing.as_str(), drawer.room.as_str())
+                    })
+                })
+        }),
+    )
+    .await?;
+    let has_history = members.get("corrections").and_then(Value::as_array).is_some_and(|c| !c.is_empty())
+        || members.get("introduced_by").is_some_and(|v| !v.is_null())
+        || members.get("chain").is_some_and(|v| !v.is_null());
+    if has_history && let Value::Object(object) = &mut response {
+        object.extend(members);
+    }
+    Ok(Json(response))
+}
+
+// ─── Drawers: corrections ─────────────────────────────────────────────────────
+
+/// Refusal wording of `POST /v1/drawers/corrections`. A target the token may not write (or a
+/// diary drawer) is reported exactly like a target this palace does not hold.
+const SERVER_REJECTION_WORDING: agentpalace_search::RejectionWording<'static> =
+    agentpalace_search::RejectionWording {
+        targets_missing: "these targets are not in this palace; nothing was stored",
+        correction_not_found: "no correction with this ID is in this palace; nothing was stored",
+    };
+
+/// The IDs among `ids` that must not be named to `auth`: diary drawers, drawers in a wing it
+/// may not read, and IDs that name no stored drawer (whose place cannot be checked).
+async fn unservable_drawer_ids<P>(
+    state: &ServerState<P>,
+    auth: &AuthIdentity,
+    ids: Vec<DrawerId>,
+) -> Result<std::collections::HashSet<DrawerId>, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    if ids.is_empty() {
+        // An empty ID filter means "no filter" to storage.
+        return Ok(std::collections::HashSet::new());
+    }
+    let servable = state
+        .storage
+        .drawer_store()
+        .list_drawers(&DrawerFilter { ids: ids.clone(), include_all_views: true, ..DrawerFilter::default() })
+        .await?
+        .into_iter()
+        .filter(|drawer| {
+            !is_diary_wing_or_room(drawer.wing.as_str(), drawer.room.as_str())
+                && auth.allows_wing(Operation::Read, drawer.wing.as_str())
+        })
+        .map(|drawer| drawer.id)
+        .collect::<std::collections::HashSet<_>>();
+    Ok(ids.into_iter().filter(|id| !servable.contains(id)).collect())
+}
+
+/// Attach a `correction` member to every duplicate match on a drawer that has a head (issue
+/// #156). The match stays a match. Callers filter matches to visible wings first; a marker's
+/// `current_drawer_id` is left out when it names a drawer `auth` may not be served.
+async fn annotate_duplicate_corrections<P>(
+    state: &ServerState<P>,
+    auth: &AuthIdentity,
+    matches: &mut [Value],
+) -> Result<(), ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    let drawers = matches
+        .iter()
+        .filter_map(|entry| {
+            let id = DrawerId::new(entry.get("id")?.as_str()?).ok()?;
+            Some((id, entry.get("content_hash")?.as_str()?.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    let mut markers = agentpalace_search::correction_markers(
+        &drawers,
+        state.storage.operational_store(),
+        state.storage.drawer_store(),
+    )
+    .await?;
+    // As on search: a chain can pass through a diary replacement, which is never named.
+    let pointers =
+        markers.values().filter_map(|marker| marker.current_drawer_id.clone()).collect::<Vec<_>>();
+    let unservable = unservable_drawer_ids(state, auth, pointers).await?;
+    for marker in markers.values_mut() {
+        if marker.current_drawer_id.as_ref().is_some_and(|id| unservable.contains(id)) {
+            marker.current_drawer_id = None;
+        }
+    }
+    for entry in matches.iter_mut() {
+        let marker = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| DrawerId::new(id).ok())
+            .and_then(|id| markers.get(&id));
+        if let Some(marker) = marker {
+            entry["correction"] = marker.to_json();
+        }
+    }
+    Ok(())
+}
+
+/// The actor of a correction filed through the server: the authenticated owner, the token
+/// name as the authenticated credential, and the caller-asserted agent when it differs from
+/// the token name (the rule `added_by` provenance follows).
+fn server_correction_actor(auth: &AuthIdentity, claimed_agent: Option<&str>) -> CorrectionActor {
+    CorrectionActor {
+        owner: auth.owner_identity(),
+        agent: claimed_agent
+            .filter(|claimed| *claimed != auth.name())
+            .and_then(|claimed| AgentAttribution::caller_asserted(claimed).ok()),
+        credential: AgentName::new(auth.name()).ok(),
+    }
+}
+
+fn correction_rejection_value(rejection: CorrectionRejection) -> Result<Value, ServerError> {
+    agentpalace_search::correction_rejection_json(rejection, SERVER_REJECTION_WORDING)
+        .map_err(ServerError::InvalidParams)
+}
+
+/// True when this token may correct a drawer in `wing`/`room`: it may write the wing, and
+/// the drawer is not a diary drawer (diary content is never federated).
+fn may_correct_in(auth: &AuthIdentity, wing: &str, room: &str) -> bool {
+    !is_diary_wing_or_room(wing, room) && auth.allows_wing(Operation::Write, wing)
+}
+
+/// `POST /v1/drawers/corrections` (issue #156): file a correction of drawers in one wing, or
+/// withdraw one. The same rules, refusals and response members as the local
+/// `agentpalace_correct_drawer` tool; a refusal is `200` with `success: false` and a `reason`.
+/// Authorization is "may write the targets' wing": a target in a wing the token cannot write
+/// (or a diary drawer) is reported as missing, and a correction there as not found.
+async fn route_drawers_corrections<P>(
+    State(state): State<Arc<ServerState<P>>>,
+    auth: axum::extract::Extension<AuthIdentity>,
+    Json(body): Json<DrawerCorrectionRequest>,
+) -> Result<Json<Value>, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    if body
+        .operation_id
+        .as_deref()
+        .is_some_and(|operation_id| operation_id.starts_with(DERIVED_OPERATION_ID_PREFIX))
+    {
+        return Err(ServerError::InvalidParams(format!(
+            "operation_id must not start with `{DERIVED_OPERATION_ID_PREFIX}`; that prefix is reserved for derived IDs"
+        )));
+    }
+    if body.record_id.as_deref().is_some_and(|id| !is_valid_correction_id(id)) {
+        return Err(ServerError::InvalidParams(
+            "record_id must be `corr_` followed by 32 lowercase hexadecimal digits".to_owned(),
+        ));
+    }
+    let wing = body.wing.as_deref().map(WingId::new).transpose()?;
+    if let Some(wing) = &wing {
+        if wing.as_str() == SHARED_AGENT_DIARY_WING {
+            return Err(ServerError::DiaryNotFederated);
+        }
+        if !auth.0.allows_wing(Operation::Write, wing.as_str()) {
+            return Err(ServerError::Forbidden);
+        }
+    }
+    let actor = server_correction_actor(&auth.0, body.added_by.as_deref());
+    match body.action.as_deref().unwrap_or("correct") {
+        "correct" => server_correct_drawers(&state, &auth.0, body, wing, actor).await.map(Json),
+        "withdraw" => server_withdraw_correction(&state, &auth.0, body, wing, actor).await.map(Json),
+        other => Err(ServerError::InvalidParams(format!(
+            "action must be `correct` or `withdraw`, not `{other}`"
+        ))),
+    }
+}
+
+async fn server_correct_drawers<P>(
+    state: &ServerState<P>,
+    auth: &AuthIdentity,
+    body: DrawerCorrectionRequest,
+    wing: Option<WingId>,
+    actor: CorrectionActor,
+) -> Result<Value, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    if body.correction_id.is_some() {
+        return Err(ServerError::InvalidParams(
+            "`correction_id` applies to action `withdraw` only".to_owned(),
+        ));
+    }
+    let kind_name = body
+        .kind
+        .as_deref()
+        .ok_or_else(|| ServerError::InvalidParams("`kind` is required".to_owned()))?;
+    let kind = CorrectionKind::parse(kind_name).ok_or_else(|| {
+        ServerError::InvalidParams(format!(
+            "kind must be one of superseded, corrected, retracted; got `{kind_name}`"
+        ))
+    })?;
+    if body.targets.is_empty() || body.targets.len() > MAX_CORRECTION_TARGETS {
+        return Err(ServerError::InvalidParams(format!(
+            "a correction names 1 to {MAX_CORRECTION_TARGETS} targets, not {}",
+            body.targets.len()
+        )));
+    }
+    let targets = body.targets.iter().map(DrawerId::new).collect::<Result<Vec<_>, _>>()?;
+    match (kind, &body.content) {
+        (CorrectionKind::Retracted, Some(_)) => {
+            return Err(ServerError::InvalidParams(
+                "a retraction takes no `content`: it withdraws its targets with no replacement"
+                    .to_owned(),
+            ));
+        }
+        (CorrectionKind::Superseded | CorrectionKind::Corrected, None) => {
+            return Err(ServerError::InvalidParams(format!(
+                "kind `{}` requires `content`, the current account",
+                kind.as_str()
+            )));
+        }
+        (_, Some(content)) if content.trim().is_empty() => {
+            return Err(ServerError::InvalidParams("`content` cannot be blank".to_owned()));
+        }
+        (_, Some(content)) if content.len() > MAX_DRAWER_CONTENT_BYTES => {
+            return Err(ServerError::InvalidParams(format!(
+                "content must be at most {MAX_DRAWER_CONTENT_BYTES} bytes"
+            )));
+        }
+        _ => {}
+    }
+    if body.replacement_drawer_id.is_some() && body.content.is_none() {
+        return Err(ServerError::InvalidParams(
+            "`replacement_drawer_id` applies only to a correction with `content`".to_owned(),
+        ));
+    }
+    let valid_to = body.valid_to.as_deref().map(parse_date).transpose()?;
+    let expected_heads = body
+        .expected_heads
+        .iter()
+        .map(|(target, head)| Ok((DrawerId::new(target)?, head.clone())))
+        .collect::<Result<BTreeMap<_, _>, ServerError>>()?;
+
+    // Load the targets, then hide every one this token may not correct: it is reported as
+    // missing, exactly as an absent drawer is, so the answer says nothing about other wings.
+    let found = state
+        .storage
+        .drawer_store()
+        .list_drawers(&DrawerFilter {
+            ids: targets.clone(),
+            include_all_views: true,
+            ..DrawerFilter::default()
+        })
+        .await?;
+    let by_id = found
+        .iter()
+        .filter(|drawer| may_correct_in(auth, drawer.wing.as_str(), drawer.room.as_str()))
+        .map(|drawer| (drawer.id.clone(), drawer))
+        .collect::<HashMap<_, _>>();
+    let missing = targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect::<Vec<_>>();
+    let (target_wing, room) = match targets.first().and_then(|id| by_id.get(id)) {
+        Some(first) if missing.is_empty() => (first.wing.clone(), first.room.clone()),
+        _ => {
+            // As the local tool does: a retry under an explicit operation_id that already filed
+            // a correction (a target was deleted since) takes the wing and room from that
+            // record, so begin_correction replays it or reports the key reused. The record is
+            // this actor's own, and only a wing the token may still write is used.
+            let earlier = match &body.operation_id {
+                Some(operation_id) => state
+                    .storage
+                    .correction_by_operation(&actor, operation_id)?
+                    .filter(|record| may_correct_in(auth, record.wing.as_str(), record.room.as_str())),
+                None => None,
+            };
+            match earlier {
+                Some(record) => (record.wing, record.room),
+                None => {
+                    return correction_rejection_value(CorrectionRejection::TargetsMissing {
+                        target_ids: missing,
+                    });
+                }
+            }
+        }
+    };
+    let wing = wing.unwrap_or(target_wing);
+
+    let now = OffsetDateTime::now_utc();
+    let replacement = match &body.content {
+        Some(content) => Some(ProposedReplacement {
+            drawer_id: match &body.replacement_drawer_id {
+                Some(id) => DrawerId::new(id)?,
+                None => generated_drawer_id("drawer", wing.as_str(), room.as_str(), content, now)?,
+            },
+            room: room.clone(),
+            content_hash: hash_text(content),
+        }),
+        None => None,
+    };
+    let mut request = NewCorrection {
+        kind,
+        wing: wing.clone(),
+        targets,
+        expected_heads,
+        replacement,
+        reason: body.reason.clone(),
+        valid_to,
+        actor: actor.clone(),
+        operation_id: String::new(),
+        correction_id: body.record_id.clone(),
+    };
+    request.operation_id = match &body.operation_id {
+        Some(operation_id) => operation_id.clone(),
+        None => derived_correction_operation_id(&request)?,
+    };
+
+    let earlier = state.storage.correction_by_operation(&actor, &request.operation_id)?;
+    // A replicated retry names the replacement ID both palaces share. If this operation
+    // already pinned a different one, the retry is not the same request.
+    if let (Some(earlier), Some(supplied)) = (&earlier, &body.replacement_drawer_id)
+        && earlier.replacement_id.as_ref().is_some_and(|pinned| pinned.as_str() != supplied)
+    {
+        return correction_rejection_value(CorrectionRejection::OperationReused {
+            idempotency_scope: correction_idempotency_scope(&actor),
+            operation_id: request.operation_id.clone(),
+        });
+    }
+
+    // Refuse an exact copy of any drawer this token can read, except this operation's own
+    // replacement left by an earlier, uncommitted attempt. A committed retry replays.
+    if let Some(content) = &body.content
+        && earlier.as_ref().is_none_or(|record| record.state == CorrectionState::Pending)
+    {
+        let own = earlier.as_ref().and_then(|record| record.replacement_id.clone());
+        let visibility = auth.visible_wings(Operation::Read);
+        let mut exact = find_duplicates(state, content, DEFAULT_DUPLICATE_THRESHOLD, Some(wing.as_str()), None)
+            .await?
+            .into_iter()
+            .filter(|entry| entry["relation"] == "exact")
+            .filter(|entry| own.as_ref().is_none_or(|own| entry["id"].as_str() != Some(own.as_str())))
+            .filter(|entry| {
+                let dup_wing = entry["wing"].as_str().unwrap_or("");
+                let dup_room = entry["room"].as_str().unwrap_or("");
+                !is_diary_wing_or_room(dup_wing, dup_room) && visibility.contains(dup_wing)
+            })
+            .collect::<Vec<_>>();
+        if !exact.is_empty() {
+            annotate_duplicate_corrections(state, auth, &mut exact).await?;
+            return Ok(json!({
+                "success": false,
+                "reason": "duplicate",
+                "message": "the replacement content is an exact copy of an existing drawer; nothing was stored",
+                "matches": exact,
+            }));
+        }
+    }
+
+    let record = match state.storage.begin_correction(&request).await? {
+        // With a hidden or absent target only an earlier record of this operation can answer;
+        // any refusal that would describe the targets is reported as the targets missing.
+        BeginCorrection::Rejected(
+            CorrectionRejection::TargetsMissing { .. }
+            | CorrectionRejection::TargetInAnotherWing { .. }
+            | CorrectionRejection::TargetNotCorrectable { .. },
+        ) if !missing.is_empty() => {
+            return correction_rejection_value(CorrectionRejection::TargetsMissing {
+                target_ids: missing,
+            });
+        }
+        BeginCorrection::Rejected(rejection) => return correction_rejection_value(rejection),
+        BeginCorrection::Replay(record) => {
+            // The earlier record is this actor's own, but it lives in the wing it was filed
+            // in, which its targets may since have left (issue #88). It is only described to
+            // a token that may still write that wing, the access filing it needed.
+            if !auth.allows_wing(Operation::Write, record.wing.as_str()) {
+                return correction_rejection_value(CorrectionRejection::OperationReused {
+                    idempotency_scope: correction_idempotency_scope(&actor),
+                    operation_id: request.operation_id.clone(),
+                });
+            }
+            return Ok(agentpalace_search::correction_response_json(&record, true));
+        }
+        BeginCorrection::Fresh(record) | BeginCorrection::Resume(record) => record,
+    };
+    let replacement = match (&record.replacement_id, body.content) {
+        (Some(drawer_id), Some(content)) => {
+            // Filed exactly as `POST /v1/drawers` files a drawer, under the pinned ID.
+            let effective_added_by = match body.added_by.as_deref() {
+                Some(claimed) if claimed != auth.name() => format!("{}:{claimed}", auth.name()),
+                _ => auth.name().to_owned(),
+            };
+            let mut drawer = build_drawer_record(
+                state,
+                drawer_id.clone(),
+                record.wing.clone(),
+                record.room.clone(),
+                String::new(),
+                effective_added_by,
+                "federation_write".to_owned(),
+                content,
+                now,
+            )
+            .await?;
+            drawer.provenance = Some(drawer_provenance(
+                state.storage.palace_id(),
+                auth,
+                body.added_by.as_deref(),
+                None,
+                &[],
+            )?);
+            Some(IngestCommitRequest {
+                ingest_kind: "federation_write".to_owned(),
+                source_key: format!("federation:{}", drawer_id.as_str()),
+                source_file: String::new(),
+                content_hash: drawer.content_hash.clone(),
+                drawers: vec![drawer],
+                duplicate_strategy: DuplicateStrategy::Error,
+            })
+        }
+        _ => None,
+    };
+    match state.storage.complete_correction(&record.correction_id, replacement).await? {
+        CompleteCorrection::Committed(record) => {
+            Ok(agentpalace_search::correction_response_json(&record, false))
+        }
+        CompleteCorrection::Rejected(rejection) => correction_rejection_value(rejection),
+    }
+}
+
+async fn server_withdraw_correction<P>(
+    state: &ServerState<P>,
+    auth: &AuthIdentity,
+    body: DrawerCorrectionRequest,
+    wing: Option<WingId>,
+    actor: CorrectionActor,
+) -> Result<Value, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    let misplaced = [
+        ("targets", !body.targets.is_empty()),
+        ("kind", body.kind.is_some()),
+        ("content", body.content.is_some()),
+        ("valid_to", body.valid_to.is_some()),
+        ("expected_heads", !body.expected_heads.is_empty()),
+        ("replacement_drawer_id", body.replacement_drawer_id.is_some()),
+    ];
+    if let Some((field, _)) = misplaced.iter().find(|(_, present)| *present) {
+        return Err(ServerError::InvalidParams(format!(
+            "`{field}` does not apply to action `withdraw`"
+        )));
+    }
+    let correction_id = body
+        .correction_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| ServerError::InvalidParams("`correction_id` is required".to_owned()))?;
+    // A correction in a wing this token may not write is reported as not found.
+    let withdrawn = state
+        .storage
+        .operational_store()
+        .get_correction(&correction_id)?
+        .filter(|record| may_correct_in(auth, record.wing.as_str(), record.room.as_str()));
+    let Some(withdrawn) = withdrawn else {
+        return correction_rejection_value(CorrectionRejection::CorrectionNotFound { correction_id });
+    };
+    let mut request = NewWithdrawal {
+        correction_id,
+        wing: wing.unwrap_or_else(|| withdrawn.wing.clone()),
+        reason: body.reason,
+        actor,
+        operation_id: String::new(),
+        withdrawal_id: body.record_id,
+    };
+    request.operation_id = match body.operation_id {
+        Some(operation_id) => operation_id,
+        None => derived_withdrawal_operation_id(&request)?,
+    };
+    match state.storage.withdraw_correction(&request).await? {
+        WithdrawCorrection::Committed(record) => {
+            Ok(agentpalace_search::withdrawal_response_json(&record, false))
+        }
+        WithdrawCorrection::Replay(record) => {
+            // As for a replayed correction: described only to a token that may write its wing.
+            if !auth.allows_wing(Operation::Write, record.wing.as_str()) {
+                return correction_rejection_value(CorrectionRejection::OperationReused {
+                    idempotency_scope: correction_idempotency_scope(&request.actor),
+                    operation_id: request.operation_id.clone(),
+                });
+            }
+            Ok(agentpalace_search::withdrawal_response_json(&record, true))
+        }
+        WithdrawCorrection::Rejected(rejection) => correction_rejection_value(rejection),
+    }
 }
 
 // ─── Drawers: delete ──────────────────────────────────────────────────────────
@@ -14969,5 +15597,863 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(visible_resp.status(), StatusCode::OK);
+    }
+
+    // ─── Drawer corrections (issue #156) ─────────────────────────────────────
+
+    /// POST `body` to `/v1/drawers/corrections` with `token`; returns status and JSON body.
+    async fn post_correction(harness: &Harness, token: &str, body: Value) -> (StatusCode, Value) {
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_json_request(Method::POST, "/v1/drawers/corrections", token, body))
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    /// Files one drawer through `POST /v1/drawers` (near-duplicates allowed) and returns its ID.
+    async fn add_for_correction(
+        harness: &Harness,
+        token: &str,
+        wing: &str,
+        room: &str,
+        content: &str,
+    ) -> String {
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_json_request(
+                Method::POST,
+                "/v1/drawers",
+                token,
+                json!({"wing": wing, "room": room, "content": content, "allow_near_duplicate": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "seeding {content} failed");
+        body_json(resp).await["drawer_id"].as_str().unwrap().to_owned()
+    }
+
+    async fn search_as(harness: &Harness, token: &str, body: Value) -> Value {
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_json_request(Method::POST, "/v1/drawers/search", token, body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_json(resp).await
+    }
+
+    async fn get_drawer_as(harness: &Harness, token: &str, id: &str) -> (StatusCode, Value) {
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_get(&format!("/v1/drawers/{id}"), token))
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    #[tokio::test]
+    async fn info_advertises_drawer_corrections_v1() {
+        let harness = make_harness().await;
+        let resp = harness.router.clone().oneshot(authed_get("/v1/info", ALICE_TOKEN)).await.unwrap();
+        let body = body_json(resp).await;
+        let capabilities = body["capabilities"].as_array().unwrap();
+        assert!(capabilities.iter().any(|c| c == "drawer_corrections_v1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn corrections_route_replays_an_explicit_operation_after_its_target_was_deleted() {
+        let harness = make_harness().await;
+        let target = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust soon deleted").await;
+        let request = json!({"kind": "retracted", "reason": "r", "targets": [target], "operation_id": "op-deleted"});
+        let (_, filed) = post_correction(&harness, ALICE_TOKEN, request.clone()).await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/drawers/{target}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {ALICE_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, replay) = post_correction(&harness, ALICE_TOKEN, request).await;
+        assert_eq!(replay["replayed"], true, "{replay}");
+        assert_eq!(replay["correction_id"], filed["correction_id"]);
+        // Without an earlier record of that operation the target is simply missing.
+        let (_, missing) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [target], "operation_id": "op-new"}),
+        )
+        .await;
+        assert_eq!(missing["reason"], "targets_missing", "{missing}");
+    }
+
+    #[tokio::test]
+    async fn corrections_route_files_each_kind_withdraws_and_replays() {
+        let harness = make_harness().await;
+        let superseded = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust fact one").await;
+        let corrected = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "auth fact two").await;
+        let retracted = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "session fact three").await;
+
+        let superseded_request = json!({
+            "kind": "superseded", "targets": [superseded], "content": "the newer first fact",
+            "reason": "moved on", "valid_to": "2026-11-01", "operation_id": "op-superseded",
+            "added_by": "agent-x",
+        });
+        let (status, first) = post_correction(&harness, ALICE_TOKEN, superseded_request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["success"], true, "{first}");
+        assert_eq!(first["kind"], "superseded");
+        assert_eq!(first["wing"], "wing_alpha");
+        assert_eq!(first["room"], "facts");
+        assert_eq!(first["valid_to"], "2026-11-01");
+        assert_eq!(first["replayed"], false);
+        assert_eq!(first["by"]["credential"]["name"], "alice", "{first}");
+        assert_eq!(first["by"]["agent"]["name"], "agent-x", "{first}");
+        let replacement = first["replacement_drawer_id"].as_str().unwrap().to_owned();
+
+        // A replayed retry answers with the stored correction and writes nothing new.
+        let (status, replay) = post_correction(&harness, ALICE_TOKEN, superseded_request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["replayed"], true, "{replay}");
+        assert_eq!(replay["correction_id"], first["correction_id"]);
+        assert_eq!(replay["replacement_drawer_id"], first["replacement_drawer_id"]);
+
+        let (_, fixed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "targets": [corrected], "content": "the fixed second fact", "reason": "typo"}),
+        )
+        .await;
+        assert_eq!(fixed["success"], true, "{fixed}");
+        assert_eq!(fixed["kind"], "corrected");
+
+        let (_, retraction) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "targets": [retracted], "reason": "never true"}),
+        )
+        .await;
+        assert_eq!(retraction["success"], true, "{retraction}");
+        assert!(retraction["replacement_drawer_id"].is_null());
+
+        let (_, withdrawal) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"action": "withdraw", "correction_id": retraction["correction_id"], "reason": "it was true"}),
+        )
+        .await;
+        assert_eq!(withdrawal["success"], true, "{withdrawal}");
+        assert_eq!(withdrawal["action"], "withdraw");
+        assert_eq!(withdrawal["correction_id"], retraction["correction_id"]);
+
+        // GET /v1/drawers/{id} carries the correction members of a corrected drawer and of a
+        // replacement, and none for an uncorrected drawer.
+        let (_, target) = get_drawer_as(&harness, ALICE_TOKEN, &superseded).await;
+        assert_eq!(target["head_correction_id"], first["correction_id"], "{target}");
+        assert_eq!(target["corrections"].as_array().unwrap().len(), 1);
+        assert_eq!(target["chain"]["end"]["drawer_id"], replacement.as_str());
+        let (_, current) = get_drawer_as(&harness, ALICE_TOKEN, &replacement).await;
+        assert_eq!(current["introduced_by"]["correction_id"], first["correction_id"], "{current}");
+        assert_eq!(current["ingest_mode"], "federation_write");
+        let plain = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "cli fact four").await;
+        let (_, plain) = get_drawer_as(&harness, ALICE_TOKEN, &plain).await;
+        assert!(plain.get("head_correction_id").is_none(), "{plain}");
+        assert!(plain.get("corrections").is_none(), "{plain}");
+    }
+
+    #[tokio::test]
+    async fn corrections_route_refusals_store_nothing() {
+        let harness = make_harness().await;
+        let (alpha, beta) = seed_two_wings(&harness).await;
+        let other = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "auth other alpha").await;
+
+        // Parameter errors are 400.
+        for body in [
+            json!({"action": "rewrite", "reason": "r", "targets": [alpha]}),
+            json!({"reason": "r", "targets": [alpha]}),
+            json!({"kind": "retracted", "reason": "r", "targets": [alpha], "content": "x"}),
+            json!({"kind": "corrected", "reason": "r", "targets": [alpha]}),
+            json!({"kind": "retracted", "reason": "r", "targets": []}),
+            json!({"kind": "retracted", "reason": "r", "targets": [alpha], "operation_id": "derived:x"}),
+            json!({"kind": "retracted", "reason": "r", "targets": [alpha], "record_id": "corr_nothex"}),
+            json!({"action": "withdraw", "reason": "r", "correction_id": "c", "targets": [alpha]}),
+            json!({"kind": "retracted", "reason": "   ", "targets": [alpha]}),
+        ] {
+            let (status, answer) = post_correction(&harness, ALICE_TOKEN, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {answer}");
+        }
+
+        let refused = |answer: &Value, reason: &str| {
+            assert_eq!(answer["success"], false, "{answer}");
+            assert_eq!(answer["reason"], reason, "{answer}");
+        };
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": ["drawer_nowhere"]}),
+        )
+        .await;
+        refused(&answer, "targets_missing");
+        assert_eq!(answer["target_ids"], json!(["drawer_nowhere"]));
+
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [alpha, beta]}),
+        )
+        .await;
+        refused(&answer, "target_in_another_wing");
+
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [alpha], "expected_heads": {alpha.clone(): "corr_00000000000000000000000000000000"}}),
+        )
+        .await;
+        refused(&answer, "head_mismatch");
+
+        // An exact copy of an existing drawer as the replacement.
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "reason": "r", "targets": [other], "content": "beta wing content about javascript tooling ecosystems"}),
+        )
+        .await;
+        refused(&answer, "duplicate");
+
+        // A mined drawer is not correctable.
+        seed_rust_bucket_drawers(&harness, "wing_alpha", 1).await;
+        let mined = harness
+            .state
+            .storage
+            .drawer_store()
+            .list_drawers(&DrawerFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|drawer| drawer.ingest_mode != "federation_write")
+            .unwrap();
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [mined.id.as_str()]}),
+        )
+        .await;
+        refused(&answer, "target_not_correctable");
+
+        // Operation reuse, a taken record ID, and withdrawal refusals.
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "first", "targets": [alpha], "operation_id": "op-1",
+                   "record_id": "corr_0123456789abcdef0123456789abcdef"}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+        assert_eq!(filed["correction_id"], "corr_0123456789abcdef0123456789abcdef");
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "second", "targets": [alpha], "operation_id": "op-1"}),
+        )
+        .await;
+        refused(&answer, "operation_reused");
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "other", "targets": [other], "operation_id": "op-2",
+                   "record_id": "corr_0123456789abcdef0123456789abcdef"}),
+        )
+        .await;
+        refused(&answer, "correction_id_taken");
+        let (_, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"action": "withdraw", "reason": "r", "correction_id": "corr_ffffffffffffffffffffffffffffffff"}),
+        )
+        .await;
+        refused(&answer, "correction_not_found");
+        let withdraw = |operation_id: &str| {
+            json!({"action": "withdraw", "reason": "r", "correction_id": filed["correction_id"], "operation_id": operation_id})
+        };
+        let (_, answer) = post_correction(&harness, ALICE_TOKEN, withdraw("w-1")).await;
+        assert_eq!(answer["success"], true, "{answer}");
+        let (_, answer) = post_correction(&harness, ALICE_TOKEN, withdraw("w-2")).await;
+        refused(&answer, "already_withdrawn");
+
+        // A supplied replacement ID that is one of the targets is invalid input.
+        let (status, answer) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "reason": "r", "targets": [other], "content": "a cycle of its own",
+                   "replacement_drawer_id": other}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+        // Nothing was stored for any refusal: `other` has no corrections.
+        let (_, other_read) = get_drawer_as(&harness, ALICE_TOKEN, &other).await;
+        assert!(other_read.get("corrections").is_none(), "{other_read}");
+    }
+
+    #[tokio::test]
+    async fn corrections_route_scoped_token_never_reaches_another_wing() {
+        let harness = make_harness().await;
+        let (alpha, beta) = seed_two_wings(&harness).await;
+
+        // A beta target is reported as missing, exactly like a drawer that does not exist,
+        // both alone and next to a writable target.
+        let (status, answer) = post_correction(
+            &harness,
+            SCOPED_ALPHA_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [beta]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["reason"], "targets_missing", "{answer}");
+        assert_eq!(answer["target_ids"], json!([beta]));
+        // Only the caller's own input comes back: no wing, room or stored member of beta.
+        assert!(answer.get("wing").is_none() && answer.get("targets").is_none(), "{answer}");
+        let (_, answer) = post_correction(
+            &harness,
+            SCOPED_ALPHA_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [alpha, beta]}),
+        )
+        .await;
+        assert_eq!(answer["reason"], "targets_missing", "{answer}");
+        assert_eq!(answer["target_ids"], json!([beta]));
+
+        // An explicit wing the token cannot write is 403; a read-only token is 403.
+        let (status, _) = post_correction(
+            &harness,
+            SCOPED_ALPHA_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [beta], "wing": "wing_beta"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = post_correction(
+            &harness,
+            READONLY_ALPHA_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [alpha]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Nothing was stored for beta.
+        let (_, beta_read) = get_drawer_as(&harness, ALICE_TOKEN, &beta).await;
+        assert!(beta_read.get("corrections").is_none(), "{beta_read}");
+
+        // A beta correction cannot be withdrawn, nor told apart from one that does not exist.
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [beta]}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let (_, answer) = post_correction(
+            &harness,
+            SCOPED_ALPHA_TOKEN,
+            json!({"action": "withdraw", "reason": "r", "correction_id": filed["correction_id"]}),
+        )
+        .await;
+        assert_eq!(answer["reason"], "correction_not_found", "{answer}");
+
+        // The scoped token can correct its own wing; the actor is the token name.
+        let (_, own) = post_correction(
+            &harness,
+            SCOPED_ALPHA_TOKEN,
+            json!({"kind": "corrected", "reason": "r", "targets": [alpha], "content": "alpha replacement text"}),
+        )
+        .await;
+        assert_eq!(own["success"], true, "{own}");
+        assert_eq!(own["by"]["credential"]["name"], "scoped_alpha");
+        assert!(own["by"]["agent"].is_null(), "{own}");
+    }
+
+    #[tokio::test]
+    async fn search_applies_corrections_server_side() {
+        let harness = make_harness().await;
+        // Three rust-bucket drawers: two corrected by one correction (collapse), one retracted.
+        let first = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust note first").await;
+        let second = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust note second").await;
+        let third = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust note third").await;
+
+        // Before any correction the hits pass through with no correction members.
+        let before = search_as(&harness, ALICE_TOKEN, json!({"query": "rust", "limit": 3})).await;
+        assert!(before.get("retracted").is_none(), "{before}");
+        for result in before["results"].as_array().unwrap() {
+            for member in ["replaces", "similarity_source", "correction", "replacement_missing"] {
+                assert!(result.get(member).is_none(), "{member} leaked: {result}");
+            }
+        }
+
+        let (_, merged) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "superseded", "reason": "merged", "targets": [first, second], "content": "auth merged note"}),
+        )
+        .await;
+        assert_eq!(merged["success"], true, "{merged}");
+        let replacement = merged["replacement_drawer_id"].as_str().unwrap().to_owned();
+        let (_, retraction) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "wrong", "targets": [third]}),
+        )
+        .await;
+        assert_eq!(retraction["success"], true, "{retraction}");
+
+        // The palace holds only these four drawers, so the page is short: one result standing
+        // for both corrected hits, and the retraction listed beside it.
+        let page = search_as(&harness, ALICE_TOKEN, json!({"query": "rust", "limit": 3})).await;
+        let results = page["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{page}");
+        assert_eq!(results[0]["drawer_id"], replacement.as_str());
+        assert_eq!(results[0]["similarity_source"], "replaced");
+        let replaced = results[0]["replaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["drawer_id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(replaced, [first.clone(), second.clone()].into_iter().collect());
+        assert_eq!(results[0]["replaces"][0]["correction_id"], merged["correction_id"]);
+        let retracted = page["retracted"].as_array().unwrap();
+        assert_eq!(retracted.len(), 1, "{page}");
+        assert_eq!(retracted[0]["drawer_id"], third.as_str());
+        assert_eq!(retracted[0]["correction_id"], retraction["correction_id"]);
+
+        // The wire DTO the client deserializes carries the same members.
+        let parsed: DrawerSearchResponse = serde_json::from_value(page.clone()).unwrap();
+        assert_eq!(parsed.results[0].replaces.len(), 2);
+        assert_eq!(parsed.retracted.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn search_shows_a_changed_target_as_itself() {
+        let harness = make_harness().await;
+        let target = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust body before").await;
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "reason": "r", "targets": [target], "content": "auth replacement body"}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+        // Re-file the target under its own ID with a different body.
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/drawers/{target}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {ALICE_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_json_request(
+                Method::POST,
+                "/v1/drawers",
+                ALICE_TOKEN,
+                json!({"wing": "wing_alpha", "room": "facts", "content": "rust body after",
+                       "drawer_id": target, "allow_near_duplicate": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let page = search_as(&harness, ALICE_TOKEN, json!({"query": "rust", "limit": 2})).await;
+        let hit = page["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|result| result["drawer_id"] == target.as_str())
+            .unwrap_or_else(|| panic!("changed target must be shown as itself: {page}"));
+        assert!(hit.get("replaces").is_none(), "{hit}");
+        assert_eq!(hit["correction"]["target_changed"], true, "{hit}");
+        assert_eq!(hit["correction"]["correction_id"], filed["correction_id"]);
+    }
+
+    #[tokio::test]
+    async fn search_swap_never_shows_a_scoped_token_another_wings_drawer() {
+        let harness = make_harness().await;
+        let alpha = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust alpha note").await;
+        let beta = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "rust beta note").await;
+        let beta_gone = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "rust beta wrong").await;
+        let (_, beta_fix) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "reason": "r", "targets": [beta], "content": "auth beta replacement"}),
+        )
+        .await;
+        assert_eq!(beta_fix["success"], true, "{beta_fix}");
+        let (_, beta_retraction) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "r", "targets": [beta_gone]}),
+        )
+        .await;
+        assert_eq!(beta_retraction["success"], true, "{beta_retraction}");
+
+        // Sanity: the unrestricted token sees the beta swap.
+        let page = search_as(&harness, ALICE_TOKEN, json!({"query": "rust", "limit": 5})).await;
+        assert!(page.to_string().contains(beta.as_str()), "{page}");
+
+        let page = search_as(&harness, SCOPED_ALPHA_TOKEN, json!({"query": "rust", "limit": 5})).await;
+        let text = page.to_string();
+        assert!(!text.contains("wing_beta"), "{page}");
+        assert!(!text.contains(beta.as_str()), "{page}");
+        assert!(!text.contains(beta_gone.as_str()), "{page}");
+        assert!(!text.contains(beta_fix["replacement_drawer_id"].as_str().unwrap()), "{page}");
+        assert!(text.contains(alpha.as_str()), "{page}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_matches_carry_the_correction_member() {
+        let harness = make_harness().await;
+        let target = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "rust fact to retract").await;
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "retracted", "reason": "wrong", "targets": [target]}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_json_request(
+                Method::POST,
+                "/v1/drawers",
+                ALICE_TOKEN,
+                json!({"wing": "wing_alpha", "room": "facts", "content": "rust fact to retract"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_json(resp).await;
+        let entry = body["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == target.as_str())
+            .unwrap_or_else(|| panic!("{body}"));
+        assert_eq!(entry["correction"]["kind"], "retracted", "{body}");
+        assert_eq!(entry["correction"]["correction_id"], filed["correction_id"]);
+
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_json_request(
+                Method::POST,
+                "/v1/drawers/check_duplicate",
+                ALICE_TOKEN,
+                json!({"content": "rust fact to retract"}),
+            ))
+            .await
+            .unwrap();
+        let body = body_json(resp).await;
+        let entry = body["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == target.as_str())
+            .unwrap_or_else(|| panic!("{body}"));
+        assert_eq!(entry["correction"]["kind"], "retracted", "{body}");
+    }
+
+    /// Move a drawer with the storage move (the server has no move route).
+    async fn move_to(harness: &Harness, drawer_id: &str, wing: &str) {
+        let outcome = harness
+            .state
+            .storage
+            .move_drawer(&agentpalace_storage::DrawerMove {
+                drawer_id: DrawerId::new(drawer_id).unwrap(),
+                wing: WingId::new(wing).unwrap(),
+                room: None,
+                moved_by: "test".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, agentpalace_storage::MoveDrawerOutcome::Moved { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_targets_old_wing_correction_history_is_hidden_from_a_token_scoped_elsewhere() {
+        let harness = make_harness().await;
+        let moved = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "auth beta fact one").await;
+        let stays = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "auth beta fact two").await;
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "reason": "beta-only reason", "targets": [moved, stays],
+                   "content": "the beta account that replaces both"}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let correction_id = filed["correction_id"].as_str().unwrap().to_owned();
+        let replacement = filed["replacement_drawer_id"].as_str().unwrap().to_owned();
+        let (_, withdrawn) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"action": "withdraw", "correction_id": correction_id, "reason": "undo"}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true, "{withdrawn}");
+        move_to(&harness, &moved, "wing_alpha").await;
+
+        // A token that may read only wing_alpha sees the plain drawer.
+        let (status, body) = get_drawer_as(&harness, READONLY_ALPHA_TOKEN, &moved).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["wing"], "wing_alpha", "{body}");
+        for member in ["corrections", "introduced_by", "chain", "head_correction_id", "target_changed"] {
+            assert!(body.get(member).is_none(), "`{member}` leaked: {body}");
+        }
+        let text = body.to_string();
+        for hidden in [correction_id.as_str(), stays.as_str(), replacement.as_str(), "beta-only reason"] {
+            assert!(!text.contains(hidden), "`{hidden}` leaked: {text}");
+        }
+
+        // An unscoped token still gets the history.
+        let (_, body) = get_drawer_as(&harness, ALICE_TOKEN, &moved).await;
+        assert_eq!(body["corrections"][0]["correction_id"], correction_id.as_str(), "{body}");
+        assert!(!body["corrections"][0]["withdrawn"].is_null(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_moved_former_replacements_introduced_by_is_hidden_from_a_token_scoped_elsewhere() {
+        let harness = make_harness().await;
+        let target = add_for_correction(&harness, ALICE_TOKEN, "wing_beta", "facts", "session beta fact").await;
+        let (_, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "superseded", "reason": "beta-only reason", "targets": [target],
+                   "content": "the newer beta account"}),
+        )
+        .await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let correction_id = filed["correction_id"].as_str().unwrap().to_owned();
+        let replacement = filed["replacement_drawer_id"].as_str().unwrap().to_owned();
+        let (_, withdrawn) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"action": "withdraw", "correction_id": correction_id, "reason": "undo"}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true, "{withdrawn}");
+        move_to(&harness, &replacement, "wing_alpha").await;
+
+        let (status, body) = get_drawer_as(&harness, READONLY_ALPHA_TOKEN, &replacement).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for member in ["corrections", "introduced_by", "chain", "head_correction_id", "target_changed"] {
+            assert!(body.get(member).is_none(), "`{member}` leaked: {body}");
+        }
+        let text = body.to_string();
+        for hidden in [correction_id.as_str(), target.as_str(), "beta-only reason"] {
+            assert!(!text.contains(hidden), "`{hidden}` leaked: {text}");
+        }
+
+        let (_, body) = get_drawer_as(&harness, ALICE_TOKEN, &replacement).await;
+        assert_eq!(body["introduced_by"]["correction_id"], correction_id.as_str(), "{body}");
+    }
+
+    /// File a drawer straight into storage, as this palace's own local path can (a diary
+    /// entry in a project wing included).
+    async fn seed_direct(harness: &Harness, wing: &str, room: &str, ingest_mode: &str, content: &str) -> DrawerRecord {
+        let id = DrawerId::new(format!("drawer_{wing}_{room}_{}", &hash_text(content)[..16])).unwrap();
+        let drawer = build_drawer_record(
+            &harness.state,
+            id.clone(),
+            WingId::new(wing).unwrap(),
+            RoomId::new(room).unwrap(),
+            String::new(),
+            "local".to_owned(),
+            ingest_mode.to_owned(),
+            content.to_owned(),
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        harness
+            .state
+            .storage
+            .commit_ingest(IngestCommitRequest {
+                ingest_kind: "mcp_write".to_owned(),
+                source_key: format!("mcp:{}", id.as_str()),
+                source_file: String::new(),
+                content_hash: drawer.content_hash.clone(),
+                drawers: vec![drawer.clone()],
+                duplicate_strategy: DuplicateStrategy::Error,
+            })
+            .await
+            .unwrap();
+        drawer
+    }
+
+    /// File a correction through storage with the local actor, as the local MCP tool does.
+    async fn correct_locally(
+        harness: &Harness,
+        kind: CorrectionKind,
+        wing: &str,
+        targets: &[&DrawerRecord],
+        replacement: Option<DrawerRecord>,
+        operation_id: &str,
+    ) -> agentpalace_storage::CorrectionRecord {
+        let request = NewCorrection {
+            kind,
+            wing: WingId::new(wing).unwrap(),
+            targets: targets.iter().map(|drawer| drawer.id.clone()).collect(),
+            expected_heads: BTreeMap::new(),
+            replacement: replacement.as_ref().map(|drawer| ProposedReplacement {
+                drawer_id: drawer.id.clone(),
+                room: drawer.room.clone(),
+                content_hash: drawer.content_hash.clone(),
+            }),
+            reason: "filed locally".to_owned(),
+            valid_to: None,
+            actor: CorrectionActor { owner: OwnerIdentity::Local, agent: None, credential: None },
+            operation_id: operation_id.to_owned(),
+            correction_id: None,
+        };
+        let record = match harness.state.storage.begin_correction(&request).await.unwrap() {
+            BeginCorrection::Fresh(record) => record,
+            other => panic!("{other:?}"),
+        };
+        let commit = replacement.map(|drawer| IngestCommitRequest {
+            ingest_kind: "mcp_write".to_owned(),
+            source_key: format!("mcp:{}", drawer.id.as_str()),
+            source_file: String::new(),
+            content_hash: drawer.content_hash.clone(),
+            drawers: vec![drawer],
+            duplicate_strategy: DuplicateStrategy::Error,
+        });
+        match harness.state.storage.complete_correction(&record.correction_id, commit).await.unwrap() {
+            CompleteCorrection::Committed(record) => record,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_correction_naming_a_diary_entry_never_exposes_it_over_http() {
+        let harness = make_harness().await;
+        let ordinary = seed_direct(&harness, "wing_alpha", "facts", "mcp", "auth migration parity ordinary fact").await;
+        let diary = seed_direct(&harness, "wing_alpha", "diary", "diary", "a private diary entry about the week").await;
+        // A correction of a diary entry and an ordinary drawer, the diary entry first, so its
+        // replacement is filed in the diary room; then that replacement is retracted, so a
+        // search hit on the ordinary drawer is a retraction reached through the diary
+        // replacement.
+        let replacement = DrawerRecord {
+            id: DrawerId::new("drawer_wing_alpha_diary_replacement_0001").unwrap(),
+            ..seed_direct(&harness, "wing_alpha", "scratch", "mcp", "unused seed for a replacement body").await
+        };
+        let replacement = DrawerRecord {
+            room: RoomId::new("diary").unwrap(),
+            content: "the corrected private account".to_owned(),
+            content_hash: hash_text("the corrected private account"),
+            ..replacement
+        };
+        let first =
+            correct_locally(&harness, CorrectionKind::Corrected, "wing_alpha", &[&diary, &ordinary], Some(replacement.clone()), "op-diary-1")
+                .await;
+        let stored_replacement = harness.state.storage.drawer_store().get_drawer(&replacement.id).await.unwrap().unwrap();
+        correct_locally(&harness, CorrectionKind::Retracted, "wing_alpha", &[&stored_replacement], None, "op-diary-2").await;
+        let hidden = [
+            diary.id.as_str().to_owned(),
+            diary.content_hash.clone(),
+            replacement.id.as_str().to_owned(),
+            first.correction_id.clone(),
+        ];
+
+        // The read of the ordinary drawer: the record naming the diary entry is hidden whole.
+        let (status, body) = get_drawer_as(&harness, ALICE_TOKEN, ordinary.id.as_str()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for member in ["corrections", "introduced_by", "chain", "head_correction_id"] {
+            assert!(body.get(member).is_none(), "`{member}` leaked: {body}");
+        }
+        let text = body.to_string();
+        for value in &hidden {
+            assert!(!text.contains(value.as_str()), "`{value}` leaked: {text}");
+        }
+
+        // A search that hits the ordinary drawer: it is listed as retracted, without the
+        // diary replacement it reached the retraction through.
+        let page = search_as(
+            &harness,
+            ALICE_TOKEN,
+            json!({"query": "auth migration parity ordinary fact", "wing": "wing_alpha", "limit": 5}),
+        )
+        .await;
+        let retracted = page["retracted"].as_array().unwrap_or_else(|| panic!("{page}"));
+        let entry = retracted
+            .iter()
+            .find(|entry| entry["drawer_id"] == ordinary.id.as_str())
+            .unwrap_or_else(|| panic!("{page}"));
+        assert!(entry.get("chain_end_id").is_none(), "{page}");
+        let text = page.to_string();
+        for value in [&hidden[0], &hidden[1], &hidden[2]] {
+            assert!(!text.contains(value.as_str()), "`{value}` leaked: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drawer_named_like_a_static_drawers_route_stays_reachable() {
+        let harness = make_harness().await;
+        for name in ["corrections", "search", "check_duplicate"] {
+            let resp = harness
+                .router
+                .clone()
+                .oneshot(authed_json_request(
+                    Method::POST,
+                    "/v1/drawers",
+                    ALICE_TOKEN,
+                    json!({"wing": "wing_alpha", "room": "facts", "drawer_id": name,
+                           "content": format!("rust drawer whose id is {name}"), "allow_near_duplicate": true}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "adding `{name}`");
+            let (status, body) = get_drawer_as(&harness, ALICE_TOKEN, name).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            assert_eq!(body["id"], name, "{body}");
+            // The read is authorized like any other: a token without that wing gets a 404.
+            let (status, _) = get_drawer_as(&harness, LOCKED_TOKEN, name).await;
+            assert_ne!(status, StatusCode::OK, "{name}");
+            let delete = Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/drawers/{name}"))
+                .header(header::AUTHORIZATION, format!("Bearer {ALICE_TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = harness.router.clone().oneshot(delete).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "deleting `{name}`");
+            let (status, _) = get_drawer_as(&harness, ALICE_TOKEN, name).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+        }
     }
 }

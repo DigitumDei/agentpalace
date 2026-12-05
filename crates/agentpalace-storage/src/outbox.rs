@@ -470,6 +470,32 @@ CREATE INDEX IF NOT EXISTS idx_replication_outbox_claim
             .map_err(Into::into)
     }
 
+    /// Whether the outbox still holds an undelivered operation (staged, pending, leased or
+    /// retryable) bound for `destination_remote` that would create drawer `drawer_id` there:
+    /// a `drawer_added` operation for that drawer, or a `drawer_correction` operation whose
+    /// pinned replacement (`request.replacement_drawer_id` in its payload) is that drawer.
+    ///
+    /// This is the "target missing" retry rule of replicated corrections (issue #156): a
+    /// correction that reached the remote before the mutation creating one of its targets is
+    /// retried while such a mutation is still on its way, and fails permanently otherwise.
+    pub fn holds_undelivered_creator(
+        &self,
+        destination_remote: &str,
+        drawer_id: &str,
+    ) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox \
+             WHERE destination_remote=?1 \
+               AND state IN ('staged','pending','leased','retryable') \
+               AND ((mutation_kind='drawer_added' AND entity_id=?2) \
+                 OR (mutation_kind='drawer_correction' \
+                     AND json_extract(payload_json,'$.request.replacement_drawer_id')=?2)))",
+            params![destination_remote, drawer_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Confirm that the local mutation behind a staged operation committed, moving it to
     /// [`OutboxState::Pending`] where it becomes deliverable.
     ///

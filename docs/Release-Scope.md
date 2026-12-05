@@ -225,10 +225,17 @@ replaced drawer's score, `similarity_source: "replaced"`), drops retracted match
 `agentpalace_check_duplicate` and the add path's refusal attach a `correction` member to a
 corrected match. `agentpalace_get_drawer` reads one drawer by ID with its correction history,
 including corrected and retracted drawers. Wake-up reports `drawer_corrected` and
-`drawer_correction_withdrawn` events. In this release corrections are local only: a wing routed
-to write remotely (`remote` or `write: both`) is refused and nothing is stored, search swaps
-local hits only, and `agentpalace_get_drawer` reads the local palace. See
-[the design](design/156-correction-supersession.md) and [Provenance.md](Provenance.md).
+`drawer_correction_withdrawn` events. Corrections follow the wing's write routing: a
+`remote`-routed wing sends the correction (or withdrawal) to the remote, which must advertise
+`drawer_corrections_v1` or nothing is stored, and a `write: both` wing files it locally and
+replicates it through the outbox under the same correction and replacement IDs (the tool takes an
+optional `wing` for targets or corrections only a remote holds). A remote with the capability
+applies its own corrections to search; combined search merges `replaces` and `retracted` with
+their `origin`, and an older remote's results pass through uncorrected. `agentpalace_get_drawer`
+falls back to the configured remotes for an ID the local palace does not hold and reports which
+palace answered (`origin`). See [the design](design/156-correction-supersession.md),
+[Federation.md](Federation.md#drawer-corrections-drawer_corrections_v1) and
+[Provenance.md](Provenance.md).
 
 `agentpalace_move_drawer` (issue #88) moves one drawer to another wing and/or room (`room`
 omitted keeps its room) in one atomic LanceDB write, so the drawer is in exactly one wing at every

@@ -386,6 +386,7 @@ mod tests {
             valid_to: None,
             actor: actor(),
             operation_id: op.to_owned(),
+            correction_id: None,
         }
     }
 
@@ -589,6 +590,7 @@ mod tests {
                 reason: "never mind".to_owned(),
                 actor: actor(),
                 operation_id: "op-4".to_owned(),
+                withdrawal_id: None,
             })
             .await
             .unwrap()
