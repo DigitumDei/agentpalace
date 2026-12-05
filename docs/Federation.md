@@ -429,6 +429,28 @@ On the MCP side, corrections follow the wing's write routing:
   refused before anything is stored; an unreachable one does not block the local write.
   Withdrawals replicate the same way, under a withdrawal ID chosen before the local write.
 - **Diary drawers** are always corrected locally.
+- **Source labels route too.** When the local palace holds a correction's targets (or,
+  for a withdrawal, the drawers the withdrawn correction names), their stored source labels
+  take part in the routing, as they did for the drawers' adds. If any of them is kept local
+  by its label (a `diary:` source), the whole correction or withdrawal is local, even in a
+  `remote` or `write: both` wing: nothing is sent and nothing is queued. When the labels
+  disagree, local wins, because sending is the harm.
+- **Replacements inherit the routing, not the label.** A replacement is filed without a
+  source label, so it shows no `source_file` in search or wake-up, and duplicate checks that
+  compare source labels do not match it with the labelled drawer. Instead, a held drawer that is the replacement of a local
+  correction is followed back to that correction's targets, and on through their own
+  introducing corrections, using local correction records only: if any drawer on that
+  lineage is kept local by its label, so is the correction or withdrawal. Correcting the
+  replacement of a `diary:`-labelled drawer (and its replacement in turn) therefore stays
+  local. The walk visits each drawer once and stops after 64 rounds.
+- **Known limit: deleted drawers carry no label.** The labels are read from the drawers the
+  local palace still holds. If every labelled drawer on a correction's lineage was deleted,
+  nothing is left to keep it local, and a later correction of its replacement, or a
+  withdrawal of it, follows the wing's routing again: in a `remote` or `write: both` wing
+  its reason (and any new content) is sent to, or queued for, the remote. This covers a
+  correction with a replacement whose labelled target was deleted, as well as a `retracted`
+  correction whose only target was deleted. Withdraw such a correction, or correct its
+  replacement, before deleting the labelled drawer.
 
 A replicated correction can reach the remote before one of its targets does, because its
 ordering key orders it only after writes to its first target. When the remote answers
@@ -438,21 +460,32 @@ replacement it is. Otherwise the operation fails permanently and is listed under
 `replication.recent_terminal_failures` in `agentpalace_status`; the local correction
 stands. Any other refusal (for example `head_mismatch`) is also permanent.
 
-A correction can also be claimed before a move of one of its targets that was made before
-it locally, because the move is ordered under the moved drawer's ID. So before a correction
-(not a withdrawal, which names no drawer) is sent, the worker checks the outbox. If it
-still holds an undelivered `drawer_move` for that remote of one of the correction's
-targets, queued before the correction, the correction is not sent and is retried. Sent
-first, it would hold the drawer on the remote, and the move would then be refused there for
-good, even when the move only changes the room. If the outbox cannot be checked, the
-correction is retried too. A move queued after the correction is never waited for. As a
-backstop, a `target_in_another_wing` answer is retried while such an earlier move is
-undelivered; with the check before sending, this no longer happens.
+A correction can also be claimed before an earlier write that bears on one of its targets.
+This happens when that write is ordered under a different key: a move is ordered under the
+moved drawer's ID, and a correction under its first target. So before a correction (not a
+withdrawal, which names no drawer) is sent, the worker checks the outbox. The correction is
+not sent, and is retried, while the outbox still holds, for that remote and queued before
+the correction, either of these:
+
+- an undelivered `drawer_move` of one of its targets. Sent first, the correction would hold
+  the drawer on the remote, and the move would then be refused there for good, even when
+  the move only changes the room;
+- an undelivered correction naming one of its targets, as a target or as its replacement.
+  Sent first, a correction that expects the earlier one as the drawer's head
+  (`expected_heads`) would be refused with `head_mismatch` for good.
+
+If the outbox cannot be checked, the correction is retried too. Writes queued after the
+correction are never waited for. A withdrawal does not need the check: its ordering key is
+the withdrawn correction's first target, the key that correction was queued under, so it
+already follows it. As a backstop, a `target_in_another_wing` answer is retried while such
+an earlier move is undelivered; with the check before sending, this no longer happens.
 
 Every wait between moves and corrections points at an operation queued earlier (a lower
-outbox sequence): a correction waits only for earlier moves, and a move refused with
-`drawer_in_correction` waits only for earlier corrections and withdrawals (see the move
-delivery rules below). So no two operations can wait for each other.
+outbox sequence): a correction waits only for earlier moves and corrections, and a move
+refused with `drawer_in_correction` waits only for earlier corrections and withdrawals (see
+the move delivery rules below). The target-missing rules wait for the write that creates a
+drawer, which had to exist locally before anything naming it was queued, and adds wait for
+nothing. So no two operations can wait for each other.
 
 Combined search unions both sides: when several palaces return the same drawer, its
 `replaces` lists are merged (an entry per drawer and correction, each tagged with its

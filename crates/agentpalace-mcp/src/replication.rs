@@ -152,7 +152,7 @@ async fn deliver_claimed(
     let started_at = std::time::Instant::now();
     let queue_age_ms = (OffsetDateTime::now_utc() - operation.created_at).whole_milliseconds();
     metrics.record("outbox_wait", std::time::Duration::from_millis(queue_age_ms.max(0) as u64));
-    let disposition = match earlier_move_disposition(outbox, &operation) {
+    let disposition = match earlier_operation_disposition(outbox, &operation) {
         // Held back before anything is sent.
         Some(disposition) => disposition,
         None => match deliver_outcome(remote, &operation, local_palace_id).await {
@@ -307,19 +307,35 @@ fn target_missing_disposition(
     )))
 }
 
-/// The "earlier move" rule of a replicated correction (issue #88), checked before sending:
-/// while this outbox still holds an undelivered move of one of the correction's targets for
-/// the same remote, queued before the correction, the correction is not sent and is retried.
-/// Locally that move happened first; delivered first, the correction would hold the drawer on
-/// the remote and the move would be refused there for good (a move within one wing changes
-/// only the room, so the remote would accept the correction and never refuse it). A
-/// withdrawal names no drawer and does not wait. `None`: send as usual.
+/// The "earlier operation" rule of a replicated correction (issue #88), checked before
+/// sending. The correction is not sent, and is retried, while this outbox still holds, for
+/// the same remote and queued before the correction (a lower sequence), either of these:
 ///
-/// Every wait between moves and corrections, here and in the two refusal rules, points at an
-/// operation queued earlier, so no two operations can wait for each other. If the outbox
-/// cannot be checked, the correction is retried, as the refusal rules keep what they cannot
-/// judge.
-fn earlier_move_disposition(outbox: &OutboxStore, operation: &OutboxOperation) -> Option<Disposition> {
+/// - an undelivered move of one of its targets. Locally that move happened first. Delivered
+///   first, the correction would hold the drawer on the remote, and the move would be refused
+///   there for good (a move within one wing changes only the room, so the remote would
+///   accept the correction and never refuse it);
+/// - an undelivered correction naming one of its targets, as a target or as its
+///   replacement. Locally that correction was filed first, and this one usually expects it
+///   as the drawer's head (`expected_heads`). Delivered first, it would be refused with a
+///   head mismatch for good.
+///
+/// A withdrawal names no drawer and does not wait here. Its ordering key is the withdrawn
+/// correction's first target, the key that correction was queued under, so it already
+/// follows that correction. `None`: send as usual. If the outbox cannot be checked, the
+/// correction is retried, as the refusal rules keep what they cannot judge.
+///
+/// No two operations can wait for each other. Every wait between moves and corrections
+/// points at an operation with a lower sequence: here, a correction waits for earlier moves
+/// and corrections; on a refusal, a move waits for earlier corrections and withdrawals
+/// (`drawer_in_correction`), and a correction waits for earlier moves
+/// (`target_in_another_wing`). The target-missing rules wait for the write that creates a
+/// drawer, which had to exist locally before anything naming it was queued. Adds wait for
+/// nothing. A chain of waits whose sequences only go down cannot loop back.
+fn earlier_operation_disposition(
+    outbox: &OutboxStore,
+    operation: &OutboxOperation,
+) -> Option<Disposition> {
     if operation.mutation_kind != "drawer_correction" {
         return None;
     }
@@ -330,17 +346,26 @@ fn earlier_move_disposition(outbox: &OutboxStore, operation: &OutboxOperation) -
     let remote = &operation.destination_remote;
     let targets = request["targets"].as_array()?;
     for target in targets.iter().filter_map(Value::as_str) {
-        match outbox.holds_undelivered_move_of(remote, target, operation.sequence) {
-            Ok(true) => {
+        let held_by = outbox
+            .holds_undelivered_move_of(remote, target, operation.sequence)
+            .map(|held| held.then_some("move"))
+            .and_then(|held| match held {
+                Some(kind) => Ok(Some(kind)),
+                None => outbox
+                    .holds_earlier_undelivered_correction_naming(remote, target, operation.sequence)
+                    .map(|held| held.then_some("correction")),
+            });
+        match held_by {
+            Ok(Some(kind)) => {
                 return Some(Disposition::Retry(bounded_message(format!(
-                    "a move of target `{target}` queued before this correction has not been \
+                    "a {kind} of target `{target}` queued before this correction has not been \
                      delivered to remote `{remote}` yet; the correction waits for it"
                 ))));
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 return Some(Disposition::Retry(bounded_message(format!(
-                    "could not check the outbox for a move of `{target}`: {error}"
+                    "could not check the outbox for an earlier write of `{target}`: {error}"
                 ))));
             }
         }
@@ -383,7 +408,7 @@ fn in_correction_disposition(
 /// still holds an undelivered move of one of the targets for the same remote, queued before
 /// this correction (see [`OutboxStore::holds_undelivered_move_of`]), since delivering it may
 /// bring the target into the correction's wing; otherwise fail permanently. The local
-/// correction stands either way. Since [`earlier_move_disposition`] holds a correction back
+/// correction stands either way. Since [`earlier_operation_disposition`] holds a correction back
 /// before it is sent while any such move is undelivered, and a later-queued operation never
 /// gets a smaller sequence, this retry no longer fires; it is kept as a backstop.
 fn target_in_another_wing_disposition(
@@ -1555,6 +1580,158 @@ mod tests {
         let held = remote.get_drawer(&shelved).await.unwrap();
         assert_eq!((held["wing"].as_str(), held["room"].as_str()), (Some("wing_corr"), Some("archive")), "{held}");
         assert_eq!(held["head_correction_id"], record_id, "{held}");
+        handle.abort();
+    }
+
+    /// [`correction`] expecting `head` as the head of `target`.
+    fn correction_expecting(
+        record_id: &str,
+        targets: &[&str],
+        content: &str,
+        replacement: &str,
+        (target, head): (&str, &str),
+    ) -> ReplicationMutation {
+        let mut mutation = correction(record_id, targets, content, replacement);
+        if let ReplicationMutation::DrawerCorrection { request } = &mut mutation {
+            request.expected_heads.insert(target.to_owned(), head.to_owned());
+        }
+        mutation
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_correction_waits_unsent_for_an_earlier_correction_of_its_target() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let first = hub_drawer(&remote, "the print room opens at eight").await;
+        let second = hub_drawer(&remote, "the print room closes at four").await;
+        let earlier_id = "corr_000000000000000000000000000000a5";
+        let later_id = "corr_000000000000000000000000000000a6";
+        let path = directory.path().join("outbox.sqlite3");
+        let outbox = OutboxStore::new(&path);
+        outbox.ensure_schema().unwrap();
+        let metrics = PhaseMeter::default();
+
+        // Locally C corrected [first, second] (queued under the first), then D corrected the
+        // second alone, expecting C as its head (queued under the second).
+        let earlier = queue(
+            &outbox,
+            "drawer_correction:a5",
+            "drawer_correction",
+            earlier_id,
+            &first,
+            correction(
+                earlier_id,
+                &[&first, &second],
+                "the print room opens at nine",
+                "drawer_wing_corr_facts_000000000000000000000000000000a5",
+            ),
+        );
+        let later = queue(
+            &outbox,
+            "drawer_correction:a6",
+            "drawer_correction",
+            later_id,
+            &second,
+            correction_expecting(
+                later_id,
+                &[&second],
+                "the print room closes at five",
+                "drawer_wing_corr_facts_000000000000000000000000000000a6",
+                (&second, earlier_id),
+            ),
+        );
+
+        // C's first attempt hits a transient error; D is claimed next and held back unsent.
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, earlier.operation_id);
+        let later_time = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        assert!(matches!(
+            outbox.schedule_retry(&claimed.operation_id, WORKER_ID, claimed.revision, "transient", later_time).unwrap(),
+            RevisionedWrite::Applied(_)
+        ));
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, later.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
+        let waiting = outbox.get_operation(&later.operation_id).unwrap().unwrap();
+        assert_eq!(waiting.state, OutboxState::Retryable, "{waiting:?}");
+        assert!(waiting.last_error.as_deref().unwrap_or_default().contains(&second), "{waiting:?}");
+        assert!(remote.get_drawer(&second).await.unwrap()["head_correction_id"].is_null(), "nothing was sent");
+
+        // C lands, then D; the hub's history for the second drawer is C then D.
+        make_retries_due(&path);
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, earlier.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
+        assert_eq!(state_of(&outbox, &earlier), OutboxState::Replicated);
+        make_retries_due(&path);
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, later.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
+        assert_eq!(state_of(&outbox, &later), OutboxState::Replicated);
+        let held = remote.get_drawer(&second).await.unwrap();
+        assert_eq!(held["head_correction_id"], later_id, "{held}");
+        let history = held["corrections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["correction_id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(history, [earlier_id, later_id], "{held}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_correction_with_no_earlier_correction_of_its_targets_is_sent_at_once() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let elsewhere = hub_drawer(&remote, "the mail room opens at seven").await;
+        let target = hub_drawer(&remote, "the mail room closes at three").await;
+        let path = directory.path().join("outbox.sqlite3");
+        let outbox = OutboxStore::new(&path);
+        outbox.ensure_schema().unwrap();
+        let metrics = PhaseMeter::default();
+        // An earlier, undelivered correction of another drawer does not hold this one back.
+        let unrelated = queue(
+            &outbox,
+            "drawer_correction:a7",
+            "drawer_correction",
+            "corr_000000000000000000000000000000a7",
+            &elsewhere,
+            correction(
+                "corr_000000000000000000000000000000a7",
+                &[&elsewhere],
+                "the mail room opens at eight",
+                "drawer_wing_corr_facts_000000000000000000000000000000a7",
+            ),
+        );
+        let corr = queue(
+            &outbox,
+            "drawer_correction:a8",
+            "drawer_correction",
+            "corr_000000000000000000000000000000a8",
+            &target,
+            correction(
+                "corr_000000000000000000000000000000a8",
+                &[&target],
+                "the mail room closes at four",
+                "drawer_wing_corr_facts_000000000000000000000000000000a8",
+            ),
+        );
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, unrelated.operation_id);
+        let later = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        assert!(matches!(
+            outbox.schedule_retry(&claimed.operation_id, WORKER_ID, claimed.revision, "transient", later).unwrap(),
+            RevisionedWrite::Applied(_)
+        ));
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, corr.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
+        assert_eq!(state_of(&outbox, &corr), OutboxState::Replicated);
         handle.abort();
     }
 
