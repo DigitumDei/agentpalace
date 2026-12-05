@@ -144,6 +144,11 @@ pub const CHANGES_COMMIT_ORDER_CAPABILITY: &str = "changes_commit_order";
 /// to `GET /v1/drawers/{id}`. Clients send corrections only to servers that advertise it.
 pub const DRAWER_CORRECTIONS_V1_CAPABILITY: &str = "drawer_corrections_v1";
 
+/// `/v1/info` capability (issue #88): the server accepts `POST /v1/drawers/moves`, which moves
+/// one drawer to another wing and/or room with the rules of the local
+/// `agentpalace_move_drawer` tool. Clients send moves only to servers that advertise it.
+pub const DRAWER_MOVES_V1_CAPABILITY: &str = "drawer_moves_v1";
+
 // ─── Drawer search ────────────────────────────────────────────────────────────
 
 /// Request body for `POST /drawers/search`.
@@ -309,6 +314,35 @@ pub struct DrawerCorrectionRequest {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_drawer_id: Option<String>,
+}
+
+// ─── Drawer moves ─────────────────────────────────────────────────────────────
+
+/// Request body for `POST /v1/drawers/moves` (issue #88): move one drawer to another wing
+/// and/or room, keeping its ID.
+///
+/// The members mirror the `agentpalace_move_drawer` MCP tool. Sent only to servers that
+/// advertise [`DRAWER_MOVES_V1_CAPABILITY`]. The response is the tool's result object:
+/// `success: true` with `moved`, `drawer_id`, `wing`, `room`, `from_wing` and `from_room`, or
+/// `success: false` with a `reason` (`not_found`, `target_not_movable`,
+/// `drawer_in_correction`). Invalid input is HTTP 400.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DrawerMoveRequest {
+    /// The drawer to move.
+    pub drawer_id: String,
+    /// The destination wing.
+    pub wing: String,
+    /// The destination room; absent keeps the drawer's room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    /// Client-declared agent name, recorded as the caller-asserted actor of the change events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_by: Option<String>,
+    /// Caller's operation identity (a replicated move sends its outbox operation ID). Validated
+    /// like any other `operation_id`; no receipt is kept, because a move to where the drawer
+    /// already is answers `moved: false` and writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 // ─── Add drawer ───────────────────────────────────────────────────────────────
@@ -1412,6 +1446,28 @@ mod tests {
         );
         let decoded: DrawerCorrectionRequest = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn drawer_move_request_omits_absent_members_and_round_trips() {
+        let sparse = DrawerMoveRequest {
+            drawer_id: "drawer_a".to_owned(),
+            wing: "wing_b".to_owned(),
+            ..DrawerMoveRequest::default()
+        };
+        let value = serde_json::to_value(&sparse).unwrap();
+        assert_eq!(value, serde_json::json!({"drawer_id": "drawer_a", "wing": "wing_b"}));
+        assert_eq!(serde_json::from_value::<DrawerMoveRequest>(value).unwrap(), sparse);
+
+        let full = DrawerMoveRequest {
+            room: Some("archive".to_owned()),
+            moved_by: Some("tidier".to_owned()),
+            operation_id: Some("op-1".to_owned()),
+            ..sparse
+        };
+        let decoded: DrawerMoveRequest =
+            serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(decoded, full);
     }
 
     #[test]

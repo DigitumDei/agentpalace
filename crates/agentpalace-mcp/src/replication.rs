@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agentpalace_federation::{
-    AddDrawerRequest, DrawerCorrectionRequest, KgAddFactRequest, KgInvalidateRequest,
+    AddDrawerRequest, DrawerCorrectionRequest, DrawerMoveRequest, KgAddFactRequest,
+    KgInvalidateRequest,
 };
 use agentpalace_remote::{RemoteApi, RemoteError};
 use agentpalace_storage::{OutboxOperation, OutboxStore, RevisionedWrite};
@@ -49,16 +50,24 @@ pub(crate) enum ReplicationMutation {
     DrawerCorrection {
         request: DrawerCorrectionRequest,
     },
+    /// A move committed locally between two `write: both` wings of the same remote (issue
+    /// #88). The request names the destination wing and room explicitly, so the remote copy
+    /// ends where the local one did. Its ordering key is the drawer ID, so it is delivered
+    /// after the drawer's own queued add.
+    DrawerMove {
+        request: DrawerMoveRequest,
+    },
 }
 
 /// Why one delivery attempt did not complete.
 enum DeliveryFailure {
     /// A transport or protocol error; retried when [`RemoteError::is_retryable`].
     Remote(RemoteError),
-    /// The remote refused a replicated correction because these targets are not there.
+    /// The remote refused a replicated correction (or move) because these targets (or the
+    /// moved drawer) are not there.
     TargetsMissing { target_ids: Vec<String> },
-    /// The remote refused a replicated correction for any other reason: permanent, and the
-    /// local correction stays as it is.
+    /// The remote refused a replicated correction or move for any other reason: permanent,
+    /// and the local correction or move stays as it is.
     Refused(String),
 }
 
@@ -313,6 +322,9 @@ async fn deliver_outcome(
         })?;
     let mut request = match mutation {
         ReplicationMutation::DrawerCorrection { request } => request,
+        ReplicationMutation::DrawerMove { request } => {
+            return deliver_move(remote, operation, request).await;
+        }
         other => {
             return deliver_mutation(remote, operation, &info, other)
                 .await
@@ -341,6 +353,34 @@ async fn deliver_outcome(
             operation.destination_remote
         )))
     }
+}
+
+/// Deliver a replicated move (issue #88). Success, including `moved: false` (the remote copy is
+/// already there, as after a replay), completes it. `not_found` is the "target missing" rule of
+/// corrections: retried while this outbox still holds an undelivered write that creates the
+/// drawer on that remote, otherwise permanent. Any other refusal is permanent. The local move
+/// is never rolled back. The client refuses a remote without `drawer_moves_v1` before sending
+/// anything; that is a terminal `CapabilityMissing`.
+async fn deliver_move(
+    remote: &dyn RemoteApi,
+    operation: &OutboxOperation,
+    mut request: DrawerMoveRequest,
+) -> Result<(), DeliveryFailure> {
+    request.operation_id = Some(operation.operation_id.clone());
+    let drawer_id = request.drawer_id.clone();
+    let answer = remote.move_drawer(request).await?;
+    if answer["success"] == true {
+        return Ok(());
+    }
+    let reason = answer["reason"].as_str().unwrap_or("unknown").to_owned();
+    if reason == "not_found" {
+        return Err(DeliveryFailure::TargetsMissing { target_ids: vec![drawer_id] });
+    }
+    let message = answer["message"].as_str().unwrap_or_default();
+    Err(DeliveryFailure::Refused(format!(
+        "remote `{}` refused the replicated move of `{drawer_id}` (reason `{reason}`): {message}",
+        operation.destination_remote
+    )))
 }
 
 async fn deliver_mutation(
@@ -425,11 +465,13 @@ async fn deliver_mutation(
             request.operation_id = Some(operation.operation_id.clone());
             remote.kg_invalidate(request).await.map(|_| ())
         }
-        // Delivered by `deliver_outcome`, which reads the correction's own answer.
-        ReplicationMutation::DrawerCorrection { .. } => Err(RemoteError::InvalidConfig {
-            remote: operation.destination_remote.clone(),
-            message: "drawer corrections are delivered by deliver_outcome".to_owned(),
-        }),
+        // Delivered by `deliver_outcome`, which reads the correction's (or move's) own answer.
+        ReplicationMutation::DrawerCorrection { .. } | ReplicationMutation::DrawerMove { .. } => {
+            Err(RemoteError::InvalidConfig {
+                remote: operation.destination_remote.clone(),
+                message: "drawer corrections and moves are delivered by deliver_outcome".to_owned(),
+            })
+        }
     }
 }
 
@@ -962,6 +1004,145 @@ mod tests {
         assert!(claim_one(&outbox, "hub").unwrap().is_none());
         let untouched = remote.get_drawer(&present).await.unwrap();
         assert!(untouched["corrections"].as_array().is_none_or(Vec::is_empty), "{untouched}");
+        handle.abort();
+    }
+
+    // ─── Replicated drawer moves (issue #88) ─────────────────────────────────────
+
+    fn drawer_move(drawer_id: &str, wing: &str, room: &str) -> ReplicationMutation {
+        ReplicationMutation::DrawerMove {
+            request: DrawerMoveRequest {
+                drawer_id: drawer_id.into(),
+                wing: wing.into(),
+                room: Some(room.into()),
+                moved_by: Some("tester".into()),
+                operation_id: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_move_queued_behind_an_undelivered_add_lands_in_the_new_wing() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let id = "drawer_wing_corr_facts_000000000000000000000000000000a8";
+        let path = directory.path().join("outbox.sqlite3");
+        let outbox = OutboxStore::new(&path);
+        outbox.ensure_schema().unwrap();
+        // The add names the old wing, as the local add staged it; the move follows it in the
+        // drawer's ordering group.
+        let add = queue(
+            &outbox,
+            "drawer-add:a8",
+            "drawer_added",
+            id,
+            id,
+            ReplicationMutation::DrawerAdd { request: add_request("the standup moved to ten", Some(id)) },
+        );
+        let moved = queue(&outbox, "drawer-move:a8", "drawer_move", id, id, drawer_move(id, "wing_moved", "archive"));
+        let metrics = PhaseMeter::default();
+
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, add.operation_id, "the add is delivered first");
+        assert!(claim_one(&outbox, "hub").unwrap().is_none(), "the move waits behind its add");
+        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        assert_eq!(state_of(&outbox, &add), OutboxState::Replicated);
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, moved.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        assert_eq!(state_of(&outbox, &moved), OutboxState::Replicated);
+
+        let held = remote.get_drawer(id).await.unwrap();
+        assert_eq!((held["wing"].as_str(), held["room"].as_str()), (Some("wing_moved"), Some("archive")), "{held}");
+        // Delivered again (a lost acknowledgement), the move is a harmless `moved: false`.
+        deliver(&remote, &moved).await.unwrap();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_move_waits_while_a_queued_add_creating_its_drawer_is_undelivered() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let id = "drawer_wing_corr_facts_000000000000000000000000000000b8";
+        let path = directory.path().join("outbox.sqlite3");
+        let outbox = OutboxStore::new(&path);
+        outbox.ensure_schema().unwrap();
+        // Different ordering keys, so the move is claimed before the add that creates its drawer.
+        let moved = queue(&outbox, "drawer-move:b8", "drawer_move", id, "elsewhere", drawer_move(id, "wing_moved", "facts"));
+        let add = queue(
+            &outbox,
+            "drawer-add:b8",
+            "drawer_added",
+            id,
+            id,
+            ReplicationMutation::DrawerAdd { request: add_request("the retro is on thursdays", Some(id)) },
+        );
+        let metrics = PhaseMeter::default();
+
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, moved.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        let waiting = outbox.get_operation(&moved.operation_id).unwrap().unwrap();
+        assert_eq!(waiting.state, OutboxState::Retryable, "{waiting:?}");
+        assert!(waiting.last_error.as_deref().unwrap_or_default().contains(id), "{waiting:?}");
+
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, add.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        make_retries_due(&path);
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, moved.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        assert_eq!(state_of(&outbox, &moved), OutboxState::Replicated);
+        assert_eq!(remote.get_drawer(id).await.unwrap()["wing"], "wing_moved");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_move_whose_drawer_never_arrives_or_is_refused_is_a_dead_letter() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let path = directory.path().join("outbox.sqlite3");
+        let outbox = OutboxStore::new(&path);
+        outbox.ensure_schema().unwrap();
+        let metrics = PhaseMeter::default();
+
+        // Nothing queued creates the drawer: permanent.
+        let absent = "drawer_wing_corr_facts_000000000000000000000000000000c8";
+        let lost = queue(&outbox, "drawer-move:c8", "drawer_move", absent, absent, drawer_move(absent, "wing_moved", "facts"));
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        let failed = outbox.get_operation(&lost.operation_id).unwrap().unwrap();
+        assert_eq!(failed.state, OutboxState::Failed, "{failed:?}");
+        assert!(failed.last_error.as_deref().unwrap_or_default().contains(absent), "{failed:?}");
+        assert!(outbox.list_failed(10).unwrap().iter().any(|operation| operation.operation_id == lost.operation_id));
+
+        // The remote copy was corrected directly: `drawer_in_correction` is permanent too, and
+        // the remote copy stays where it is.
+        let held = hub_drawer(&remote, "the demo is on the first friday").await;
+        let corrected = remote
+            .correct_drawer(DrawerCorrectionRequest {
+                reason: "no demo this month".into(),
+                kind: Some("retracted".into()),
+                targets: vec![held.clone()],
+                ..DrawerCorrectionRequest::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(corrected["success"], true, "{corrected}");
+        let refused = queue(&outbox, "drawer-move:d8", "drawer_move", &held, &held, drawer_move(&held, "wing_moved", "facts"));
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        let failed = outbox.get_operation(&refused.operation_id).unwrap().unwrap();
+        assert_eq!(failed.state, OutboxState::Failed, "{failed:?}");
+        assert!(failed.last_error.as_deref().unwrap_or_default().contains("drawer_in_correction"), "{failed:?}");
+        assert_eq!(remote.get_drawer(&held).await.unwrap()["wing"], "wing_corr");
         handle.abort();
     }
 }

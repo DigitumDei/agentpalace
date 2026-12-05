@@ -251,12 +251,20 @@ source-backed drawers, which the next mining run would recreate in their old pla
 `correction_id`). Moving into the `diary` room or the `wing_agents` wing is an invalid argument.
 A move records two `drawer_moved` change events, `direction: "out"` in the old wing and room and
 `direction: "in"` in the new, each naming only its own side; wake-up shows them as "moved drawer
-X out of wing/room" and "into wing/room". Moves are local-only: a source or destination wing
-routed to write remotely (`remote` or `write: both`) is refused as an invalid argument. There is
-no HTTP route, CLI command or wing-level rename for moves in this release. When
-`agentpalace_add_drawer` refuses an exact copy held by a local drawer in another wing, the
-refusal's `hint` names `agentpalace_move_drawer`; duplicate detection itself is unchanged and
-stays palace-wide. See [Mined-Storage.md](Mined-Storage.md#moving-a-drawer).
+X out of wing/room" and "into wing/room". A move never changes which palaces hold a drawer, so
+the drawer's wing and the destination wing must be stored in the same palaces: two local wings
+move locally; two wings routed `remote` to the same remote send the move to that remote
+(`POST /v1/drawers/moves`, which must advertise `drawer_moves_v1` or nothing is sent), and its
+answer is returned with `applied_to`; two `write: both` wings of the same remote move locally and
+replicate the move through the outbox (a remote known to lack the capability is refused before
+anything is stored). Any other pair is refused with `reason: "cross_palace_move"` and nothing is
+stored. The tool takes an optional `from_wing` for a drawer only a remote holds; it never
+overrides the wing of a drawer the local palace holds (`drawer_in_another_wing`). There is no CLI
+command or wing-level rename for moves in this release. When `agentpalace_add_drawer` refuses an
+exact copy held by a local drawer in another wing, the refusal's `hint` names
+`agentpalace_move_drawer` when that move would be supported; duplicate detection itself is
+unchanged and stays palace-wide. See [Mined-Storage.md](Mined-Storage.md#moving-a-drawer) and
+[Federation.md](Federation.md#drawer-moves-drawer_moves_v1).
 
 `agentpalace_diary_update` replaces a diary entry's body and/or summary in place,
 keeping its id; diary reads and wake-up order and window entries by their last update

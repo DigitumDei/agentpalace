@@ -152,6 +152,14 @@ advertises `drawer_corrections_v1`, so a client of a demo hub sees the capabilit
 `404 Not Found` from the route. Adding it to the allowlist needs the same contract review as the
 other rows.
 
+`POST /v1/drawers/moves` (issue #88, `write` on the drawer's current wing and on the destination
+wing; see [Federation.md](Federation.md#drawer-moves-drawer_moves_v1)) is a 36th production
+registration in `build_router`, in the same position: not in the table, so the demo gateway
+rejects it, while `GET /v1/info` advertises `drawer_moves_v1`. A client of a demo hub sees the
+capability but gets `404 Not Found` from the route; a `write: both` move to a demo hub is
+therefore moved locally and its outbox operation fails permanently (a dead letter in
+`agentpalace_status`). Adding it to the allowlist needs the same contract review as the other rows.
+
 Each numbered route specification below preserves the same contract fields:
 operation privilege and scope authorization, request and retrieval surfaces,
 durable store, receipt/idempotency behavior, crash/recovery invariant, and the

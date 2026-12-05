@@ -11,7 +11,8 @@
 //! After the write, two `drawer_moved` change events are appended in one SQLite transaction:
 //! one in the old wing and room (`direction: "out"`), one in the new (`direction: "in"`). Each
 //! carries only its own side's wing and room, so a reader whose token is scoped to one wing
-//! does not learn the other wing's name from the change feed. A crash between the LanceDB write
+//! does not learn the other wing's name from the change feed. A move made through a federation
+//! server also records who made it under `by` in both events. A crash between the LanceDB write
 //! and that transaction leaves a moved drawer with no events.
 //!
 //! Only authored drawers move. Diary entries (their summary rows are tied to the entry) and
@@ -53,6 +54,11 @@ pub struct DrawerMove {
     pub room: Option<RoomId>,
     /// Caller-asserted label recorded as the actor of the change events.
     pub moved_by: String,
+    /// Who moved it, when more is known than `moved_by`: a move through a federation server
+    /// records the authenticated owner, the token as credential and the asserted agent here
+    /// (the `by` shape of a correction). Added to both events' details as `by`; `None` leaves
+    /// the details as `wing`, `room` and `direction` only.
+    pub by: Option<serde_json::Value>,
 }
 
 /// Why a drawer is not movable.
@@ -193,7 +199,12 @@ impl StorageEngine {
         }
 
         let event_error = self
-            .append_move_events(&moved.id, &request.moved_by, (&from_wing, &from_room), (&wing, &room))
+            .append_move_events(
+                &moved.id,
+                (&request.moved_by, request.by.as_ref()),
+                (&from_wing, &from_room),
+                (&wing, &room),
+            )
             .err()
             .map(|error| error.to_string());
         Ok(MoveDrawerOutcome::Moved { from_wing, from_room, wing, room, event_error })
@@ -227,20 +238,24 @@ impl StorageEngine {
     fn append_move_events(
         &self,
         drawer_id: &DrawerId,
-        moved_by: &str,
+        (moved_by, by): (&str, Option<&serde_json::Value>),
         from: (&WingId, &RoomId),
         to: (&WingId, &RoomId),
     ) -> Result<()> {
         let now = OffsetDateTime::now_utc();
-        let event = |direction: &str, (wing, room): (&WingId, &RoomId), occurred_at| ChangeEvent {
-            event_type: EVENT_DRAWER_MOVED.to_owned(),
-            occurred_at,
-            entity_id: drawer_id.as_str().to_owned(),
-            actor: Some(moved_by.to_owned()),
-            details_json: Some(
-                json!({"wing": wing.as_str(), "room": room.as_str(), "direction": direction})
-                    .to_string(),
-            ),
+        let event = |direction: &str, (wing, room): (&WingId, &RoomId), occurred_at| {
+            let mut details =
+                json!({"wing": wing.as_str(), "room": room.as_str(), "direction": direction});
+            if let Some(by) = by {
+                details["by"] = by.clone();
+            }
+            ChangeEvent {
+                event_type: EVENT_DRAWER_MOVED.to_owned(),
+                occurred_at,
+                entity_id: drawer_id.as_str().to_owned(),
+                actor: Some(moved_by.to_owned()),
+                details_json: Some(details.to_string()),
+            }
         };
         let mut connection = self.operational_store().open_connection()?;
         connection.busy_timeout(WRITE_BUSY_TIMEOUT)?;
@@ -342,6 +357,7 @@ mod tests {
             wing: wing(wing_name),
             room: room_name.map(room),
             moved_by: "mover".to_owned(),
+            by: None,
         }
     }
 
@@ -468,6 +484,21 @@ mod tests {
         assert_eq!(into.0, "drawer_wing_alpha_notes_1");
         assert_eq!(out.1, json!({"wing": "wing_alpha", "room": "notes", "direction": "out"}));
         assert_eq!(into.1, json!({"wing": "wing_beta", "room": "archive", "direction": "in"}));
+    }
+
+    #[tokio::test]
+    async fn a_known_actor_is_recorded_as_by_on_both_events() {
+        let (_dir, engine) = open().await;
+        file(&engine, &drawer("drawer_by", "wing_alpha", "notes", "mcp")).await;
+        let by = json!({"owner": {"status": "unknown"}, "credential": {"name": "token-a"}, "agent": null});
+        let mut move_request = request("drawer_by", "wing_beta", None);
+        move_request.by = Some(by.clone());
+        engine.move_drawer(&move_request).await.unwrap();
+        let events = move_events(&engine);
+        assert_eq!(events.len(), 2, "{events:?}");
+        for (_, details) in &events {
+            assert_eq!(details["by"], by, "{details}");
+        }
     }
 
     #[tokio::test]

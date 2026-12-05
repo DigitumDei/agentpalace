@@ -5709,3 +5709,432 @@ async fn a_mistaken_wing_never_sends_a_local_correction_to_a_remote() {
     assert_eq!(read["corrections"][0]["correction_id"], correction_id.as_str(), "{read}");
     assert!(read["corrections"][0]["withdrawn"].is_null(), "nothing was stored: {read}");
 }
+
+
+// ─── Drawer moves across palaces (issue #88) ─────────────────────────────────
+
+/// A stub remote advertising `capabilities` that counts every request it receives and every
+/// request to `POST /v1/drawers/moves`; returns its address and the two counters.
+async fn spawn_counting_stub(
+    capabilities: &'static [&'static str],
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let all = std::sync::Arc::new(AtomicUsize::new(0));
+    let moves = std::sync::Arc::new(AtomicUsize::new(0));
+    let (info_hits, move_hits, move_all, fallback_hits) = (all.clone(), moves.clone(), all.clone(), all.clone());
+    let app = axum::Router::new()
+        .route(
+            "/v1/info",
+            axum::routing::get(move || {
+                let info_hits = info_hits.clone();
+                async move {
+                    info_hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"server_version": "stub", "federation_api_version": 1,
+                        "embedding_profile": "balanced", "capabilities": capabilities}))
+                }
+            }),
+        )
+        .route(
+            "/v1/drawers/moves",
+            axum::routing::post(move || {
+                let (move_hits, move_all) = (move_hits.clone(), move_all.clone());
+                async move {
+                    move_hits.fetch_add(1, Ordering::SeqCst);
+                    move_all.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"success": true, "moved": true}))
+                }
+            }),
+        )
+        .fallback(move || {
+            let fallback_hits = fallback_hits.clone();
+            async move {
+                fallback_hits.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({"error": "not_found"})))
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, all, moves)
+}
+
+fn wing_rule(remote: &str, write: WriteTarget) -> ResolvedRouteRule {
+    ResolvedRouteRule { mode: RouteMode::Combined, remote: Some(remote.to_owned()), write }
+}
+
+/// File a drawer through the tool and return its ID.
+async fn add_drawer_via_tool(
+    server: &McpServer<DeterministicStubProvider>,
+    wing: &str,
+    room: &str,
+    content: &str,
+) -> String {
+    let add = call_tool(
+        server,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": wing, "room": room, "content": content, "added_by": "e2e",
+               "allow_near_duplicate": true}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    add["drawer_id"].as_str().unwrap().to_owned()
+}
+
+/// The local palace's own answer for a drawer: its `(wing, room)`, read through
+/// `agentpalace_get_drawer`, which answers from the local palace first.
+async fn local_place(server: &McpServer<DeterministicStubProvider>, drawer_id: &str) -> (String, String) {
+    let read = call_tool(server, 2, "agentpalace_get_drawer", json!({"drawer_id": drawer_id})).await;
+    assert_eq!(read["origin"], "local", "{read}");
+    (
+        read["drawer"]["wing"].as_str().unwrap().to_owned(),
+        read["drawer"]["room"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Two wings written to the same remote palace: the move is sent there, whether or not the
+/// local palace holds a copy of the drawer, and the remote answers.
+#[tokio::test]
+async fn a_move_between_remote_wings_is_made_on_the_remote() {
+    let hub_dir = TempDir::new().unwrap();
+    let local_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let rules = || {
+        BTreeMap::from([
+            ("wing_mra".to_owned(), combined_wing_rule_remote_write()),
+            ("wing_mrb".to_owned(), combined_wing_rule_remote_write()),
+        ])
+    };
+
+    // A stale local copy: filed while the wing was local, and on the hub under the same ID.
+    let before = mcp_server_with_hub(&local_dir, &hub_url, BTreeMap::new(), RouteMode::Local, None).await;
+    let copied = add_drawer_via_tool(&before, "wing_mra", "facts", "the session diary ops sync runs daily").await;
+    drop(before);
+    let hub = hub_client(&hub_url);
+    let filed = hub
+        .add_drawer(agentpalace_federation::AddDrawerRequest {
+            wing: "wing_mra".to_owned(),
+            room: "facts".to_owned(),
+            content: "the session diary ops sync runs daily".to_owned(),
+            source_file: None,
+            added_by: Some("e2e".to_owned()),
+            drawer_id: Some(copied.clone()),
+            operation_id: None,
+            allow_near_duplicate: true,
+            source_author: None,
+            source_refs: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(filed.success);
+
+    let server = mcp_server_with_hub(&local_dir, &hub_url, rules(), RouteMode::Local, None).await;
+    // Filed through the tool, so only the hub holds it.
+    let remote_only = add_drawer_via_tool(&server, "wing_mra", "facts", "the auth migration parity window closes friday").await;
+    assert!(hub_drawer_state(&hub_url, &remote_only).await.is_some());
+
+    // Not held locally and no `from_wing`: `not_found`, with a hint naming `from_wing`.
+    let missing = call_tool(&server, 3, "agentpalace_move_drawer", json!({"drawer_id": remote_only, "wing": "wing_mrb"})).await;
+    assert_eq!(missing["success"], false, "{missing}");
+    assert_eq!(missing["reason"], "not_found", "{missing}");
+    assert!(missing["hint"].as_str().unwrap().contains("from_wing"), "{missing}");
+    assert_eq!(hub_drawer_state(&hub_url, &remote_only).await.unwrap()["wing"], "wing_mra");
+
+    let moved = call_tool(
+        &server,
+        4,
+        "agentpalace_move_drawer",
+        json!({"drawer_id": remote_only, "wing": "wing_mrb", "room": "archive", "from_wing": "wing_mra",
+               "moved_by": "tidier"}),
+    )
+    .await;
+    assert_eq!(moved["success"], true, "{moved}");
+    assert_eq!(moved["moved"], true, "{moved}");
+    assert_eq!(moved["applied_to"], "remote:hub", "{moved}");
+    assert_eq!(moved["origin"], "hub", "{moved}");
+    assert!(moved.get("replication").is_none(), "{moved}");
+    let held = hub_drawer_state(&hub_url, &remote_only).await.unwrap();
+    assert_eq!((held["wing"].as_str(), held["room"].as_str()), (Some("wing_mrb"), Some("archive")), "{held}");
+
+    // Held locally too: the local wing routes it, the remote answers, the local copy stays.
+    let moved = call_tool(&server, 5, "agentpalace_move_drawer", json!({"drawer_id": copied, "wing": "wing_mrb"})).await;
+    assert_eq!(moved["success"], true, "{moved}");
+    assert_eq!(moved["applied_to"], "remote:hub", "{moved}");
+    assert_eq!(hub_drawer_state(&hub_url, &copied).await.unwrap()["wing"], "wing_mrb");
+    assert_eq!(local_place(&server, &copied).await, ("wing_mra".to_owned(), "facts".to_owned()));
+}
+
+/// A `from_wing` that disagrees with the wing the local palace holds the drawer in is refused
+/// locally: nothing reaches the remote that wing is routed to.
+#[tokio::test]
+async fn a_mistaken_from_wing_never_sends_a_local_drawer_to_a_remote() {
+    let (addr, all, moves) = spawn_counting_stub(&["drawers", "idempotent_mutations", "drawer_moves_v1"]).await;
+    let local_dir = TempDir::new().unwrap();
+    let rules = BTreeMap::from([
+        ("wing_mfar".to_owned(), combined_wing_rule_remote_write()),
+        ("wing_mfar2".to_owned(), combined_wing_rule_remote_write()),
+    ]);
+    let server = mcp_server_with_hub(&local_dir, &format!("http://{addr}"), rules, RouteMode::Local, None).await;
+    let id = add_drawer_via_tool(&server, "wing_mnear", "facts", "the session diary ops review is on fridays").await;
+    let seen = all.load(std::sync::atomic::Ordering::SeqCst);
+
+    let refused = call_tool(
+        &server,
+        3,
+        "agentpalace_move_drawer",
+        json!({"drawer_id": id, "wing": "wing_mfar2", "from_wing": "wing_mfar"}),
+    )
+    .await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(refused["reason"], "drawer_in_another_wing", "{refused}");
+    let mut rest = refused.clone();
+    rest.as_object_mut().unwrap().remove("drawer_id");
+    assert!(!rest.to_string().contains("wing_mnear"), "names nothing but the fact: {refused}");
+    assert_eq!(moves.load(std::sync::atomic::Ordering::SeqCst), 0, "no move reached the remote");
+    assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "no request reached the remote");
+    assert_eq!(local_place(&server, &id).await, ("wing_mnear".to_owned(), "facts".to_owned()));
+}
+
+/// Two `write: both` wings of one remote: the local move commits, then the outbox moves the
+/// remote copy, and both palaces agree on wing and room.
+#[tokio::test]
+async fn a_move_between_both_wings_moves_locally_and_replicates() {
+    let hub_dir = TempDir::new().unwrap();
+    let local_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let rules = BTreeMap::from([
+        ("wing_mba".to_owned(), combined_wing_rule_both_write()),
+        ("wing_mbb".to_owned(), combined_wing_rule_both_write()),
+    ]);
+    let server = mcp_server_with_hub(&local_dir, &hub_url, rules, RouteMode::Local, None).await;
+    let id = add_drawer_via_tool(&server, "wing_mba", "facts", "the auth migration parity report is weekly").await;
+    wait_for_hub_drawer_state(&hub_url, &id, "the replicated add", |_| true).await;
+
+    let moved = call_tool(
+        &server,
+        3,
+        "agentpalace_move_drawer",
+        json!({"drawer_id": id, "wing": "wing_mbb", "room": "archive", "moved_by": "tidier"}),
+    )
+    .await;
+    assert_eq!(moved["success"], true, "{moved}");
+    assert_eq!(moved["moved"], true, "{moved}");
+    assert_eq!(moved["replication"]["remote"], "hub", "{moved}");
+    assert_eq!(moved["replication"]["status"], "queued", "{moved}");
+    assert_eq!(local_place(&server, &id).await, ("wing_mbb".to_owned(), "archive".to_owned()));
+    let held = wait_for_hub_drawer_state(&hub_url, &id, "the replicated move", |state| state["wing"] == "wing_mbb").await;
+    assert_eq!(held["room"], "archive", "{held}");
+
+    // Already there: `moved: false`, nothing queued.
+    let again = call_tool(&server, 4, "agentpalace_move_drawer", json!({"drawer_id": id, "wing": "wing_mbb"})).await;
+    assert_eq!(again["moved"], false, "{again}");
+    assert!(again.get("replication").is_none(), "{again}");
+}
+
+/// A move queued behind its drawer's still-undelivered add, both queued while the remote was
+/// unreachable, survives a restart: the reopened palace delivers the add (which names the old
+/// wing) and then the move, and the drawer ends in the new wing on the remote.
+#[tokio::test]
+async fn a_move_queued_behind_an_undelivered_add_survives_a_restart_and_lands_in_the_new_wing() {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let hub_url = format!("http://{addr}");
+    let local_dir = TempDir::new().unwrap();
+    let rules = || {
+        BTreeMap::from([
+            ("wing_mqa".to_owned(), combined_wing_rule_both_write()),
+            ("wing_mqb".to_owned(), combined_wing_rule_both_write()),
+        ])
+    };
+
+    let first = McpServer::from_parts(
+        correction_config(&local_dir, &hub_url, rules()),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let id = add_drawer_via_tool(&first, "wing_mqa", "facts", "the rust cli release checklist has nine steps").await;
+    let moved = call_tool(&first, 3, "agentpalace_move_drawer", json!({"drawer_id": id, "wing": "wing_mqb", "room": "done"})).await;
+    assert_eq!(moved["success"], true, "an unreachable remote does not block the local move: {moved}");
+    assert_eq!(moved["replication"]["status"], "queued", "{moved}");
+    drop(first);
+
+    let hub_dir = TempDir::new().unwrap();
+    let (router, _state) = build_router(
+        server_config(&hub_dir),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+        TokenRegistry::load(write_token_file(&hub_dir)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let palace = local_dir.path().join("palace");
+
+    let second = McpServer::from_parts(
+        correction_config(&local_dir, &hub_url, rules()),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        expire_retry_backoff(&palace);
+        if let Some(state) = hub_drawer_state(&hub_url, &id).await
+            && state["wing"] == "wing_mqb"
+        {
+            assert_eq!(state["room"], "done", "{state}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the add and the move queued before the restart; status: {}",
+            status_of(&second).await["replication"]
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(local_place(&second, &id).await, ("wing_mqb".to_owned(), "done".to_owned()));
+    drop(second);
+}
+
+/// A replicated move whose drawer never reaches the remote, with nothing queued that would
+/// create it, is a dead letter in `agentpalace_status`; the local move stands.
+#[tokio::test]
+async fn a_move_whose_drawer_never_reaches_the_remote_is_a_dead_letter_and_the_local_move_stands() {
+    let hub_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let local_dir = TempDir::new().unwrap();
+
+    // Filed while the wing was local, so the drawer was never replicated.
+    let before = McpServer::from_parts(
+        correction_config(&local_dir, &hub_url, BTreeMap::new()),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let id = add_drawer_via_tool(&before, "wing_mda", "facts", "the rust cli reads its config at startup").await;
+    drop(before);
+
+    let server = McpServer::from_parts(
+        correction_config(
+            &local_dir,
+            &hub_url,
+            BTreeMap::from([
+                ("wing_mda".to_owned(), combined_wing_rule_both_write()),
+                ("wing_mdb".to_owned(), combined_wing_rule_both_write()),
+            ]),
+        ),
+        DeterministicStubProvider::new(EmbeddingProfile::Balanced),
+    )
+    .await
+    .unwrap();
+    let moved = call_tool(&server, 3, "agentpalace_move_drawer", json!({"drawer_id": id, "wing": "wing_mdb"})).await;
+    assert_eq!(moved["success"], true, "the local move stands: {moved}");
+    let operation_id = moved["replication"]["operation_id"].as_str().unwrap().to_owned();
+    wait_for_status(&server, "the move to be a dead letter", |status| {
+        status_has_terminal_failure(status, &operation_id)
+    })
+    .await;
+    assert!(hub_drawer_state(&hub_url, &id).await.is_none());
+    assert_eq!(local_place(&server, &id).await, ("wing_mdb".to_owned(), "facts".to_owned()));
+}
+
+/// Every pair of wings not stored in the same palaces is refused with `cross_palace_move`:
+/// nothing is stored locally and no remote receives any request.
+#[tokio::test]
+async fn every_unsupported_pair_of_wings_is_refused_and_reaches_no_remote() {
+    let caps: &'static [&'static str] = &["drawers", "idempotent_mutations", "drawer_moves_v1"];
+    let (hub_addr, hub_all, _) = spawn_counting_stub(caps).await;
+    let (other_addr, other_all, _) = spawn_counting_stub(caps).await;
+    let (hub_url, other_url) = (format!("http://{hub_addr}"), format!("http://{other_addr}"));
+    let remotes = [("hub", hub_url.as_str()), ("other", other_url.as_str())];
+    let local_dir = TempDir::new().unwrap();
+
+    // Local drawers in each wing that has a local copy, filed while every wing was local.
+    let setup =
+        mcp_server_with_hub_multi(&local_dir, &remotes, BTreeMap::new(), BTreeMap::new(), RouteMode::Local).await;
+    let in_local = add_drawer_via_tool(&setup, "wing_xl", "facts", "the session diary ops plan is local").await;
+    let in_both = add_drawer_via_tool(&setup, "wing_xb", "facts", "the auth migration parity plan is shared").await;
+    let in_other_both =
+        add_drawer_via_tool(&setup, "wing_xob", "facts", "the rust cli parity plan is shared elsewhere").await;
+    drop(setup);
+
+    let rules = BTreeMap::from([
+        ("wing_xr".to_owned(), wing_rule("hub", WriteTarget::Remote)),
+        ("wing_xb".to_owned(), wing_rule("hub", WriteTarget::Both)),
+        ("wing_xor".to_owned(), wing_rule("other", WriteTarget::Remote)),
+        ("wing_xob".to_owned(), wing_rule("other", WriteTarget::Both)),
+    ]);
+    let server = mcp_server_with_hub_multi(&local_dir, &remotes, rules, BTreeMap::new(), RouteMode::Local).await;
+    let counts = || {
+        (
+            hub_all.load(std::sync::atomic::Ordering::SeqCst),
+            other_all.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    };
+    let seen = counts();
+
+    let remote_only = "drawer_wing_xr_facts_00000000000000000000000000000001";
+    let rows = [
+        ("local to remote", json!({"drawer_id": in_local, "wing": "wing_xr"})),
+        ("local to both", json!({"drawer_id": in_local, "wing": "wing_xb"})),
+        ("both to local", json!({"drawer_id": in_both, "wing": "wing_xl"})),
+        ("both to remote", json!({"drawer_id": in_both, "wing": "wing_xr"})),
+        ("both to a both wing of another remote", json!({"drawer_id": in_both, "wing": "wing_xob"})),
+        ("both of another remote to remote", json!({"drawer_id": in_other_both, "wing": "wing_xor"})),
+        ("remote to local", json!({"drawer_id": remote_only, "wing": "wing_xl", "from_wing": "wing_xr"})),
+        ("remote to both", json!({"drawer_id": remote_only, "wing": "wing_xb", "from_wing": "wing_xr"})),
+        ("remote to another remote", json!({"drawer_id": remote_only, "wing": "wing_xor", "from_wing": "wing_xr"})),
+    ];
+    for (row, arguments) in rows {
+        let refused = call_tool(&server, 3, "agentpalace_move_drawer", arguments).await;
+        assert_eq!(refused["success"], false, "{row}: {refused}");
+        assert_eq!(refused["reason"], "cross_palace_move", "{row}: {refused}");
+        assert!(refused["message"].as_str().unwrap().contains("same palaces"), "{row}: {refused}");
+    }
+    assert_eq!(counts(), seen, "no remote received any request");
+    assert_eq!(local_place(&server, &in_local).await, ("wing_xl".to_owned(), "facts".to_owned()));
+    assert_eq!(local_place(&server, &in_both).await, ("wing_xb".to_owned(), "facts".to_owned()));
+    assert_eq!(local_place(&server, &in_other_both).await, ("wing_xob".to_owned(), "facts".to_owned()));
+}
+
+/// A remote without `drawer_moves_v1`: a move between its `remote` wings is refused before
+/// anything is sent, and a move between its `write: both` wings is refused before anything is
+/// stored locally.
+#[tokio::test]
+async fn an_older_remote_without_drawer_moves_is_refused_before_anything_is_sent_or_stored() {
+    let (addr, _, moves) = spawn_counting_stub(&["drawers", "idempotent_mutations", "drawer_corrections_v1"]).await;
+    let hub_url = format!("http://{addr}");
+    let local_dir = TempDir::new().unwrap();
+    let setup = mcp_server_with_hub(&local_dir, &hub_url, BTreeMap::new(), RouteMode::Local, None).await;
+    let in_both = add_drawer_via_tool(&setup, "wing_oba", "facts", "the session diary ops audit is quarterly").await;
+    drop(setup);
+
+    let rules = BTreeMap::from([
+        ("wing_ora".to_owned(), combined_wing_rule_remote_write()),
+        ("wing_orb".to_owned(), combined_wing_rule_remote_write()),
+        ("wing_oba".to_owned(), combined_wing_rule_both_write()),
+        ("wing_obb".to_owned(), combined_wing_rule_both_write()),
+    ]);
+    let server = mcp_server_with_hub(&local_dir, &hub_url, rules, RouteMode::Local, None).await;
+
+    for (arguments, what) in [
+        (json!({"drawer_id": "drawer_wing_ora_facts_0001", "wing": "wing_orb", "from_wing": "wing_ora"}), "remote"),
+        (json!({"drawer_id": in_both, "wing": "wing_obb"}), "both"),
+    ] {
+        let response = server.handle_request(tool_call(3, "agentpalace_move_drawer", arguments)).await;
+        let text = response.to_string();
+        assert!(text.contains("does not support drawer moves"), "{what}: {text}");
+        assert!(text.contains("nothing was stored"), "{what}: {text}");
+    }
+    assert_eq!(moves.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+    assert_eq!(local_place(&server, &in_both).await, ("wing_oba".to_owned(), "facts".to_owned()));
+}

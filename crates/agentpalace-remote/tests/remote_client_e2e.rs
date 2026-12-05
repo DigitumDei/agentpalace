@@ -838,6 +838,103 @@ async fn correct_drawer_round_trip_and_corrected_search() {
 }
 
 #[tokio::test]
+async fn move_drawer_refuses_a_remote_without_the_capability() {
+    // As for corrections: a remote without `drawer_moves_v1` gets no request at all.
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/info",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"server_version":"old","federation_api_version":1,
+                    "embedding_profile":"balanced",
+                    "capabilities":["drawers","coordination","drawer_corrections_v1"]}))
+            }),
+        )
+        .route(
+            "/v1/drawers/moves",
+            axum::routing::post(move || {
+                let route_hits = route_hits.clone();
+                async move {
+                    route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"success": true}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let result = client_for(addr, None)
+        .move_drawer(agentpalace_federation::DrawerMoveRequest {
+            drawer_id: "d1".to_owned(),
+            wing: "wing_b".to_owned(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(&result, Err(RemoteError::CapabilityMissing { capability, .. })
+            if capability == "drawer_moves_v1"),
+        "expected CapabilityMissing(drawer_moves_v1), got: {result:?}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn move_drawer_round_trip() {
+    let tempdir = TempDir::new().unwrap();
+    let token_file = write_token_file(&tempdir);
+    let addr = spawn_server(test_config(&tempdir), token_file).await;
+    let client = client_for(addr, Some(TEST_TOKEN));
+    assert_eq!(client.has_capability("drawer_moves_v1").await.unwrap(), Some(true));
+
+    let added = client
+        .add_drawer(AddDrawerRequest {
+            wing: "wing_test".to_owned(),
+            room: "facts".to_owned(),
+            content: "rust fact filed in the wrong wing".to_owned(),
+            source_file: None,
+            added_by: Some("e2e-agent".to_owned()),
+            drawer_id: None,
+            operation_id: None,
+            allow_near_duplicate: false,
+            source_author: None,
+            source_refs: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let id = added.drawer_id.unwrap();
+
+    let request = agentpalace_federation::DrawerMoveRequest {
+        drawer_id: id.clone(),
+        wing: "wing_other".to_owned(),
+        room: Some("archive".to_owned()),
+        moved_by: Some("e2e-agent".to_owned()),
+        operation_id: Some("e2e-move-1".to_owned()),
+    };
+    let moved = client.move_drawer(request.clone()).await.unwrap();
+    assert_eq!(moved["success"], true, "{moved}");
+    assert_eq!(moved["moved"], true, "{moved}");
+    assert_eq!(moved["from_wing"], "wing_test", "{moved}");
+    let drawer = client.get_drawer(&id).await.unwrap();
+    assert_eq!((drawer["wing"].as_str(), drawer["room"].as_str()), (Some("wing_other"), Some("archive")));
+
+    // A replay is harmless; a refusal is data, not an error.
+    let replay = client.move_drawer(request).await.unwrap();
+    assert_eq!(replay["moved"], false, "{replay}");
+    let refused = client
+        .move_drawer(agentpalace_federation::DrawerMoveRequest {
+            drawer_id: "drawer_absent".to_owned(),
+            wing: "wing_other".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused["reason"], "not_found", "{refused}");
+}
+
+#[tokio::test]
 async fn task_list_requires_its_additive_capability() {
     let app = axum::Router::new()
         .route(

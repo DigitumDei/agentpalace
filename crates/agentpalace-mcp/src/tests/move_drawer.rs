@@ -113,7 +113,7 @@ fn tool_surface_lists_move_drawer_with_its_schema() {
     assert_eq!(tools.len(), 75);
     let tool = tools.iter().find(|tool| tool.name == "agentpalace_move_drawer").unwrap();
     assert_eq!(tool.input_schema["required"], json!(["drawer_id", "wing"]));
-    for field in ["drawer_id", "wing", "room", "moved_by"] {
+    for field in ["drawer_id", "wing", "room", "moved_by", "from_wing"] {
         assert!(tool.input_schema["properties"].get(field).is_some(), "{field}");
     }
 }
@@ -330,6 +330,9 @@ async fn drawers_held_by_corrections_are_refused_until_withdrawn() {
     }
 }
 
+/// A local wing and a remote-routed wing are not stored in the same palaces, nor are a `remote`
+/// wing and a `write: both` wing: those moves are refused as `cross_palace_move` (issue #88
+/// part 2; part 1 refused every remote-routed side with an invalid-argument error).
 #[tokio::test]
 async fn remote_routed_sources_and_destinations_are_refused() {
     let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
@@ -345,18 +348,30 @@ async fn remote_routed_sources_and_destinations_are_refused() {
         commit(&h, &authored(id, wing, "notes", &format!("Routed note: a drawer in {wing}."))).await;
     }
 
-    // Remote-routed source.
-    for (id, routing) in [("drawer_r", "(remote)"), ("drawer_b", "(write: both)")] {
-        let error = call_error(&h, "agentpalace_move_drawer", json!({"drawer_id": id, "wing": "wing_there"})).await;
-        assert!(error.contains("source wing") && error.contains(routing) && error.contains("not supported"), "{error}");
+    let before = snapshot(&h).await;
+    let refused = |answer: &Value, routing: &str| {
+        assert_eq!(answer["success"], false, "{answer}");
+        assert_eq!(answer["reason"], "cross_palace_move", "{answer}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains(routing) && message.contains("same palaces"), "{answer}");
+    };
+    // Remote-routed source, local destination.
+    for (id, routing) in [("drawer_r", "(`remote`)"), ("drawer_b", "(`write: both`)")] {
+        let answer = move_drawer(&h, json!({"drawer_id": id, "wing": "wing_there"})).await;
+        refused(&answer, routing);
     }
-    // Remote-routed destination.
-    for (wing, routing) in [("wing_remote", "(remote)"), ("wing_both", "(write: both)")] {
-        let error = call_error(&h, "agentpalace_move_drawer", json!({"drawer_id": "drawer_h", "wing": wing})).await;
-        assert!(error.contains("destination wing") && error.contains(routing), "{error}");
+    // Local source, remote-routed destination.
+    for (wing, routing) in [("wing_remote", "(`remote`)"), ("wing_both", "(`write: both`)")] {
+        let answer = move_drawer(&h, json!({"drawer_id": "drawer_h", "wing": wing})).await;
+        refused(&answer, routing);
     }
+    // `remote` with `write: both`, both ways, though both name the same remote.
+    let answer = move_drawer(&h, json!({"drawer_id": "drawer_r", "wing": "wing_both"})).await;
+    refused(&answer, "(`write: both`)");
+    let answer = move_drawer(&h, json!({"drawer_id": "drawer_b", "wing": "wing_remote"})).await;
+    refused(&answer, "(`remote`)");
     assert!(move_events(&h).await.is_empty());
-    assert_eq!(get_drawer(&h, "drawer_h").await["drawer"]["wing"], "wing_here");
+    assert_eq!(snapshot(&h).await, before, "nothing was stored");
 
     // Local to local moves as usual.
     let moved = move_drawer(&h, json!({"drawer_id": "drawer_h", "wing": "wing_there"})).await;

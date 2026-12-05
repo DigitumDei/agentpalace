@@ -534,6 +534,45 @@ impl FederationRouter {
         }
     }
 
+    // ─── Drawer moves (issue #88) ────────────────────────────────────────────────
+
+    /// Send a move to `remote_name` (`POST /v1/drawers/moves`) and return the remote's answer,
+    /// tagged with `origin` and `applied_to`, as [`Self::correct_drawer_remote`] does. A
+    /// refusal (`success: false`) is returned as data. A remote that does not advertise
+    /// `drawer_moves_v1` is refused before anything is sent.
+    pub async fn move_drawer_remote(
+        &self,
+        remote_name: &str,
+        request: agentpalace_federation::DrawerMoveRequest,
+    ) -> ToolResult<Value> {
+        let Some(api) = self.remotes.get(remote_name) else {
+            return Err(ToolError::InvalidParams(format!(
+                "remote `{remote_name}` is not configured; nothing was stored"
+            )));
+        };
+        let operation_id = request.operation_id.clone();
+        match api.move_drawer(request).await {
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("origin".to_owned(), json!(remote_name));
+                    object.insert("applied_to".to_owned(), json!(format_remote_origin(remote_name)));
+                }
+                Ok(value)
+            }
+            Err(RemoteError::CapabilityMissing { .. }) => Err(ToolError::InvalidParams(format!(
+                "remote `{remote_name}` does not support drawer moves (it does not advertise \
+                 `{}`); nothing was stored",
+                agentpalace_federation::DRAWER_MOVES_V1_CAPABILITY
+            ))),
+            Err(error) if error.is_unknown_outcome() => {
+                Ok(remote_mutation_unknown_outcome_value(&error, operation_id.as_deref()))
+            }
+            Err(error) => Err(ToolError::Internal(McpError::Federation(format!(
+                "remote `{remote_name}` drawer move failed: {error}"
+            )))),
+        }
+    }
+
     /// The palace ID `remote` reported in its handshake, if any.
     pub async fn remote_palace_id(&self, remote: &str) -> Option<String> {
         self.remotes.get(remote)?.info().await.ok()?.palace_id
