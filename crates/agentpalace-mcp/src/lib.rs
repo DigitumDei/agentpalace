@@ -772,7 +772,7 @@ impl ToolName {
             },
             Self::MoveDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. A move never changes which palaces hold a drawer, so the drawer's wing and the destination wing must be stored in the same palaces: both local moves locally; both routed `remote` to the same remote sends the move to that remote, which answers (the result names it in `origin` and `applied_to`); both `write: both` with the same remote moves locally first and then replicates the move through the durable outbox (the result carries `replication`; a remote known not to support moves is refused before anything is stored). Any other pair (a local wing with a remote-routed one, `remote` with `write: both`, or two different remotes) is refused with `success: false`, `reason: \"cross_palace_move\"`, and nothing is stored. For a drawer the local palace does not hold, pass `from_wing` (its current wing) to choose the remote; without it the answer is `not_found` with a hint. When the local palace holds the drawer, its own wing (and its source label, as for adds: a `diary:` label keeps it local) decides the routing, and a `from_wing` naming another wing is refused (`reason: \"drawer_in_another_wing\"`) with nothing sent anywhere. Moves one drawer; there is no wing rename.",
+                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. A move never changes which palaces hold a drawer, so the drawer's wing and the destination wing must be stored in the same palaces: both local moves locally; both routed `remote` to the same remote sends the move to that remote, which answers (the result names it in `origin` and `applied_to`); both `write: both` with the same remote moves locally first and then replicates the move through the durable outbox (the result carries `replication`; a remote known not to support moves is refused before anything is stored). Any other pair (a local wing with a remote-routed one, `remote` with `write: both`, or two different remotes) is refused with `success: false`, `reason: \"cross_palace_move\"`, and nothing is stored. For a drawer the local palace does not hold, pass `from_wing` (its current wing) to choose the remote; without it the answer is `not_found` with a hint. When the local palace holds the drawer, its own wing (and its source label, as for adds: a `diary:` label keeps it local, as does one on the correction lineage of a former replacement) decides the routing, and a `from_wing` naming another wing is refused (`reason: \"drawer_in_another_wing\"`) with nothing sent anywhere. Moves one drawer; there is no wing rename.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -4315,12 +4315,23 @@ where
         // docs/Federation.md §1.5), so leaving it out here would make every
         // local deletion silently invisible to scoped remote readers.
         let existing = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()?;
+        // A held drawer kept local by its label or by its correction lineage (a replacement
+        // has no label of its own) is deleted locally: see `held_routing_label`.
+        let lineage_label = match &existing {
+            Some(drawer) => {
+                self.held_routing_label(&[(&drawer.wing, Some(&drawer.room))], &[drawer]).await?
+            }
+            None => None,
+        };
         let route = existing.as_ref().and_then(|drawer| {
             self.federation.as_ref().map(|router| {
+                let label = lineage_label.as_deref().or_else(|| {
+                    (!drawer.source_file.is_empty()).then_some(drawer.source_file.as_str())
+                });
                 router.resolve_drawer_route(
                     Some(drawer.wing.as_str()),
                     Some(drawer.room.as_str()),
-                    (!drawer.source_file.is_empty()).then_some(drawer.source_file.as_str()),
+                    label,
                 )
             })
         });
@@ -4480,9 +4491,11 @@ where
     /// changes which palaces hold a drawer, so it is supported only when both wings are local,
     /// both `remote` to the same remote, or both `write: both` with the same remote.
     ///
-    /// `source_file` is the drawer's stored source label when the local palace holds it. It
-    /// is applied to both places, as the add applied it, so a drawer kept local by its label
-    /// (`diary:`) is routed local on both sides and moved locally.
+    /// `source_file` is the label that routes the drawer when the local palace holds it: the
+    /// label that keeps it local by its own label or its correction lineage
+    /// (`held_routing_label`), else its stored label. It is applied to both places, as the add
+    /// applied it, so a drawer kept local (`diary:`) is routed local on both sides and moved
+    /// locally.
     fn move_plan(
         &self,
         drawer_id: &DrawerId,
@@ -4609,9 +4622,23 @@ where
                 MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination),
             );
         }
+        // A held drawer kept local in both places by its label or by its correction lineage (a
+        // former replacement has no label of its own) moves locally: see `held_routing_label`.
+        let lineage_label = match &current {
+            Some(current) => {
+                self.held_routing_label(
+                    &[(&source_wing, source_room.as_ref()), (&wing, destination_room.as_ref())],
+                    &[current],
+                )
+                .await?
+            }
+            None => None,
+        };
         let route = match self.move_plan(
             &drawer_id,
-            current.as_ref().map(|current| current.source_file.as_str()),
+            lineage_label
+                .as_deref()
+                .or_else(|| current.as_ref().map(|current| current.source_file.as_str())),
             (&source_wing, source_room.as_ref()),
             (&wing, destination_room.as_ref()),
         )? {
@@ -5703,29 +5730,63 @@ where
     }
 
     /// [`Self::correction_route`] for a correction (or withdrawal) whose drawers the local
-    /// palace holds: each held drawer's stored source label takes part, as it did when the
-    /// drawer was added. If any of them is kept local by its label (a `diary:` source), the
-    /// whole correction is local: nothing is sent and nothing is queued. Local wins over a
-    /// disagreeing drawer, because sending is the harm.
-    ///
-    /// A correction's replacement is filed without a source label, so a held drawer that is
-    /// the replacement of a local correction carries its lineage instead: the walk follows
-    /// each such drawer back to the targets of the correction that introduced it, and on to
-    /// theirs, and a target kept local by its label keeps this correction local too. The walk
-    /// reads local correction records only, visits each drawer once (so a cycle ends it), and
-    /// stops after [`MAX_HELD_LINEAGE_STEPS`] rounds; a target no longer held locally has no
-    /// label to read and ends that branch.
+    /// palace holds: see [`Self::held_routing_label`]. If any held drawer is kept local, by its
+    /// own label or by its lineage, the whole correction is local: nothing is sent and nothing
+    /// is queued. Local wins over a disagreeing drawer, because sending is the harm.
     async fn held_correction_route(
         &self,
         wing: &WingId,
         room: Option<&RoomId>,
         held: &[&DrawerRecord],
     ) -> ToolResult<CorrectionRoute> {
+        if self.held_routing_label(&[(wing, room)], held).await?.is_some() {
+            return Ok(CorrectionRoute::Local);
+        }
+        self.correction_route(wing, room)
+    }
+
+    /// The source label that keeps a write to `held` (drawers the local palace holds) local in
+    /// every one of `places`, or `None` when no label does. The one rule for every tool that
+    /// routes a write for a held drawer: correct, withdraw, delete and move.
+    ///
+    /// A held drawer's own stored label counts, as it did when the drawer was added. A
+    /// correction's replacement is filed without a label, so a held drawer that is the
+    /// replacement of a local correction carries its lineage instead: the walk follows it back
+    /// to the targets of the correction that introduced it, and on to theirs, and the first
+    /// label among them that keeps the write local is returned. The walk reads local records
+    /// only, visits each drawer once (so a cycle ends it), and stops after
+    /// [`MAX_HELD_LINEAGE_STEPS`] rounds; a drawer no longer held locally has no label to read
+    /// and ends that branch. Nothing is walked when every place is local anyway.
+    async fn held_routing_label(
+        &self,
+        places: &[(&WingId, Option<&RoomId>)],
+        held: &[&DrawerRecord],
+    ) -> ToolResult<Option<String>> {
+        let mut all_local = true;
+        for (wing, room) in places {
+            all_local &= self.drawer_write_route(wing, *room, None)? == CorrectionRoute::Local;
+        }
+        if all_local {
+            return Ok(None);
+        }
+        let keeps_local = |drawer: &DrawerRecord| -> ToolResult<bool> {
+            if drawer.source_file.is_empty() {
+                return Ok(false);
+            }
+            for (wing, room) in places {
+                if self.drawer_write_route(wing, *room, Some(drawer.source_file.as_str()))?
+                    != CorrectionRoute::Local
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
         let mut visited = held.iter().map(|drawer| drawer.id.clone()).collect::<BTreeSet<_>>();
         let mut frontier = Vec::new();
         for drawer in held {
-            if self.kept_local_by_label(wing, room, drawer)? {
-                return Ok(CorrectionRoute::Local);
+            if keeps_local(drawer)? {
+                return Ok(Some(drawer.source_file.clone()));
             }
             frontier.push(drawer.id.clone());
         }
@@ -5758,25 +5819,13 @@ where
                 .map_tool()?;
             frontier = Vec::with_capacity(ancestors.len());
             for drawer in &ancestors {
-                if self.kept_local_by_label(wing, room, drawer)? {
-                    return Ok(CorrectionRoute::Local);
+                if keeps_local(drawer)? {
+                    return Ok(Some(drawer.source_file.clone()));
                 }
                 frontier.push(drawer.id.clone());
             }
         }
-        self.correction_route(wing, room)
-    }
-
-    /// Whether `drawer`'s stored source label alone keeps a write to it local.
-    fn kept_local_by_label(
-        &self,
-        wing: &WingId,
-        room: Option<&RoomId>,
-        drawer: &DrawerRecord,
-    ) -> ToolResult<bool> {
-        Ok(!drawer.source_file.is_empty()
-            && self.drawer_write_route(wing, room, Some(drawer.source_file.as_str()))?
-                == CorrectionRoute::Local)
+        Ok(None)
     }
 
     /// [`Self::correction_route`] for a drawer whose source label is known: the label goes to

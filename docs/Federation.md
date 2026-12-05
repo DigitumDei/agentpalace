@@ -429,28 +429,12 @@ On the MCP side, corrections follow the wing's write routing:
   refused before anything is stored; an unreachable one does not block the local write.
   Withdrawals replicate the same way, under a withdrawal ID chosen before the local write.
 - **Diary drawers** are always corrected locally.
-- **Source labels route too.** When the local palace holds a correction's targets (or,
-  for a withdrawal, the drawers the withdrawn correction names), their stored source labels
-  take part in the routing, as they did for the drawers' adds. If any of them is kept local
-  by its label (a `diary:` source), the whole correction or withdrawal is local, even in a
-  `remote` or `write: both` wing: nothing is sent and nothing is queued. When the labels
-  disagree, local wins, because sending is the harm.
-- **Replacements inherit the routing, not the label.** A replacement is filed without a
-  source label, so it shows no `source_file` in search or wake-up, and duplicate checks that
-  compare source labels do not match it with the labelled drawer. Instead, a held drawer that is the replacement of a local
-  correction is followed back to that correction's targets, and on through their own
-  introducing corrections, using local correction records only: if any drawer on that
-  lineage is kept local by its label, so is the correction or withdrawal. Correcting the
-  replacement of a `diary:`-labelled drawer (and its replacement in turn) therefore stays
-  local. The walk visits each drawer once and stops after 64 rounds.
-- **Known limit: deleted drawers carry no label.** The labels are read from the drawers the
-  local palace still holds. If every labelled drawer on a correction's lineage was deleted,
-  nothing is left to keep it local, and a later correction of its replacement, or a
-  withdrawal of it, follows the wing's routing again: in a `remote` or `write: both` wing
-  its reason (and any new content) is sent to, or queued for, the remote. This covers a
-  correction with a replacement whose labelled target was deleted, as well as a `retracted`
-  correction whose only target was deleted. Withdraw such a correction, or correct its
-  replacement, before deleting the labelled drawer.
+- **Source labels and lineage route too.** A correction or withdrawal of drawers the local
+  palace holds is kept local by a `diary:` label on any of them, or on the lineage of a
+  replacement among them, even in a `remote` or `write: both` wing: nothing is sent and
+  nothing is queued. See
+  [Writes to drawers the local palace holds](#writes-to-drawers-the-local-palace-holds-label-and-correction-lineage),
+  which also states the known limit for deleted drawers.
 
 A replicated correction can reach the remote before one of its targets does, because its
 ordering key orders it only after writes to its first target. When the remote answers
@@ -568,7 +552,9 @@ when the drawer's current wing and the destination wing are stored in the same p
 - **Source labels route too.** When the local palace holds the drawer, its stored source
   label is applied to both wings' routing, as the add applied it. A drawer kept local by a
   `diary:` label in a wing routed to a remote is therefore moved locally, and nothing is
-  sent to the remote.
+  sent to the remote. A former replacement (no label of its own) routes by its correction
+  lineage instead; see
+  [Writes to drawers the local palace holds](#writes-to-drawers-the-local-palace-holds-label-and-correction-lineage).
 - **`write: both` wings.** A remote known to lack `drawer_moves_v1` is refused before
   anything is stored; an unreachable one does not block the local move. The outbox
   operation (`mutation_kind` `drawer_move`) carries the drawer ID, the destination wing,
@@ -914,6 +900,37 @@ First match wins:
 4. `local` (hard default when no federation config exists)
 
 Then the diary hard-override is applied unconditionally (always local).
+
+### Writes to drawers the local palace holds: label and correction lineage
+
+One rule routes every MCP write for a drawer the local palace holds:
+`agentpalace_correct_drawer` (a correction, and a withdrawal), `agentpalace_delete_drawer`
+and `agentpalace_move_drawer`.
+
+- **The drawer's own source label routes it**, as it routed the drawer's add. A drawer kept
+  local by a `diary:` label is corrected, withdrawn, deleted and moved locally even in a
+  `remote` or `write: both` wing: nothing is sent and nothing is queued. A move applies the
+  label to both wings. A correction or withdrawal names several drawers (its targets; for a
+  withdrawal, the withdrawn correction's targets and replacement): if any of them is kept
+  local, the whole write is, because sending is the harm.
+- **A replacement routes by its correction lineage.** A correction's replacement is filed
+  without a source label, so it shows no `source_file` in search or wake-up, and duplicate
+  checks that compare source labels do not match it with the labelled drawer. Instead, a
+  held drawer that is the replacement of a local correction is followed back to that
+  correction's targets, and on through their own introducing corrections, using local
+  records only. If a drawer on that lineage is kept local by its label (in every wing the
+  write touches), so is the write. So the replacement of a `diary:`-labelled drawer, and its
+  replacement in turn, is corrected, withdrawn, deleted and (once its correction is
+  withdrawn) moved locally. The walk visits each drawer once and stops after 64 rounds.
+- **Known limit: deleted drawers carry no label.** Labels are read only from drawers the
+  local palace still holds. If every labelled drawer on a lineage was deleted, nothing is
+  left to keep the write local, and it follows the wing's routing again. In a `remote` or
+  `write: both` wing, a correction of the replacement, a withdrawal, a delete or a move is
+  then sent to, or queued for, the remote, with its reason and any new content. This covers
+  a correction with a replacement whose labelled target was deleted, and a `retracted`
+  correction whose only target was deleted. Delete does not refuse a drawer that is a
+  target or replacement of a live correction, so delete the labelled drawer last: withdraw
+  or correct first, and delete or move its replacement first.
 
 The knowledge graph has its own rule (`federation.kg`) because KG facts are
 entity-scoped, not wing-scoped — this is what enables the "main facts remote,

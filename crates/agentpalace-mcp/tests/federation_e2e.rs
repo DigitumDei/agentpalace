@@ -6204,6 +6204,126 @@ async fn corrections_down_the_lineage_of_a_diary_labelled_drawer_stay_local() {
     }
 }
 
+/// Every outbox row, of any kind.
+fn queued_operations(local_dir: &TempDir) -> i64 {
+    rusqlite::Connection::open(local_dir.path().join("palace").join("storage.sqlite3"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM replication_outbox", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// Add a `diary:`-labelled drawer to `wing` and correct it locally; returns the correction
+/// ID and the replacement's drawer ID.
+async fn corrected_diary_drawer(server: &McpServer<DeterministicStubProvider>, wing: &str) -> (String, String) {
+    let add = call_tool(
+        server,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": wing, "room": "facts", "content": "the demo is on monday mornings",
+               "source_file": "diary:demo", "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{wing}: {add}");
+    let corrected = call_tool(
+        server,
+        2,
+        "agentpalace_correct_drawer",
+        json!({"targets": [add["drawer_id"]], "kind": "corrected", "reason": "it moved",
+               "content": "the demo is on tuesday mornings", "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(corrected["success"], true, "{wing}: {corrected}");
+    assert!(corrected.get("replication").is_none(), "{wing}: {corrected}");
+    (
+        corrected["correction_id"].as_str().unwrap().to_owned(),
+        corrected["replacement_drawer_id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The replacement of a locally kept correction (no label of its own) is deleted locally in a
+/// `remote` or `write: both` wing, routed by its lineage's `diary:` label: nothing reaches the
+/// remote and nothing is queued. Delete does not refuse a drawer in a live correction, so this
+/// deletes the replacement while its correction stands.
+#[tokio::test]
+async fn the_replacement_of_a_diary_labelled_drawer_is_deleted_locally() {
+    for (wing, rule) in [
+        ("wing_rdl_remote", combined_wing_rule_remote_write()),
+        ("wing_rdl_both", combined_wing_rule_both_write()),
+    ] {
+        let (addr, all, _) = spawn_counting_stub(&[
+            "drawers",
+            "idempotent_mutations",
+            "drawer_corrections_v1",
+        ])
+        .await;
+        let local_dir = TempDir::new().unwrap();
+        let rules = BTreeMap::from([(wing.to_owned(), rule)]);
+        let server = mcp_server_with_hub(&local_dir, &format!("http://{addr}"), rules, RouteMode::Local, None).await;
+        let seen = all.load(std::sync::atomic::Ordering::SeqCst);
+        let (_, replacement) = corrected_diary_drawer(&server, wing).await;
+
+        let deleted = call_tool(&server, 3, "agentpalace_delete_drawer", json!({"drawer_id": replacement})).await;
+        assert_eq!(deleted["success"], true, "{wing}: {deleted}");
+        assert!(deleted.get("replication").is_none(), "{wing}: {deleted}");
+        assert_ne!(deleted["applied_to"], json!(format!("remote:hub")), "{wing}: {deleted}");
+        assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "{wing}: no request reached the remote");
+        assert_eq!(queued_operations(&local_dir), 0, "{wing}: nothing was queued");
+        // (A read of a drawer missing locally in a remote-routed wing falls back to the remote,
+        // so this check comes after the request count.)
+        let held = call_tool(&server, 4, "agentpalace_get_drawer", json!({"drawer_id": replacement})).await;
+        assert_ne!(held["origin"], "local", "{wing}: the replacement is gone locally: {held}");
+    }
+}
+
+/// After its correction is withdrawn, the former replacement of a `diary:`-labelled drawer is
+/// moved locally to another wing routed like its own (`remote` to `remote`, `write: both` to
+/// `write: both`, one remote), routed by its lineage's label: nothing reaches the remote and
+/// nothing is queued.
+#[tokio::test]
+async fn a_former_replacement_of_a_diary_labelled_drawer_moves_locally() {
+    for (wing, destination, rule) in [
+        ("wing_rml_remote", "wing_rml_remote_to", combined_wing_rule_remote_write()),
+        ("wing_rml_both", "wing_rml_both_to", combined_wing_rule_both_write()),
+    ] {
+        let (addr, all, _) = spawn_counting_stub(&[
+            "drawers",
+            "idempotent_mutations",
+            "drawer_corrections_v1",
+            "drawer_moves_v1",
+        ])
+        .await;
+        let local_dir = TempDir::new().unwrap();
+        let rules = BTreeMap::from([(wing.to_owned(), rule.clone()), (destination.to_owned(), rule)]);
+        let server = mcp_server_with_hub(&local_dir, &format!("http://{addr}"), rules, RouteMode::Local, None).await;
+        let seen = all.load(std::sync::atomic::Ordering::SeqCst);
+        let (correction_id, replacement) = corrected_diary_drawer(&server, wing).await;
+        let withdrawn = call_tool(
+            &server,
+            3,
+            "agentpalace_correct_drawer",
+            json!({"action": "withdraw", "correction_id": correction_id, "reason": "it did not move",
+                   "added_by": "e2e"}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true, "{wing}: {withdrawn}");
+
+        let moved = call_tool(
+            &server,
+            4,
+            "agentpalace_move_drawer",
+            json!({"drawer_id": replacement, "wing": destination, "moved_by": "tidier"}),
+        )
+        .await;
+        assert_eq!(moved["success"], true, "{wing}: {moved}");
+        assert_eq!(moved["moved"], true, "{wing}: {moved}");
+        assert!(moved.get("replication").is_none(), "{wing}: {moved}");
+        assert_eq!(local_place(&server, &replacement).await.0, destination, "{wing}: moved locally");
+
+        assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "{wing}: no request reached the remote");
+        assert_eq!(queued_operations(&local_dir), 0, "{wing}: nothing was queued");
+    }
+}
+
 /// Two `write: both` wings of one remote: the local move commits, then the outbox moves the
 /// remote copy, and both palaces agree on wing and room.
 #[tokio::test]
