@@ -85,10 +85,12 @@ impl ReplicationMutation {
 ///
 /// Delivery is sequential per configured remote. SQLite claim leases provide cross-process
 /// exclusion, while the outbox's ordering key keeps mutations for one logical entity ordered.
+/// `local_palace_id` is this palace's ID, sent as a replica's first-filing palace (#212).
 pub(crate) async fn run_replication_worker(
     outbox: OutboxStore,
     remotes: BTreeMap<String, Arc<dyn RemoteApi>>,
     metrics: PhaseMeter,
+    local_palace_id: String,
 ) {
     loop {
         let mut did_work = false;
@@ -96,7 +98,8 @@ pub(crate) async fn run_replication_worker(
             match claim_one(&outbox, remote_name) {
                 Ok(Some(operation)) => {
                     did_work = true;
-                    deliver_claimed(&outbox, remote.as_ref(), operation, &metrics).await;
+                    deliver_claimed(&outbox, remote.as_ref(), operation, &metrics, &local_palace_id)
+                        .await;
                 }
                 Ok(None) => {}
                 Err(error) => tracing::warn!(
@@ -129,11 +132,12 @@ async fn deliver_claimed(
     remote: &dyn RemoteApi,
     operation: OutboxOperation,
     metrics: &PhaseMeter,
+    local_palace_id: &str,
 ) {
     let started_at = std::time::Instant::now();
     let queue_age_ms = (OffsetDateTime::now_utc() - operation.created_at).whole_milliseconds();
     metrics.record("outbox_wait", std::time::Duration::from_millis(queue_age_ms.max(0) as u64));
-    let disposition = match deliver_outcome(remote, &operation).await {
+    let disposition = match deliver_outcome(remote, &operation, local_palace_id).await {
         Ok(()) => Disposition::Delivered,
         Err(DeliveryFailure::Remote(error)) if error.is_retryable() => {
             Disposition::Retry(bounded_error(&error))
@@ -279,8 +283,12 @@ fn target_missing_disposition(
 }
 
 #[cfg(test)]
-async fn deliver(remote: &dyn RemoteApi, operation: &OutboxOperation) -> Result<(), RemoteError> {
-    deliver_outcome(remote, operation).await.map_err(|failure| match failure {
+async fn deliver(
+    remote: &dyn RemoteApi,
+    operation: &OutboxOperation,
+    local_palace_id: &str,
+) -> Result<(), RemoteError> {
+    deliver_outcome(remote, operation, local_palace_id).await.map_err(|failure| match failure {
         DeliveryFailure::Remote(error) => error,
         DeliveryFailure::TargetsMissing { target_ids } => RemoteError::InvalidResponse {
             remote: operation.destination_remote.clone(),
@@ -293,9 +301,24 @@ async fn deliver(remote: &dyn RemoteApi, operation: &OutboxOperation) -> Result<
     })
 }
 
+/// The first-filing palace to send with a replica (#212): this palace's ID, but only to a
+/// remote that advertises `replica_origin_v1`. Any other remote gets the request without
+/// the member, exactly as before. Filled at delivery, not when the mutation was queued, so
+/// mutations queued before this member existed carry it too.
+fn replica_origin_for(
+    info: &agentpalace_federation::InfoResponse,
+    local_palace_id: &str,
+) -> Option<String> {
+    info.capabilities
+        .iter()
+        .any(|value| value == agentpalace_federation::REPLICA_ORIGIN_V1_CAPABILITY)
+        .then(|| local_palace_id.to_owned())
+}
+
 async fn deliver_outcome(
     remote: &dyn RemoteApi,
     operation: &OutboxOperation,
+    local_palace_id: &str,
 ) -> Result<(), DeliveryFailure> {
     let info = remote.info().await?;
     if !info.capabilities.iter().any(|value| value == "idempotent_mutations") {
@@ -314,7 +337,7 @@ async fn deliver_outcome(
     let mut request = match mutation {
         ReplicationMutation::DrawerCorrection { request } => request,
         other => {
-            return deliver_mutation(remote, operation, &info, other)
+            return deliver_mutation(remote, operation, &info, other, local_palace_id)
                 .await
                 .map_err(DeliveryFailure::from);
         }
@@ -323,6 +346,12 @@ async fn deliver_outcome(
         // The client refuses a remote without `drawer_corrections_v1` before sending anything;
         // that is a terminal `CapabilityMissing`.
         request.operation_id = Some(operation.operation_id.clone());
+        // Only a correction that files a replacement under a pinned ID carries an origin; a
+        // withdrawal or a retraction files no drawer.
+        request.origin_palace_id = request
+            .replacement_drawer_id
+            .as_ref()
+            .and_then(|_| replica_origin_for(&info, local_palace_id));
         let answer = remote.correct_drawer(request).await?;
         if answer["success"] == true {
             return Ok(());
@@ -348,6 +377,7 @@ async fn deliver_mutation(
     operation: &OutboxOperation,
     info: &agentpalace_federation::InfoResponse,
     mutation: ReplicationMutation,
+    local_palace_id: &str,
 ) -> Result<(), RemoteError> {
     match mutation {
         ReplicationMutation::IngestFile { request } => {
@@ -404,6 +434,7 @@ async fn deliver_mutation(
                 });
             }
             request.operation_id = Some(operation.operation_id.clone());
+            request.origin_palace_id = replica_origin_for(info, local_palace_id);
             let response = remote.add_drawer(request).await?;
             if response.success {
                 Ok(())
@@ -470,6 +501,9 @@ pub(crate) fn expect_applied<T>(write: RevisionedWrite<T>, action: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The delivering palace's ID in these tests.
+    const LOCAL_PALACE: &str = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
 
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
@@ -559,11 +593,11 @@ mod tests {
         }
         let metrics = PhaseMeter::default();
         let first = claim_one(&outbox, "hub").unwrap().unwrap();
-        deliver_claimed(&outbox, &remote, first.clone(), &metrics).await;
+        deliver_claimed(&outbox, &remote, first.clone(), &metrics, LOCAL_PALACE).await;
         let second = claim_one(&outbox, "hub").unwrap().unwrap();
-        deliver_claimed(&outbox, &offline, second.clone(), &metrics).await;
+        deliver_claimed(&outbox, &offline, second.clone(), &metrics, LOCAL_PALACE).await;
         let bad = claim_one(&outbox, "hub").unwrap().unwrap();
-        deliver_claimed(&outbox, &remote, bad.clone(), &metrics).await;
+        deliver_claimed(&outbox, &remote, bad.clone(), &metrics, LOCAL_PALACE).await;
         let status = outbox.ingestion_backlog().unwrap();
         assert_eq!(status["pending_batches"], 1);
         assert_eq!(status["retryable_batches"], 1);
@@ -578,14 +612,14 @@ mod tests {
         let recovered = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(recovered.operation_id, second.operation_id);
         // Crash after remote application but before durable acknowledgement.
-        deliver(&remote, &recovered).await.unwrap();
+        deliver(&remote, &recovered, LOCAL_PALACE).await.unwrap();
         rusqlite::Connection::open(&path).unwrap().execute(
             "UPDATE replication_outbox SET lease_expires_at='2000-01-01T00:00:00Z' WHERE state='leased'", []).unwrap();
         drop(outbox);
         let outbox = OutboxStore::new(&path);
         let replay = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(replay.operation_id, second.operation_id);
-        deliver_claimed(&outbox, &remote, replay, &metrics).await;
+        deliver_claimed(&outbox, &remote, replay, &metrics, LOCAL_PALACE).await;
         assert!(claim_one(&outbox, "hub").unwrap().is_none());
         assert_eq!(outbox.get_operation(&first.operation_id).unwrap().unwrap().attempt_count, 0);
         assert_eq!(
@@ -722,6 +756,7 @@ mod tests {
             drawer_id: drawer_id.map(str::to_owned),
             operation_id: None,
             allow_near_duplicate: true,
+            origin_palace_id: None,
             source_author: None,
             source_refs: Vec::new(),
         }
@@ -843,7 +878,7 @@ mod tests {
 
         let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(claimed.operation_id, corr.operation_id);
-        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
         let waiting = outbox.get_operation(&corr.operation_id).unwrap().unwrap();
         assert_eq!(waiting.state, OutboxState::Retryable, "{waiting:?}");
         assert!(waiting.last_error.as_deref().unwrap_or_default().contains(late), "{waiting:?}");
@@ -851,13 +886,13 @@ mod tests {
 
         let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(claimed.operation_id, add.operation_id);
-        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
         assert_eq!(state_of(&outbox, &add), OutboxState::Replicated);
 
         make_retries_due(&path);
         let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(claimed.operation_id, corr.operation_id);
-        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
         assert_eq!(state_of(&outbox, &corr), OutboxState::Replicated);
         let held = remote.get_drawer(late).await.unwrap();
         assert_eq!(held["head_correction_id"], record_id, "{held}");
@@ -902,18 +937,18 @@ mod tests {
 
         let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(claimed.operation_id, second.operation_id);
-        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
         assert_eq!(state_of(&outbox, &second), OutboxState::Retryable);
 
         let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(claimed.operation_id, first.operation_id);
-        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
         assert_eq!(state_of(&outbox, &first), OutboxState::Replicated);
 
         make_retries_due(&path);
         let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
         assert_eq!(claimed.operation_id, second.operation_id);
-        deliver_claimed(&outbox, &remote, claimed, &metrics).await;
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
         assert_eq!(state_of(&outbox, &second), OutboxState::Replicated);
         let middle = remote.get_drawer(first_replacement).await.unwrap();
         assert_eq!(middle["introduced_by"]["correction_id"], first_id, "{middle}");
@@ -947,7 +982,7 @@ mod tests {
             ),
         );
         let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
-        deliver_claimed(&outbox, &remote, claimed, &PhaseMeter::default()).await;
+        deliver_claimed(&outbox, &remote, claimed, &PhaseMeter::default(), LOCAL_PALACE).await;
         let failed = outbox.get_operation(&corr.operation_id).unwrap().unwrap();
         assert_eq!(failed.state, OutboxState::Failed, "{failed:?}");
         assert!(failed.last_error.as_deref().unwrap_or_default().contains(absent), "{failed:?}");
@@ -962,6 +997,228 @@ mod tests {
         assert!(claim_one(&outbox, "hub").unwrap().is_none());
         let untouched = remote.get_drawer(&present).await.unwrap();
         assert!(untouched["corrections"].as_array().is_none_or(Vec::is_empty), "{untouched}");
+        handle.abort();
+    }
+
+    // ─── Replica origin (issue #212) ─────────────────────────────────────────────
+
+    /// The first-filing palace the hub recorded for `drawer_id`, if any.
+    #[allow(clippy::unwrap_used)]
+    async fn recorded_origin(remote: &dyn RemoteApi, drawer_id: &str) -> Option<String> {
+        let held = remote.get_drawer(drawer_id).await.unwrap();
+        held["provenance"]["federated_original"]["origin"]["origin_id"].as_str().map(str::to_owned)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_drawer_add_queued_before_the_member_existed_is_delivered_with_it() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let outbox = OutboxStore::new(directory.path().join("outbox.sqlite3"));
+        outbox.ensure_schema().unwrap();
+        let drawer_id = "drawer_wing_corr_facts_000000000000000000000000000000c1";
+        // The payload exactly as an older build queued it: no `origin_palace_id` member.
+        let payload = serde_json::json!({
+            "kind": "drawer_add",
+            "request": {
+                "wing": "wing_corr", "room": "facts", "content": "the canteen opens at eleven",
+                "added_by": "seed", "drawer_id": drawer_id, "allow_near_duplicate": true
+            }
+        });
+        assert!(!payload.to_string().contains("origin_palace_id"));
+        let operation = outbox
+            .enqueue(&agentpalace_storage::NewOutboxOperation {
+                created_by: OUTBOX_ACTOR.into(),
+                idempotency_key: "drawer-add:old".into(),
+                mutation_kind: "drawer_added".into(),
+                entity_id: drawer_id.into(),
+                destination_remote: "hub".into(),
+                ordering_key: drawer_id.into(),
+                payload,
+                max_attempts: OUTBOX_MAX_ATTEMPTS,
+            })
+            .unwrap();
+        outbox.activate(&operation.operation_id, operation.revision).unwrap();
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        deliver_claimed(&outbox, &remote, claimed, &PhaseMeter::default(), LOCAL_PALACE).await;
+        assert_eq!(state_of(&outbox, &operation), OutboxState::Replicated);
+        assert_eq!(recorded_origin(&remote, drawer_id).await.as_deref(), Some(LOCAL_PALACE));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_replicated_correction_records_its_replacement_origin() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let target = hub_drawer(&remote, "the parking garage closes at ten").await;
+        let record_id = "corr_000000000000000000000000000000c2";
+        let replacement = "drawer_wing_corr_facts_000000000000000000000000000000c2";
+        let outbox = OutboxStore::new(directory.path().join("outbox.sqlite3"));
+        outbox.ensure_schema().unwrap();
+        let corr = queue(
+            &outbox,
+            "drawer_correction:c2",
+            "drawer_correction",
+            record_id,
+            &target,
+            correction(record_id, &[&target], "the parking garage closes at eleven", replacement),
+        );
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        deliver_claimed(&outbox, &remote, claimed, &PhaseMeter::default(), LOCAL_PALACE).await;
+        assert_eq!(state_of(&outbox, &corr), OutboxState::Replicated);
+        assert_eq!(recorded_origin(&remote, replacement).await.as_deref(), Some(LOCAL_PALACE));
+        // The target was filed on the hub directly and keeps the hub as its origin.
+        assert_eq!(recorded_origin(&remote, &target).await, None);
+        handle.abort();
+    }
+
+    /// A real hub seen through a client that hides `replica_origin_v1`, as an older hub would,
+    /// and records every add and correction request it is asked to send.
+    struct OlderHub {
+        inner: agentpalace_remote::RemoteClient,
+        sent: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl OlderHub {
+        #[allow(clippy::unwrap_used)]
+        fn record(&self, request: &impl Serialize) {
+            self.sent.lock().unwrap().push(serde_json::to_value(request).unwrap());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteApi for OlderHub {
+        async fn info(&self) -> agentpalace_remote::Result<agentpalace_federation::InfoResponse> {
+            let mut info = self.inner.info().await?;
+            info.capabilities
+                .retain(|value| value != agentpalace_federation::REPLICA_ORIGIN_V1_CAPABILITY);
+            Ok(info)
+        }
+        async fn search_drawers(
+            &self,
+            req: agentpalace_federation::DrawerSearchRequest,
+        ) -> agentpalace_remote::Result<agentpalace_federation::DrawerSearchResponse> {
+            self.inner.search_drawers(req).await
+        }
+        async fn check_duplicate(
+            &self,
+            req: agentpalace_federation::CheckDuplicateRequest,
+        ) -> agentpalace_remote::Result<agentpalace_federation::CheckDuplicateResponse> {
+            self.inner.check_duplicate(req).await
+        }
+        async fn add_drawer(
+            &self,
+            req: AddDrawerRequest,
+        ) -> agentpalace_remote::Result<agentpalace_federation::AddDrawerResponse> {
+            self.record(&req);
+            self.inner.add_drawer(req).await
+        }
+        async fn list_drawers(
+            &self,
+            query: agentpalace_federation::ListDrawersQuery,
+        ) -> agentpalace_remote::Result<agentpalace_federation::ListDrawersResponse> {
+            self.inner.list_drawers(query).await
+        }
+        async fn get_drawer(&self, drawer_id: &str) -> agentpalace_remote::Result<Value> {
+            self.inner.get_drawer(drawer_id).await
+        }
+        async fn delete_drawer(&self, drawer_id: &str) -> agentpalace_remote::Result<()> {
+            self.inner.delete_drawer(drawer_id).await
+        }
+        async fn correct_drawer(
+            &self,
+            req: DrawerCorrectionRequest,
+        ) -> agentpalace_remote::Result<Value> {
+            self.record(&req);
+            self.inner.correct_drawer(req).await
+        }
+        async fn kg_query(
+            &self,
+            req: agentpalace_federation::KgQueryRequest,
+        ) -> agentpalace_remote::Result<Value> {
+            self.inner.kg_query(req).await
+        }
+        async fn kg_add_fact(&self, req: KgAddFactRequest) -> agentpalace_remote::Result<Value> {
+            self.inner.kg_add_fact(req).await
+        }
+        async fn kg_invalidate(&self, req: KgInvalidateRequest) -> agentpalace_remote::Result<Value> {
+            self.inner.kg_invalidate(req).await
+        }
+        async fn kg_timeline(&self, entity: Option<&str>) -> agentpalace_remote::Result<Value> {
+            self.inner.kg_timeline(entity).await
+        }
+        async fn kg_stats(&self) -> agentpalace_remote::Result<Value> {
+            self.inner.kg_stats().await
+        }
+        async fn taxonomy(&self) -> agentpalace_remote::Result<Value> {
+            self.inner.taxonomy().await
+        }
+        async fn wings(&self) -> agentpalace_remote::Result<Value> {
+            self.inner.wings().await
+        }
+        async fn rooms(&self, wing: Option<&str>) -> agentpalace_remote::Result<Value> {
+            self.inner.rooms(wing).await
+        }
+        async fn changes(
+            &self,
+            query: agentpalace_federation::ChangesQuery,
+        ) -> agentpalace_remote::Result<agentpalace_federation::ChangesResponse> {
+            self.inner.changes(query).await
+        }
+        async fn ingest_batch(
+            &self,
+            req: agentpalace_federation::IngestBatchRequest,
+        ) -> agentpalace_remote::Result<agentpalace_federation::IngestBatchResponse> {
+            self.inner.ingest_batch(req).await
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_hub_without_the_capability_still_receives_replicas_without_the_member() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (client, handle) = correction_hub(directory.path()).await;
+        let older = OlderHub { inner: client, sent: std::sync::Mutex::new(Vec::new()) };
+        let target = hub_drawer(&older.inner, "the lift is serviced on mondays").await;
+        let added = "drawer_wing_corr_facts_000000000000000000000000000000c3";
+        let record_id = "corr_000000000000000000000000000000c3";
+        let replacement = "drawer_wing_corr_facts_000000000000000000000000000000c4";
+        let outbox = OutboxStore::new(directory.path().join("outbox.sqlite3"));
+        outbox.ensure_schema().unwrap();
+        let add = queue(
+            &outbox,
+            "drawer-add:c3",
+            "drawer_added",
+            added,
+            added,
+            ReplicationMutation::DrawerAdd {
+                request: add_request("the boiler is checked every spring", Some(added)),
+            },
+        );
+        let corr = queue(
+            &outbox,
+            "drawer_correction:c3",
+            "drawer_correction",
+            record_id,
+            &target,
+            correction(record_id, &[&target], "the lift is serviced on tuesdays", replacement),
+        );
+        for _ in 0..2 {
+            let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+            deliver_claimed(&outbox, &older, claimed, &PhaseMeter::default(), LOCAL_PALACE).await;
+        }
+        assert_eq!(state_of(&outbox, &add), OutboxState::Replicated);
+        assert_eq!(state_of(&outbox, &corr), OutboxState::Replicated);
+        let sent = older.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|request| request.get("origin_palace_id").is_none()), "{sent:?}");
+        // The hub received both and, without the member, records itself as the origin.
+        assert_eq!(recorded_origin(&older, added).await, None);
+        assert_eq!(recorded_origin(&older, replacement).await, None);
         handle.abort();
     }
 }

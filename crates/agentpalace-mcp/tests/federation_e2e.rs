@@ -2062,6 +2062,124 @@ async fn add_drawer_both_replicates_successfully() {
     .await;
 }
 
+// ─── Replica origin (issue #212) ─────────────────────────────────────────────
+
+/// Palace A files into a `write: both` wing; replication delivers to the hub; palace B, a
+/// second client of the hub under its own remote name, reads the hub's copy and sees A's
+/// palace ID as the first-filing palace. A's own copy is unchanged, and a live write to a
+/// `remote`-routed wing still reports the hub as its first-filing palace.
+#[tokio::test]
+async fn replicated_drawer_reports_the_filing_palace_to_other_readers() {
+    let hub_dir = TempDir::new().unwrap();
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let hub_palace_id = hub_client(&hub_url)
+        .info()
+        .await
+        .expect("hub info")
+        .palace_id
+        .expect("a current hub reports its palace ID");
+
+    let mut a_rules = BTreeMap::new();
+    a_rules.insert("wing_both".to_owned(), combined_wing_rule_both_write());
+    a_rules.insert("wing_remote".to_owned(), combined_wing_rule_remote_write());
+    let a = mcp_server_with_hub(&a_dir, &hub_url, a_rules, RouteMode::Local, None).await;
+    let mut b_rules = BTreeMap::new();
+    b_rules.insert(
+        "wing_both".to_owned(),
+        ResolvedRouteRule {
+            mode: RouteMode::Remote,
+            remote: Some("shared".to_owned()),
+            write: WriteTarget::Local,
+        },
+    );
+    let b = mcp_server_with_hub_multi(
+        &b_dir,
+        &[("shared", hub_url.as_str())],
+        b_rules,
+        BTreeMap::new(),
+        RouteMode::Local,
+    )
+    .await;
+    let a_palace_id = status_of(&a).await["palace_id"].as_str().expect("A's palace ID").to_owned();
+    let b_palace_id = status_of(&b).await["palace_id"].as_str().expect("B's palace ID").to_owned();
+    assert_ne!(a_palace_id, b_palace_id);
+    assert_ne!(a_palace_id, hub_palace_id);
+
+    let content = "replica origin e2e: the backup window is sunday night";
+    let add = call_tool(
+        &a,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_both", "room": "ops", "content": content, "added_by": "a-agent"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let drawer_id = add["drawer_id"].as_str().unwrap().to_owned();
+    wait_for_hub_drawer(&hub_url, content, "wing_both", "ops").await;
+
+    let found = call_tool(
+        &b,
+        2,
+        "agentpalace_search",
+        json!({"query": content, "wing": "wing_both", "limit": 5}),
+    )
+    .await;
+    let hit = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["text"] == content)
+        .unwrap_or_else(|| panic!("B finds the replica through the hub: {found}"));
+    let provenance = &hit["provenance"];
+    assert_eq!(
+        provenance["held_by"],
+        json!({"origin": "remote:shared", "palace_id": hub_palace_id}),
+        "{provenance}"
+    );
+    assert_eq!(
+        provenance["content_origin"],
+        json!({"kind": "federated", "palace_id": a_palace_id, "record_id": drawer_id, "via": "remote:shared"}),
+        "{provenance}"
+    );
+    // The hub's object said nothing the translation dropped.
+    assert_eq!(provenance["upstream"], Value::Null, "{provenance}");
+    // `filed` describes the delivery to the hub, by the replication token.
+    assert_eq!(provenance["filed"]["credential"]["name"], "e2e-fed-user", "{provenance}");
+
+    // A's own copy still reports A as the palace that filed it.
+    let local = call_tool(&a, 3, "agentpalace_get_drawer", json!({"drawer_id": drawer_id})).await;
+    let local_provenance = local
+        .get("provenance")
+        .or_else(|| local.get("drawer").and_then(|drawer| drawer.get("provenance")))
+        .unwrap_or_else(|| panic!("get_drawer returns provenance: {local}"));
+    assert_eq!(local_provenance["held_by"]["origin"], "local", "{local}");
+    assert_eq!(
+        local_provenance["content_origin"],
+        json!({"kind": "local", "palace_id": a_palace_id, "record_id": null, "via": null}),
+        "{local}"
+    );
+
+    // A live write to a `remote`-routed wing sends no origin: the hub filed it first.
+    let remote_content = "replica origin e2e: written straight to the hub";
+    let live = call_tool(
+        &a,
+        4,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_remote", "room": "ops", "content": remote_content, "added_by": "a-agent",
+               "allow_near_duplicate": true}),
+    )
+    .await;
+    assert_eq!(live["success"], true, "{live}");
+    assert_eq!(live["applied_to"], "remote:hub", "{live}");
+    let live_id = live["drawer_id"].as_str().unwrap().to_owned();
+    let held = hub_client(&hub_url).get_drawer(&live_id).await.expect("hub copy");
+    assert!(held["provenance"].get("federated_original").is_none(), "{held}");
+    assert_eq!(held["provenance"]["storage_origin"]["origin_id"], hub_palace_id.as_str(), "{held}");
+}
+
 // ─── Test 22: add_drawer_both_replication_fails_with_remote_rejection ───────
 
 /// Combined/write:Both wing rule with a reachable remote that rejects the replication attempt
