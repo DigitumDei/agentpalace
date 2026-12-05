@@ -126,6 +126,12 @@ pub const SEARCH_FRESHNESS_CAPABILITY: &str = "search_freshness";
 /// advertise it, because older servers silently ignore unknown request fields.
 pub const PROVENANCE_V1_CAPABILITY: &str = "provenance_v1";
 
+/// `/v1/info` capability (issue #212): the server honours
+/// `AddDrawerRequest.origin_palace_id` and `DrawerCorrectionRequest.origin_palace_id`,
+/// recording a replicated drawer as first filed on the named palace. Replication sends the
+/// member only to servers that advertise it; an older server gets the request without it.
+pub const REPLICA_ORIGIN_V1_CAPABILITY: &str = "replica_origin_v1";
+
 /// `/v1/info` capability: the server classifies duplicate matches
 /// (`exact` / `series_update` / `near_duplicate`), accepts series updates, and
 /// honours `AddDrawerRequest.allow_near_duplicate`.
@@ -314,6 +320,12 @@ pub struct DrawerCorrectionRequest {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_drawer_id: Option<String>,
+    /// Replication only (`write: both`, issue #212): the palace ID of the palace where the
+    /// replacement was first filed. Applies only to a correction with `content`. Asserted by
+    /// the caller, not authenticated. Sent only to servers that advertise
+    /// [`REPLICA_ORIGIN_V1_CAPABILITY`]; omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_palace_id: Option<String>,
 }
 
 // ─── Drawer moves ─────────────────────────────────────────────────────────────
@@ -402,6 +414,13 @@ pub struct AddDrawerRequest {
     /// from the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<String>,
+    /// Replication only (`write: both`, issue #212): the palace ID of the palace where the
+    /// content was first filed. Asserted by the caller, not authenticated.
+    ///
+    /// Only sent to servers advertising [`REPLICA_ORIGIN_V1_CAPABILITY`]; omitted from the
+    /// wire when `None` so old servers see no new field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_palace_id: Option<String>,
 }
 
 /// Response body for `POST /drawers`.
@@ -1494,6 +1513,7 @@ mod tests {
             drawer_id: Some("drw_stable_local_id".to_owned()),
             operation_id: Some("op-add-42".to_owned()),
             allow_near_duplicate: false,
+            origin_palace_id: None,
         };
         let json = serde_json::to_string(&original).unwrap();
         assert!(json.contains("drw_stable_local_id"), "drawer_id must serialize: {json}");
@@ -1517,10 +1537,39 @@ mod tests {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("drawer_id"), "None drawer_id must be omitted: {json}");
         assert!(!json.contains("operation_id"), "None operation_id must be omitted: {json}");
+        assert!(!json.contains("origin_palace_id"), "None origin_palace_id must be omitted: {json}");
+    }
+
+    #[test]
+    fn replica_origin_member_round_trips_and_is_optional() {
+        // Issue #212: the member travels when set and is absent (not `null`) otherwise, and a
+        // payload written before it existed still deserialises.
+        let mut add: AddDrawerRequest =
+            serde_json::from_str(r#"{"wing":"w","room":"r","content":"c"}"#).unwrap();
+        assert_eq!(add.origin_palace_id, None);
+        add.origin_palace_id = Some("palace-a".to_owned());
+        let value = serde_json::to_value(&add).unwrap();
+        assert_eq!(value["origin_palace_id"], "palace-a");
+        assert_eq!(serde_json::from_value::<AddDrawerRequest>(value).unwrap(), add);
+
+        let correction = DrawerCorrectionRequest {
+            reason: "why".to_owned(),
+            content: Some("new".to_owned()),
+            origin_palace_id: Some("palace-a".to_owned()),
+            ..DrawerCorrectionRequest::default()
+        };
+        let value = serde_json::to_value(&correction).unwrap();
+        assert_eq!(value["origin_palace_id"], "palace-a");
+        assert_eq!(serde_json::from_value::<DrawerCorrectionRequest>(value).unwrap(), correction);
+        let without = DrawerCorrectionRequest { origin_palace_id: None, ..correction };
+        let value = serde_json::to_value(&without).unwrap();
+        assert!(value.get("origin_palace_id").is_none(), "{value}");
+        assert_eq!(REPLICA_ORIGIN_V1_CAPABILITY, "replica_origin_v1");
     }
 
     #[test]

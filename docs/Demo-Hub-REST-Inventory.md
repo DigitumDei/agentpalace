@@ -287,7 +287,7 @@ delegation/telemetry surfaces remain excluded.
   - `server_version`: string (e.g., `"0.2.0"`)
   - `federation_api_version`: u32 (`1`)
   - `embedding_profile`: string (e.g., `"balanced"`)
-  - `capabilities`: array of strings (`["drawers", "kg", "changes", "taxonomy", "ingest", "coordination", "coordination_task_list", "idempotent_mutations", "resumable_ingest", "ingest_preflight"]`)
+  - `capabilities`: array of strings (`["drawers", "kg", "changes", "taxonomy", "ingest", "coordination", "coordination_task_list", "idempotent_mutations", "resumable_ingest", "ingest_preflight"]` at this audit; the current server also advertises `search_freshness`, `duplicate_series`, `provenance_v1`, `replica_origin_v1`, `changes_commit_order` and `drawer_corrections_v1`, see [Federation.md](Federation.md))
   - `maintenance_enabled`: bool
   - `maintenance_background_enabled`: bool
   - `maintenance_idle_secs`: u64
@@ -355,6 +355,7 @@ delegation/telemetry surfaces remain excluded.
   - `added_by`: Option<string> (caller-asserted agent name)
   - `drawer_id`: Option<string> (optional client-pinned drawer ID for replication)
   - `operation_id`: Option<string> (idempotency key)
+  - `origin_palace_id`: Option<string> (added after this audit, issue #212: replication only, the palace that first filed the content; caller-asserted, not part of the receipt hash; see [Federation.md](Federation.md#replica-origin-replica_origin_v1))
 - **Retrieval Surface:** `200 OK`, JSON `AddDrawerResponse` (`success`, `drawer_id`, `wing`, `room`).
   - Errors: `409 Conflict` on near-duplicate content; `409 Conflict` on reused `operation_id` with differing payload; `403 Forbidden`; `422 Unprocessable Entity`.
 - **Durable Store:** LanceDB (vector embeddings + drawer content record), SQLite (`receipts` table, `changes` table, operational metadata).

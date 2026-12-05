@@ -312,6 +312,19 @@ where
     }
 }
 
+/// Reserve a loopback address that refuses connections, for a "down" remote.
+///
+/// Hold the port for the whole test with a bound socket that never listens, so connections are
+/// refused. Binding a listener and dropping it frees the port, and a hub spawned by a
+/// concurrently running test can be given the same port: the "down" remote then accepts and
+/// acknowledges mutations (seen in CI). Keep the returned socket alive for the whole test.
+fn reserve_dead_port() -> (tokio::net::TcpSocket, SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("create dead-port socket");
+    socket.bind("127.0.0.1:0".parse().expect("loopback address")).expect("bind dead port");
+    let addr = socket.local_addr().expect("dead-port address");
+    (socket, addr)
+}
+
 fn hub_client(hub_url: &str) -> std::sync::Arc<dyn RemoteApi> {
     std::sync::Arc::new(
         RemoteClient::new(RemoteEndpoint {
@@ -323,18 +336,6 @@ fn hub_client(hub_url: &str) -> std::sync::Arc<dyn RemoteApi> {
         })
         .unwrap(),
     )
-}
-
-/// Poll the hub directly until it holds a drawer whose content text equals `content`
-/// in the given wing/room — proof the background worker delivered the queued mutation.
-async fn wait_for_hub_drawer(hub_url: &str, content: &str, wing: &str, room: &str) {
-    let client = std::sync::Arc::clone(&hub_client(hub_url));
-    poll_until(
-        &format!("drawer `{content}` to appear on the hub"),
-        Duration::from_secs(20),
-        move || hub_has_drawer(std::sync::Arc::clone(&client), content, wing, room),
-    )
-    .await;
 }
 
 /// Whether the hub currently holds a drawer whose content text equals `content` in wing/room.
@@ -951,16 +952,14 @@ async fn different_embedding_profiles_per_side() {
 
 // ─── Test 4: remote_down_degrades_reads ──────────────────────────────────────
 
-/// When the federation remote is unreachable (port listener dropped), Combined-mode
+/// When the federation remote is unreachable (connection refused), Combined-mode
 /// search still returns local results plus a "warnings" entry. `agentpalace_status`
 /// reports the remote with "reachable": false. `agentpalace_kg_query` returns local
 /// facts plus warnings.
 #[tokio::test]
 async fn remote_down_degrades_reads() {
     // Bind a port to get a free address, then drop so nothing listens.
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -1447,15 +1446,13 @@ async fn wake_up_includes_remote_changes_from_hub() {
 
 // ─── Test 8: wake_up_with_down_remote_marks_unreachable_and_succeeds ─────────
 
-/// Point the hub config at a dropped-listener address (down remote).
+/// Point the hub config at an address that refuses connections (down remote).
 /// `agentpalace_wake_up` must still succeed (identity present) and
 /// `remote_changes.hub` must have `unreachable == true` with a non-empty error.
 #[tokio::test]
 async fn wake_up_with_down_remote_marks_unreachable_and_succeeds() {
     // Bind a port to get a free address, then drop so nothing listens.
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -2040,12 +2037,22 @@ async fn add_drawer_both_replicates_successfully() {
     // ── Verify the background worker eventually delivers to the hub ──────────
     // Combined search deduplicates the local and replicated copies and prefers
     // local, so it cannot prove the remote write occurred — poll the hub directly.
-    wait_for_hub_drawer(
-        &hub_url,
-        "dual-write e2e test drawer successful replication",
-        "wing_both",
-        "both-room",
-    )
+    // On a loaded machine the hub can take longer than the 5 s remote timeout to
+    // answer, so an attempt ends as a retryable unknown outcome and backs off
+    // (1 s, 2 s, 4 s, ... plus jitter). Expire that backoff between polls so the
+    // test asserts that the replica arrives, not that it arrives within one
+    // attempt plus backoff. The deadline is a hang guard, not a latency bound.
+    let palace_path = local_dir.path().join("palace");
+    let client = hub_client(&hub_url);
+    poll_until("the replicated drawer to appear on the hub", Duration::from_secs(60), || {
+        expire_retry_backoff(&palace_path);
+        hub_has_drawer(
+            std::sync::Arc::clone(&client),
+            "dual-write e2e test drawer successful replication",
+            "wing_both",
+            "both-room",
+        )
+    })
     .await;
 
     // The delivered operation must NOT be recorded as a terminal failure.
@@ -2053,6 +2060,128 @@ async fn add_drawer_both_replicates_successfully() {
         !status_has_terminal_failure(status, &operation_id)
     })
     .await;
+}
+
+// ─── Replica origin (issue #212) ─────────────────────────────────────────────
+
+/// Palace A files into a `write: both` wing; replication delivers to the hub; palace B, a
+/// second client of the hub under its own remote name, reads the hub's copy and sees A's
+/// palace ID as the first-filing palace. A's own copy is unchanged, and a live write to a
+/// `remote`-routed wing still reports the hub as its first-filing palace.
+#[tokio::test]
+async fn replicated_drawer_reports_the_filing_palace_to_other_readers() {
+    let hub_dir = TempDir::new().unwrap();
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let addr = spawn_server(&hub_dir).await;
+    let hub_url = format!("http://{addr}");
+    let hub_palace_id = hub_client(&hub_url)
+        .info()
+        .await
+        .expect("hub info")
+        .palace_id
+        .expect("a current hub reports its palace ID");
+
+    let mut a_rules = BTreeMap::new();
+    a_rules.insert("wing_both".to_owned(), combined_wing_rule_both_write());
+    a_rules.insert("wing_remote".to_owned(), combined_wing_rule_remote_write());
+    let a = mcp_server_with_hub(&a_dir, &hub_url, a_rules, RouteMode::Local, None).await;
+    let mut b_rules = BTreeMap::new();
+    b_rules.insert(
+        "wing_both".to_owned(),
+        ResolvedRouteRule {
+            mode: RouteMode::Remote,
+            remote: Some("shared".to_owned()),
+            write: WriteTarget::Local,
+        },
+    );
+    let b = mcp_server_with_hub_multi(
+        &b_dir,
+        &[("shared", hub_url.as_str())],
+        b_rules,
+        BTreeMap::new(),
+        RouteMode::Local,
+    )
+    .await;
+    let a_palace_id = status_of(&a).await["palace_id"].as_str().expect("A's palace ID").to_owned();
+    let b_palace_id = status_of(&b).await["palace_id"].as_str().expect("B's palace ID").to_owned();
+    assert_ne!(a_palace_id, b_palace_id);
+    assert_ne!(a_palace_id, hub_palace_id);
+
+    let content = "replica origin e2e: the backup window is sunday night";
+    let add = call_tool(
+        &a,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_both", "room": "ops", "content": content, "added_by": "a-agent"}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let drawer_id = add["drawer_id"].as_str().unwrap().to_owned();
+    let client = hub_client(&hub_url);
+    poll_until("the replica to appear on the hub", Duration::from_secs(60), || {
+        hub_has_drawer(std::sync::Arc::clone(&client), content, "wing_both", "ops")
+    })
+    .await;
+
+    let found = call_tool(
+        &b,
+        2,
+        "agentpalace_search",
+        json!({"query": content, "wing": "wing_both", "limit": 5}),
+    )
+    .await;
+    let hit = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["text"] == content)
+        .unwrap_or_else(|| panic!("B finds the replica through the hub: {found}"));
+    let provenance = &hit["provenance"];
+    assert_eq!(
+        provenance["held_by"],
+        json!({"origin": "remote:shared", "palace_id": hub_palace_id}),
+        "{provenance}"
+    );
+    assert_eq!(
+        provenance["content_origin"],
+        json!({"kind": "federated", "palace_id": a_palace_id, "record_id": drawer_id, "via": "remote:shared"}),
+        "{provenance}"
+    );
+    // The hub's object said nothing the translation dropped.
+    assert_eq!(provenance["upstream"], Value::Null, "{provenance}");
+    // `filed` describes the delivery to the hub, by the replication token.
+    assert_eq!(provenance["filed"]["credential"]["name"], "e2e-fed-user", "{provenance}");
+
+    // A's own copy still reports A as the palace that filed it.
+    let local = call_tool(&a, 3, "agentpalace_get_drawer", json!({"drawer_id": drawer_id})).await;
+    let local_provenance = local
+        .get("provenance")
+        .or_else(|| local.get("drawer").and_then(|drawer| drawer.get("provenance")))
+        .unwrap_or_else(|| panic!("get_drawer returns provenance: {local}"));
+    assert_eq!(local_provenance["held_by"]["origin"], "local", "{local}");
+    assert_eq!(
+        local_provenance["content_origin"],
+        json!({"kind": "local", "palace_id": a_palace_id, "record_id": null, "via": null}),
+        "{local}"
+    );
+
+    // A live write to a `remote`-routed wing sends no origin: the hub filed it first.
+    let remote_content = "replica origin e2e: written straight to the hub";
+    let live = call_tool(
+        &a,
+        4,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_remote", "room": "ops", "content": remote_content, "added_by": "a-agent",
+               "allow_near_duplicate": true}),
+    )
+    .await;
+    assert_eq!(live["success"], true, "{live}");
+    assert_eq!(live["applied_to"], "remote:hub", "{live}");
+    let live_id = live["drawer_id"].as_str().unwrap().to_owned();
+    let held = hub_client(&hub_url).get_drawer(&live_id).await.expect("hub copy");
+    assert!(held["provenance"].get("federated_original").is_none(), "{held}");
+    assert_eq!(held["provenance"]["storage_origin"]["origin_id"], hub_palace_id.as_str(), "{held}");
 }
 
 // ─── Test 22: add_drawer_both_replication_fails_with_remote_rejection ───────
@@ -2299,9 +2428,7 @@ async fn add_drawer_both_duplicate_replication() {
 /// treated as an idempotent retry.
 #[tokio::test]
 async fn add_drawer_both_near_duplicate_same_wing_room_rejected() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -2771,9 +2898,7 @@ async fn add_drawer_both_retry_reuses_local_drawer_and_replicates() {
 ///    `success:false` not-found and never a fresh synchronous remote delete.
 #[tokio::test]
 async fn delete_both_retry_after_local_delete_replays_same_operation() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -2894,9 +3019,7 @@ async fn delete_both_retry_after_local_delete_replays_same_operation() {
 /// here is already `pending`/retryable and is read back verbatim.
 #[tokio::test]
 async fn delete_both_retry_after_restart_replays_same_operation() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -3022,9 +3145,7 @@ async fn delete_both_retry_after_restart_replays_same_operation() {
 /// retryable backlog entry and NO terminal failure for that operation.
 #[tokio::test]
 async fn add_drawer_both_replication_fails_with_down_remote() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -3191,9 +3312,7 @@ async fn kg_add_both_replicates_successfully() {
 /// merely-unreachable remote.
 #[tokio::test]
 async fn kg_add_both_replication_fails_with_down_remote() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -3407,11 +3526,8 @@ async fn kg_invalidate_both_replicates_successfully() {
 /// reports `status: "queued"`; the worker keeps the intent retryable, never termially failed.
 #[tokio::test]
 async fn kg_invalidate_both_replication_fails_with_down_remote() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
-
     let local_dir = TempDir::new().unwrap();
 
     let mut remotes = BTreeMap::new();
@@ -4315,9 +4431,7 @@ async fn coordination_events_fanout_with_one_remote_down_still_returns_the_healt
     let hub_url = format!("http://{hub_addr}");
 
     // A dead address for the second remote — nothing is listening.
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let down_url = format!("http://{dead_addr}");
 
     let hub_client = RemoteClient::new(RemoteEndpoint {
@@ -5826,6 +5940,7 @@ async fn a_move_between_remote_wings_is_made_on_the_remote() {
             allow_near_duplicate: true,
             source_author: None,
             source_refs: Vec::new(),
+            origin_palace_id: None,
         })
         .await
         .unwrap();

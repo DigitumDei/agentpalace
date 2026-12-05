@@ -137,6 +137,7 @@ async fn round_trip_drawers_and_changes() {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         })
         .await
         .unwrap();
@@ -286,6 +287,7 @@ async fn duplicate_add_is_remote_rejected_409() {
         drawer_id: None,
         operation_id: None,
         allow_near_duplicate: false,
+        origin_palace_id: None,
     };
 
     // First add — must succeed
@@ -329,6 +331,7 @@ async fn diary_write_is_remote_rejected() {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         })
         .await;
 
@@ -436,10 +439,12 @@ async fn version_skew_is_hard_error() {
 
 #[tokio::test]
 async fn unreachable_remote_is_degradable() {
-    // Bind a listener to get a free port, then drop it so nothing is listening.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // Hold the port for the whole test with a bound socket that never listens, so connections
+    // are refused. Binding a listener and dropping it frees the port, and a server spawned by a
+    // concurrently running test can be given the same port and answer.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
 
     let client = client_for(addr, Some(TEST_TOKEN));
 
@@ -448,8 +453,9 @@ async fn unreachable_remote_is_degradable() {
         Err(ref err @ RemoteError::Unreachable { .. }) => {
             assert!(err.is_degradable(), "Unreachable must be degradable");
         }
-        other => panic!("expected Unreachable for dropped listener, got: {other:?}"),
+        other => panic!("expected Unreachable for refused connection, got: {other:?}"),
     }
+    drop(socket);
 }
 
 // ─── Test 9: ingest_batch_round_trip ─────────────────────────────────────────
@@ -775,6 +781,7 @@ async fn correct_drawer_round_trip_and_corrected_search() {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
             source_author: None,
             source_refs: Vec::new(),
         })
@@ -901,6 +908,7 @@ async fn move_drawer_round_trip() {
             allow_near_duplicate: false,
             source_author: None,
             source_refs: Vec::new(),
+            origin_palace_id: None,
         })
         .await
         .unwrap();
@@ -1264,6 +1272,7 @@ async fn replication_wire_fields_accepted_by_server() {
             drawer_id: Some("stable-local-drawer-id-e2e".to_owned()),
             operation_id: Some("op-add-e2e-1".to_owned()),
             allow_near_duplicate: false,
+            origin_palace_id: None,
         })
         .await
         .unwrap();
@@ -1285,6 +1294,7 @@ async fn replication_wire_fields_accepted_by_server() {
         drawer_id: None,
         operation_id: None,
         allow_near_duplicate: false,
+        origin_palace_id: None,
     });
     let second = again.await.unwrap();
     assert!(second.success);

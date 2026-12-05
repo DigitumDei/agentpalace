@@ -1576,16 +1576,22 @@ where
         let queue_limit = config.low_cpu.effective_queue_limit().min(Semaphore::MAX_PERMITS);
         let runtime = McpRuntime::new(config, provider, lineage_id).await?;
         let federation_worker = runtime.federation.as_ref().and_then(|router| {
-            (!router.remotes.is_empty())
-                .then(|| (runtime.outbox.clone(), router.remotes.clone(), runtime.metrics.clone()))
+            (!router.remotes.is_empty()).then(|| {
+                (
+                    runtime.outbox.clone(),
+                    router.remotes.clone(),
+                    runtime.metrics.clone(),
+                    runtime.storage.palace_id().to_owned(),
+                )
+            })
         });
         let auth = Arc::new(auth::RemoteAuth::new(
             runtime.federation.as_ref().map_or_else(BTreeMap::new, |router| router.oauth_remotes.clone()),
         ));
         let leases = Arc::new(LeaseRuntime::from_runtime(&runtime));
         let runtime = Arc::new(Mutex::new(runtime));
-        if let Some((outbox, remotes, metrics)) = federation_worker {
-            tokio::spawn(run_replication_worker(outbox, remotes, metrics));
+        if let Some((outbox, remotes, metrics, palace_id)) = federation_worker {
+            tokio::spawn(run_replication_worker(outbox, remotes, metrics, palace_id));
             tokio::spawn(run_staged_reconciliation(runtime.clone()));
         }
         Ok(Self {
@@ -4032,6 +4038,7 @@ where
                                     drawer_id: Some(existing_drawer_id.to_owned()),
                                     operation_id: None,
                                     allow_near_duplicate,
+                                    origin_palace_id: None,
                                 },
                             },
                         )
@@ -4166,6 +4173,7 @@ where
                             drawer_id: Some(drawer_id.as_str().to_owned()),
                             operation_id: None,
                             allow_near_duplicate,
+                            origin_palace_id: None,
                         },
                     },
                 )
@@ -14119,6 +14127,22 @@ mod tests {
         };
         fragment_for_maintenance(&storage, "first").await;
         let probe = maintenance_probe(&storage);
+        // Also count lease claims. The idle clock starts at `signal_activity`, which runs
+        // before each write, so on a loaded machine where one write outlasts `idle_secs`
+        // a pass can start mid-batch and finish without the fragments written after it.
+        // Passes are serialised by the lease, so the Nth release ends the Nth claim.
+        probe
+            .execute_batch(
+                "CREATE TABLE maintenance_claims (claimed INTEGER NOT NULL);
+                 INSERT INTO maintenance_claims VALUES (0);
+                 CREATE TRIGGER maintenance_probe_claim AFTER UPDATE ON maintenance_leases
+                 WHEN OLD.holder = '' AND NEW.holder != ''
+                 BEGIN UPDATE maintenance_claims SET claimed = claimed + 1; END;",
+            )
+            .unwrap();
+        let claimed_maintenance = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT claimed FROM maintenance_claims", [], |row| row.get(0)).unwrap()
+        };
         let server = harness.server.clone();
         let (client, stream) = tokio::io::duplex(8192);
         let (read, write) = tokio::io::split(stream);
@@ -14132,10 +14156,16 @@ mod tests {
             if round == 1 {
                 fragment_for_maintenance(&storage, "second").await;
             }
-            let baseline = completed_maintenance(&probe);
-            // Continuing read-only MCP traffic must not starve maintenance.
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                while completed_maintenance(&probe) == baseline {
+            // Wait for a pass that claimed the lease after every write above had committed:
+            // only that pass is guaranteed to see all the fragments. Consume the activity
+            // flag first, as the scheduler's window check would, so that pass cannot abort
+            // on a signal from a write that has already finished.
+            storage.take_activity_signal();
+            let claimed_before = claimed_maintenance(&probe);
+            // Continuing read-only MCP traffic must not starve maintenance. The timeout is a
+            // hang guard: a pass already running must finish before the awaited one starts.
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while completed_maintenance(&probe) <= claimed_before {
                     write
                         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
                         .await
@@ -17963,6 +17993,7 @@ mod tests {
                         drawer_id: Some(pinned_id.as_str().to_owned()),
                         operation_id: None,
                         allow_near_duplicate: false,
+                        origin_palace_id: None,
                     },
                 },
             )
@@ -18043,6 +18074,7 @@ mod tests {
                         drawer_id: Some(pinned_id.as_str().to_owned()),
                         operation_id: None,
                         allow_near_duplicate: false,
+                        origin_palace_id: None,
                     },
                 },
             )
