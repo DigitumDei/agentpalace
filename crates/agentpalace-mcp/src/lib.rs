@@ -66,7 +66,9 @@ use agentpalace_storage::{
     TargetWing, WithdrawCorrection, correction_idempotency_scope, derived_correction_operation_id,
     derived_withdrawal_operation_id,
 };
-use agentpalace_storage::{DrawerMove, MoveDrawerOutcome, MoveRejection, NotMovableReason};
+use agentpalace_storage::{
+    DrawerMove, MoveDrawerOutcome, MoveRejection, NotMovableReason, not_movable_reason,
+};
 use agentpalace_storage::{
     AgentLineageRecord, ChangeEvent, ChangeLogStore, CoordinationCursor, CoordinationStore,
     CoordinationVisibility, DelegationStore, DiaryStore, DrawerFilter, DrawerStore,
@@ -770,14 +772,15 @@ impl ToolName {
             },
             Self::MoveDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. Local palace only: if the drawer's wing or the destination is routed to write to a remote palace (`remote` or `write: both`), the move is refused and nothing is stored. Moves one drawer; there is no wing rename.",
+                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. A move never changes which palaces hold a drawer, so the drawer's wing and the destination wing must be stored in the same palaces: both local moves locally; both routed `remote` to the same remote sends the move to that remote, which answers (the result names it in `origin` and `applied_to`); both `write: both` with the same remote moves locally first and then replicates the move through the durable outbox (the result carries `replication`; a remote known not to support moves is refused before anything is stored). Any other pair (a local wing with a remote-routed one, `remote` with `write: both`, or two different remotes) is refused with `success: false`, `reason: \"cross_palace_move\"`, and nothing is stored. For a drawer the local palace does not hold, pass `from_wing` (its current wing) to choose the remote; without it the answer is `not_found` with a hint. When the local palace holds the drawer, its own wing (and its source label, as for adds: a `diary:` label keeps it local) decides the routing, and a `from_wing` naming another wing is refused (`reason: \"drawer_in_another_wing\"`) with nothing sent anywhere. Moves one drawer; there is no wing rename.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "drawer_id":{"type":"string","description":"ID of the drawer to move"},
                         "wing":{"type":"string","description":"Destination wing"},
                         "room":{"type":"string","description":"Destination room (optional; omitted keeps the drawer's room)"},
-                        "moved_by":{"type":"string","description":"Who is moving it (default: mcp); recorded as the actor of the change events"}
+                        "moved_by":{"type":"string","description":"Who is moving it (default: mcp); recorded as the actor of the change events"},
+                        "from_wing":{"type":"string","description":"The drawer's current wing (optional). Used only when the local palace does not hold the drawer, to choose the remote palace to send the move to; it never overrides the wing the local palace knows"}
                     },
                     "required":["drawer_id","wing"]
                 }),
@@ -2229,6 +2232,17 @@ where
                     operation.operation_id
                 ))),
             },
+            // The local move committed exactly when the drawer is in the staged destination.
+            ReplicationMutation::DrawerMove { request } => {
+                let drawer_id = parse_drawer_id(&request.drawer_id).map_err(|error| match error {
+                    ToolError::InvalidParams(message) => McpError::Replication(message),
+                    ToolError::Internal(error) => error,
+                })?;
+                Ok(storage.drawer_store().get_drawer(&drawer_id).await?.is_some_and(|drawer| {
+                    drawer.wing.as_str() == request.wing
+                        && request.room.as_deref().is_none_or(|room| drawer.room.as_str() == room)
+                }))
+            }
             ReplicationMutation::KgInvalidate { request } => {
                 // An already-inactive fact is a committed no-op for invalidation, but an
                 // unknown entity means the local mutation could not have committed. Keep those
@@ -4071,23 +4085,28 @@ where
             // These matches come from the local palace's own search, so their IDs are local
             // drawers; a remote-routed add returned the remote's response above. An exact copy
             // blocks whatever `allow_near_duplicate` says, so this hint takes precedence. It is
-            // left out when the move itself would be refused as remote-routed.
+            // left out when the move itself would be refused because the two wings are not
+            // stored in the same palaces.
             let movable_copy = duplicates.iter().any(|entry| {
-                let (Some(other_wing), Some(other_room)) = (
+                let (Some(other_id), Some(other_wing), Some(other_room)) = (
+                    entry["id"].as_str().and_then(|value| DrawerId::new(value).ok()),
                     entry["wing"].as_str().and_then(|value| WingId::new(value).ok()),
                     entry["room"].as_str().and_then(|value| RoomId::new(value).ok()),
                 ) else {
                     return false;
                 };
                 entry["relation"] == "exact"
-                    && entry["id"].is_string()
                     && other_wing != wing
                     && self
-                        .refuse_remote_routed_move(
-                            &[("source", &other_wing, &other_room), ("destination", &wing, &room)],
-                            "",
+                        // The match carries no source label; this is the plan of an
+                        // ordinary authored drawer.
+                        .move_plan(
+                            &other_id,
+                            None,
+                            (&other_wing, Some(&other_room)),
+                            (&wing, Some(&room)),
                         )
-                        .is_ok()
+                        .is_ok_and(|plan| plan.is_ok())
             });
             if movable_copy {
                 refusal["hint"] = json!(
@@ -4455,127 +4474,253 @@ where
         Ok(result)
     }
 
-    /// Refuse a move whose source or destination is routed to write to a remote palace
-    /// (`remote`, or `write: both`): moves are local-only in this release (issue #88).
-    fn refuse_remote_routed_move(
+    /// How a move from the `source` wing (and room, when known) to the `destination` is carried
+    /// out (issue #88): `Ok` with the route both wings share, or `Err` with the
+    /// `cross_palace_move` refusal when they are not stored in the same palaces. A move never
+    /// changes which palaces hold a drawer, so it is supported only when both wings are local,
+    /// both `remote` to the same remote, or both `write: both` with the same remote.
+    ///
+    /// `source_file` is the drawer's stored source label when the local palace holds it. It
+    /// is applied to both places, as the add applied it, so a drawer kept local by its label
+    /// (`diary:`) is routed local on both sides and moved locally.
+    fn move_plan(
         &self,
-        places: &[(&str, &WingId, &RoomId)],
-        source_file: &str,
-    ) -> ToolResult<()> {
+        drawer_id: &DrawerId,
+        source_file: Option<&str>,
+        source: (&WingId, Option<&RoomId>),
+        destination: (&WingId, Option<&RoomId>),
+    ) -> ToolResult<std::result::Result<CorrectionRoute, Value>> {
+        let from = self.drawer_write_route(source.0, source.1, source_file)?;
+        let to = self.drawer_write_route(destination.0, destination.1, source_file)?;
+        let supported = match (&from, &to) {
+            (CorrectionRoute::Local, CorrectionRoute::Local) => true,
+            (CorrectionRoute::Remote(a), CorrectionRoute::Remote(b))
+            | (CorrectionRoute::Both(a), CorrectionRoute::Both(b)) => a == b,
+            _ => false,
+        };
+        if supported {
+            return Ok(Ok(from));
+        }
+        let stored_in = |route: &CorrectionRoute| match route {
+            CorrectionRoute::Local => "the local palace only".to_owned(),
+            CorrectionRoute::Remote(remote) => format!("remote `{remote}` only (`remote`)"),
+            CorrectionRoute::Both(remote) => {
+                format!("both the local palace and remote `{remote}` (`write: both`)")
+            }
+        };
+        Ok(Err(json!({
+            "success": false,
+            "reason": "cross_palace_move",
+            "drawer_id": drawer_id.as_str(),
+            "message": format!(
+                "the drawer's wing `{}` is stored in {}, and the destination wing `{}` in {}. A \
+                 move never changes which palaces hold a drawer, so both wings must be stored in \
+                 the same palaces. Nothing was stored",
+                source.0,
+                stored_in(&from),
+                destination.0,
+                stored_in(&to),
+            ),
+        })))
+    }
+
+    /// Refuse a `write: both` move up front when its remote says it cannot take moves, so
+    /// nothing is moved locally that could never replicate. An unreachable remote (capability
+    /// unknown) does not block the local move: the outbox retries.
+    async fn refuse_unreplicable_move(&self, remote: &str) -> ToolResult<()> {
         let Some(router) = &self.federation else { return Ok(()) };
-        for (side, wing, room) in places {
-            let route = router.resolve_drawer_route(
-                Some(wing.as_str()),
-                Some(room.as_str()),
-                (!source_file.is_empty()).then_some(source_file),
-            );
-            let routing = match router.resolve_write_target(&route) {
-                WriteTarget::Local => continue,
-                WriteTarget::Remote => "remote",
-                WriteTarget::Both => "write: both",
-            };
+        if router
+            .remote_has_capability(remote, agentpalace_federation::DRAWER_MOVES_V1_CAPABILITY)
+            .await
+            == Some(false)
+        {
             return Err(ToolError::InvalidParams(format!(
-                "the {side} wing `{wing}` (room `{room}`) is routed to write to a remote palace \
-                 ({routing}); moving drawers in or out of remote-routed wings is not supported. \
-                 Nothing was stored."
+                "these wings are written to both palaces (`write: both`), and remote `{remote}` \
+                 does not support drawer moves (it does not advertise `{}`); nothing was stored",
+                agentpalace_federation::DRAWER_MOVES_V1_CAPABILITY
             )));
         }
         Ok(())
     }
 
-    /// `agentpalace_move_drawer` (issue #88): move one local drawer to another wing and/or room
-    /// in one atomic write, keeping its ID.
+    /// `agentpalace_move_drawer` (issue #88): move one drawer to another wing and/or room in
+    /// one atomic write, keeping its ID. Local wings move locally; two `remote` wings of one
+    /// remote move on that remote; two `write: both` wings of one remote move locally and
+    /// replicate through the durable outbox. Any other pair is refused (`cross_palace_move`).
     async fn tool_move_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
         let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
         let wing = parse_wing_id(&required_string(arguments, "wing")?)?;
         let room = optional_string(arguments, "room")?.map(|room| parse_room_id(&room)).transpose()?;
         let moved_by = optional_string(arguments, "moved_by")?.unwrap_or_else(|| "mcp".to_owned());
+        let from_wing =
+            optional_string(arguments, "from_wing")?.map(|value| parse_wing_id(&value)).transpose()?;
+        let federated = self.federation.is_some();
 
-        let not_found = || {
-            json!({
-                "success": false,
-                "reason": "not_found",
-                "drawer_id": drawer_id.as_str(),
-                "message": "no such drawer in the local palace; nothing was stored",
-            })
+        // The local palace's own record decides where the drawer is: a caller-supplied
+        // `from_wing` never overrides it, and is used only to route a drawer the local palace
+        // does not hold.
+        let current = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()?;
+        let (source_wing, source_room) = match &current {
+            Some(current) => {
+                if from_wing.as_ref().is_some_and(|stated| *stated != current.wing) {
+                    return Ok(json!({
+                        "success": false,
+                        "reason": "drawer_in_another_wing",
+                        "drawer_id": drawer_id.as_str(),
+                        "message": "the local palace holds this drawer in another wing than \
+                                    `from_wing`; nothing was sent or stored",
+                    }));
+                }
+                // Refused here, before any routing, exactly as storage would refuse it.
+                if let Some(reason) = not_movable_reason(current) {
+                    return move_outcome_json(
+                        &drawer_id,
+                        MoveDrawerOutcome::Rejected(MoveRejection::NotMovable {
+                            reason,
+                            ingest_mode: current.ingest_mode.clone(),
+                        }),
+                    );
+                }
+                (current.wing.clone(), Some(current.room.clone()))
+            }
+            None => match &from_wing {
+                Some(stated) => (stated.clone(), None),
+                None => {
+                    let mut refusal = move_outcome_json(
+                        &drawer_id,
+                        MoveDrawerOutcome::Rejected(MoveRejection::NotFound),
+                    )?;
+                    if federated {
+                        refusal["hint"] = json!(
+                            "to move a drawer held by a remote palace, pass `from_wing`: the wing \
+                             it is in, routed to write to that remote"
+                        );
+                    }
+                    return Ok(refusal);
+                }
+            },
         };
-        let Some(current) = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()? else {
-            return Ok(not_found());
+        let destination_room = room.clone().or_else(|| source_room.clone());
+        if wing.as_str() == SHARED_AGENT_DIARY_WING
+            || destination_room.as_ref().is_some_and(|room| room.as_str() == DIARY_ROOM)
+        {
+            return move_outcome_json(
+                &drawer_id,
+                MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination),
+            );
+        }
+        let route = match self.move_plan(
+            &drawer_id,
+            current.as_ref().map(|current| current.source_file.as_str()),
+            (&source_wing, source_room.as_ref()),
+            (&wing, destination_room.as_ref()),
+        )? {
+            Ok(route) => route,
+            Err(refusal) => return Ok(refusal),
         };
-        let destination_room = room.clone().unwrap_or_else(|| current.room.clone());
-        self.refuse_remote_routed_move(
-            &[("source", &current.wing, &current.room), ("destination", &wing, &destination_room)],
-            &current.source_file,
-        )?;
 
-        let request = DrawerMove { drawer_id: drawer_id.clone(), wing, room, moved_by };
+        let replicate_to = match route {
+            CorrectionRoute::Local => None,
+            CorrectionRoute::Remote(remote) => {
+                // Both wings are written on the remote, which answers for the drawers it holds,
+                // even when a stale local copy exists.
+                let Some(router) = &self.federation else {
+                    return Err(ToolError::InvalidParams("federation is not configured".to_owned()));
+                };
+                let request = agentpalace_federation::DrawerMoveRequest {
+                    drawer_id: drawer_id.as_str().to_owned(),
+                    wing: wing.as_str().to_owned(),
+                    room: room.as_ref().map(|room| room.as_str().to_owned()),
+                    moved_by: Some(moved_by),
+                    operation_id: None,
+                };
+                return router.move_drawer_remote(&remote, request).await;
+            }
+            CorrectionRoute::Both(remote) => {
+                self.refuse_unreplicable_move(&remote).await?;
+                Some(remote)
+            }
+        };
+
+        // From here the move is made in the local palace. A drawer it did not hold when it was
+        // read above is `not_found` now, without asking storage again: another process sharing
+        // this palace could have added the drawer since, and moving it here with nothing
+        // staged would leave a `write: both` remote copy where its queued add puts it.
+        if current.is_none() {
+            return move_outcome_json(&drawer_id, MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
+        }
+
+        // `write: both`: stage the replication before the local move (activated after it,
+        // cancelled if nothing moved). The payload names the destination room explicitly, so
+        // the remote copy ends where the local one does, and it is ordered with the drawer's
+        // other mutations (its add included) by the drawer ID.
+        let staged = match (&replicate_to, &destination_room, &current) {
+            (Some(remote), Some(destination_room), Some(_)) => Some(
+                self.stage_replication(
+                    format!(
+                        "drawer-move:{drawer_id}:{}",
+                        OffsetDateTime::now_utc().unix_timestamp_nanos()
+                    ),
+                    "drawer_move",
+                    drawer_id.as_str().to_owned(),
+                    remote.clone(),
+                    drawer_id.as_str().to_owned(),
+                    ReplicationMutation::DrawerMove {
+                        request: agentpalace_federation::DrawerMoveRequest {
+                            drawer_id: drawer_id.as_str().to_owned(),
+                            wing: wing.as_str().to_owned(),
+                            room: Some(destination_room.as_str().to_owned()),
+                            moved_by: Some(moved_by.clone()),
+                            // Delivery sends the outbox operation's own ID.
+                            operation_id: None,
+                        },
+                    },
+                )
+                .map_tool()?,
+            ),
+            _ => None,
+        };
+
+        // A staged replication was planned from the place read above and pins the destination
+        // room, so the local move uses the same room and requires the drawer to still be in the
+        // wing and room that were read. If another writer (another process sharing this palace)
+        // changed either in between, the move is `not_found` and the staged operation is
+        // cancelled below, so the two palaces cannot end up disagreeing. Without replication,
+        // storage resolves an omitted room itself and checks nothing.
+        let (room, expected_wing, expected_room) = match &staged {
+            Some(_) => {
+                (destination_room.clone(), Some(source_wing.clone()), source_room.clone())
+            }
+            None => (room, None, None),
+        };
+        let request = DrawerMove {
+            drawer_id: drawer_id.clone(),
+            wing,
+            room,
+            moved_by,
+            by: None,
+            expected_wing,
+            expected_room,
+        };
         let commit_started = std::time::Instant::now();
+        // On an error the move's outcome is unknown, so a staged intent is left staged: startup
+        // reconciliation activates it if the drawer is in the destination and cancels it if not.
         let outcome = self.storage.move_drawer(&request).await.map_tool()?;
         self.metrics.record("commit", commit_started.elapsed());
-        match outcome {
-            MoveDrawerOutcome::Moved { from_wing, from_room, wing, room, event_error } => {
-                let mut result = json!({
-                    "success": true,
-                    "moved": true,
-                    "drawer_id": drawer_id.as_str(),
-                    "wing": wing.as_str(),
-                    "room": room.as_str(),
-                    "from_wing": from_wing.as_str(),
-                    "from_room": from_room.as_str(),
-                });
-                if let Some(error) = event_error {
-                    tracing::warn!(%drawer_id, %error, "drawer moved but its change events were not recorded");
-                    result["warning"] = json!(format!(
-                        "the drawer moved, but its drawer_moved change events could not be recorded: {error}"
-                    ));
-                }
-                Ok(result)
-            }
-            MoveDrawerOutcome::Unchanged { wing, room } => Ok(json!({
-                "success": true,
-                "moved": false,
-                "drawer_id": drawer_id.as_str(),
-                "wing": wing.as_str(),
-                "room": room.as_str(),
-                "from_wing": wing.as_str(),
-                "from_room": room.as_str(),
-            })),
-            MoveDrawerOutcome::Rejected(MoveRejection::NotFound) => Ok(not_found()),
-            MoveDrawerOutcome::Rejected(MoveRejection::NotMovable { reason, ingest_mode }) => {
-                let message = match reason {
-                    NotMovableReason::Diary => {
-                        "diary entries cannot be moved: their summaries are tied to their wing"
-                    }
-                    NotMovableReason::SourceBacked => {
-                        "mined or source-backed drawers cannot be moved: the next mining run would \
-                         recreate them in their old place"
-                    }
-                };
-                Ok(json!({
-                    "success": false,
-                    "reason": "target_not_movable",
-                    "drawer_id": drawer_id.as_str(),
-                    "kind": reason.as_str(),
-                    "ingest_mode": ingest_mode,
-                    "message": format!("{message}; nothing was stored"),
-                }))
-            }
-            MoveDrawerOutcome::Rejected(MoveRejection::InCorrection { correction_id }) => Ok(json!({
-                "success": false,
-                "reason": "drawer_in_correction",
-                "drawer_id": drawer_id.as_str(),
-                "correction_id": correction_id,
-                "message": "the drawer is a target or the replacement of a pending or live correction, \
-                            whose record names its wing and room; withdraw the correction first. \
-                            Nothing was stored",
-            })),
-            MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination) => {
-                Err(ToolError::InvalidParams(format!(
-                    "drawers cannot be moved into the `{DIARY_ROOM}` room or the \
-                     `{SHARED_AGENT_DIARY_WING}` wing, which hold diary entries only. Nothing was stored."
-                )))
-            }
+        let moved = matches!(outcome, MoveDrawerOutcome::Moved { .. });
+        if let Some(operation) = &staged
+            && !moved
+        {
+            self.cancel_staged_replication(operation);
         }
+        let mut result = move_outcome_json(&drawer_id, outcome)?;
+        if let Some(operation) = &staged
+            && moved
+        {
+            let operation = self.activate_replication(operation).map_err(ToolError::Internal)?;
+            result["replication"] = replication_status_for_operation(&operation);
+        }
+        Ok(result)
     }
 
     async fn tool_diary_write(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -5554,6 +5699,18 @@ where
     /// then replicated through the durable outbox). Diary-shaped places are always local, as
     /// for adds.
     fn correction_route(&self, wing: &WingId, room: Option<&RoomId>) -> ToolResult<CorrectionRoute> {
+        self.drawer_write_route(wing, room, None)
+    }
+
+    /// [`Self::correction_route`] for a drawer whose source label is known: the label goes to
+    /// the router too, so a `diary:` label keeps a drawer local exactly as it did when it was
+    /// added (see `tool_add_drawer`).
+    fn drawer_write_route(
+        &self,
+        wing: &WingId,
+        room: Option<&RoomId>,
+        source_file: Option<&str>,
+    ) -> ToolResult<CorrectionRoute> {
         let Some(router) = &self.federation else { return Ok(CorrectionRoute::Local) };
         if wing.as_str() == SHARED_AGENT_DIARY_WING
             || room.is_some_and(|room| room.as_str() == DIARY_ROOM)
@@ -5561,7 +5718,7 @@ where
             return Ok(CorrectionRoute::Local);
         }
         let route =
-            router.resolve_drawer_route(Some(wing.as_str()), room.map(RoomId::as_str), None);
+            router.resolve_drawer_route(Some(wing.as_str()), room.map(RoomId::as_str), source_file);
         let target = router.resolve_write_target(&route);
         let remote = || {
             route.remote.clone().ok_or_else(|| {
@@ -8639,8 +8796,83 @@ fn generated_drawer_id(
         .map_err(|error| ToolError::InvalidParams(error.to_string()))
 }
 
-/// Where a drawer correction or withdrawal is written (issue #156); see
-/// `McpRuntime::correction_route`.
+/// The result object of `agentpalace_move_drawer` for a local move's `outcome` (issue #88). A
+/// diary destination is an invalid argument rather than a refusal.
+fn move_outcome_json(drawer_id: &DrawerId, outcome: MoveDrawerOutcome) -> ToolResult<Value> {
+    Ok(match outcome {
+        MoveDrawerOutcome::Moved { from_wing, from_room, wing, room, event_error } => {
+            let mut result = json!({
+                "success": true,
+                "moved": true,
+                "drawer_id": drawer_id.as_str(),
+                "wing": wing.as_str(),
+                "room": room.as_str(),
+                "from_wing": from_wing.as_str(),
+                "from_room": from_room.as_str(),
+            });
+            if let Some(error) = event_error {
+                tracing::warn!(%drawer_id, %error, "drawer moved but its change events were not recorded");
+                result["warning"] = json!(format!(
+                    "the drawer moved, but its drawer_moved change events could not be recorded: {error}"
+                ));
+            }
+            result
+        }
+        MoveDrawerOutcome::Unchanged { wing, room } => json!({
+            "success": true,
+            "moved": false,
+            "drawer_id": drawer_id.as_str(),
+            "wing": wing.as_str(),
+            "room": room.as_str(),
+            "from_wing": wing.as_str(),
+            "from_room": room.as_str(),
+        }),
+        MoveDrawerOutcome::Rejected(MoveRejection::NotFound) => json!({
+            "success": false,
+            "reason": "not_found",
+            "drawer_id": drawer_id.as_str(),
+            "message": "no such drawer in the local palace; nothing was stored",
+        }),
+        MoveDrawerOutcome::Rejected(MoveRejection::NotMovable { reason, ingest_mode }) => {
+            let message = match reason {
+                NotMovableReason::Diary => {
+                    "diary entries cannot be moved: their summaries are tied to their wing"
+                }
+                NotMovableReason::SourceBacked => {
+                    "mined or source-backed drawers cannot be moved: the next mining run would \
+                     recreate them in their old place"
+                }
+            };
+            json!({
+                "success": false,
+                "reason": "target_not_movable",
+                "drawer_id": drawer_id.as_str(),
+                "kind": reason.as_str(),
+                "ingest_mode": ingest_mode,
+                "message": format!("{message}; nothing was stored"),
+            })
+        }
+        MoveDrawerOutcome::Rejected(MoveRejection::InCorrection { correction_id }) => json!({
+            "success": false,
+            "reason": "drawer_in_correction",
+            "drawer_id": drawer_id.as_str(),
+            "correction_id": correction_id,
+            "message": "the drawer is a target or the replacement of a pending or live correction, \
+                        whose record names its wing and room; withdraw the correction first. \
+                        Nothing was stored",
+        }),
+        MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination) => {
+            return Err(ToolError::InvalidParams(format!(
+                "drawers cannot be moved into the `{DIARY_ROOM}` room or the \
+                 `{SHARED_AGENT_DIARY_WING}` wing, which hold diary entries only. Nothing was stored."
+            )));
+        }
+    })
+}
+
+/// Where a drawer correction or withdrawal is written (issue #156), or where a drawer move's
+/// source or destination wing writes (issue #88); see `McpRuntime::correction_route`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CorrectionRoute {
     /// The local palace only.
     Local,
@@ -16568,7 +16800,16 @@ mod tests {
         /// [`RemoteError::UnknownOutcome`] so the MCP tool surface's structured unknown-outcome
         /// result can be asserted end to end.
         mutation_unknown_outcome: bool,
+        /// Run (once) by the next `has_capability` call, which then answers `None` (unknown).
+        /// Lets a test change the local palace at a known point inside a `write: both` tool
+        /// call: after the tool read the drawer and before it writes.
+        capability_hook: CapabilityHook,
     }
+
+    /// See `LibMockRemote::capability_hook`.
+    type CapabilityHook = std::sync::Arc<
+        std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+    >;
 
     /// Canned outcomes for `LibMockRemote::coordination_events`/`coordination_inbox`.
     #[derive(Clone, Copy, Default)]
@@ -16596,6 +16837,7 @@ mod tests {
                 coordination_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 coordination_fanout_outcome: LibMockFanoutOutcome::default(),
                 mutation_unknown_outcome: false,
+                capability_hook: CapabilityHook::default(),
             }
         }
     }
@@ -16618,6 +16860,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl agentpalace_remote::RemoteApi for LibMockRemote {
+        async fn has_capability(&self, _capability: &str) -> agentpalace_remote::Result<Option<bool>> {
+            let hook = self.capability_hook.lock().expect("capability hook lock").take();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+            Ok(None)
+        }
         async fn info(&self) -> agentpalace_remote::Result<agentpalace_federation::InfoResponse> {
             Err(agentpalace_remote::RemoteError::Unreachable {
                 remote: "mock".to_owned(),

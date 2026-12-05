@@ -1154,6 +1154,27 @@ impl RemoteApi for RemoteClient {
         self.execute(rb, CallKind::Mutation).await
     }
 
+    /// Move one drawer to another wing and/or room (`POST /v1/drawers/moves`).
+    ///
+    /// Refuses before sending anything when the remote's `/v1/info` does not advertise
+    /// `drawer_moves_v1`, as [`Self::correct_drawer`] does for corrections.
+    async fn move_drawer(
+        &self,
+        req: agentpalace_federation::DrawerMoveRequest,
+    ) -> Result<serde_json::Value> {
+        let info = self.ensure_handshake().await?;
+        let capability = agentpalace_federation::DRAWER_MOVES_V1_CAPABILITY;
+        if !info.capabilities.iter().any(|c| c == capability) {
+            return Err(RemoteError::CapabilityMissing {
+                remote: self.name.clone(),
+                capability: capability.to_owned(),
+            });
+        }
+        let url = self.url("v1/drawers/moves")?;
+        let rb = self.http.post(url).json(&req);
+        self.execute(rb, CallKind::Mutation).await
+    }
+
     /// Query the knowledge graph for an entity (`POST /v1/kg/query`).
     async fn kg_query(&self, req: KgQueryRequest) -> Result<serde_json::Value> {
         self.ensure_handshake().await?;

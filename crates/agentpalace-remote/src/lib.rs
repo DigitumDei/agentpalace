@@ -63,7 +63,8 @@ use agentpalace_federation::{
     CheckDuplicateRequest, CheckDuplicateResponse, CoordinationArtifactDto,
     CoordinationEventsQuery, CoordinationEventsResponse, CoordinationMessageDto,
     CoordinationTaskDto, CoordinationTaskResultDto, DRAWER_CORRECTIONS_V1_CAPABILITY,
-    DrawerCorrectionRequest, DrawerSearchRequest, DrawerSearchResponse,
+    DRAWER_MOVES_V1_CAPABILITY, DrawerCorrectionRequest, DrawerMoveRequest, DrawerSearchRequest,
+    DrawerSearchResponse,
     InboxPageResponse, InboxQuery, InfoResponse, IngestBatchRequest, IngestBatchResponse,
     KgAddFactRequest, KgInvalidateRequest, KgQueryRequest, ListDrawersQuery, ListDrawersResponse,
     NewArtifactRequest, NewMessageRequest, NewTaskRequest, NewTaskResultRequest, TaskLeaseRequest,
@@ -245,6 +246,23 @@ pub trait RemoteApi: Send + Sync {
         Err(RemoteError::CapabilityMissing {
             remote: "<unbound>".to_owned(),
             capability: DRAWER_CORRECTIONS_V1_CAPABILITY.to_owned(),
+        })
+    }
+
+    /// Move one drawer to another wing and/or room (`POST /v1/drawers/moves`, issue #88).
+    ///
+    /// The response is the same JSON object the local `agentpalace_move_drawer` tool returns:
+    /// `success: true` with `moved` and the drawer's place, or `success: false` with a `reason`
+    /// for a refusal. Only a malformed request is an HTTP error.
+    ///
+    /// The default body reports [`RemoteError::CapabilityMissing`] for `drawer_moves_v1`, so an
+    /// implementor that does not support moves is treated exactly like a remote that does not
+    /// advertise the capability.
+    async fn move_drawer(&self, req: DrawerMoveRequest) -> Result<serde_json::Value> {
+        let _ = req;
+        Err(RemoteError::CapabilityMissing {
+            remote: "<unbound>".to_owned(),
+            capability: DRAWER_MOVES_V1_CAPABILITY.to_owned(),
         })
     }
 

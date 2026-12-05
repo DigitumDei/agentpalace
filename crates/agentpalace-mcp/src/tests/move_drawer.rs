@@ -113,7 +113,7 @@ fn tool_surface_lists_move_drawer_with_its_schema() {
     assert_eq!(tools.len(), 75);
     let tool = tools.iter().find(|tool| tool.name == "agentpalace_move_drawer").unwrap();
     assert_eq!(tool.input_schema["required"], json!(["drawer_id", "wing"]));
-    for field in ["drawer_id", "wing", "room", "moved_by"] {
+    for field in ["drawer_id", "wing", "room", "moved_by", "from_wing"] {
         assert!(tool.input_schema["properties"].get(field).is_some(), "{field}");
     }
 }
@@ -330,6 +330,9 @@ async fn drawers_held_by_corrections_are_refused_until_withdrawn() {
     }
 }
 
+/// A local wing and a remote-routed wing are not stored in the same palaces, nor are a `remote`
+/// wing and a `write: both` wing: those moves are refused as `cross_palace_move` (issue #88
+/// part 2; part 1 refused every remote-routed side with an invalid-argument error).
 #[tokio::test]
 async fn remote_routed_sources_and_destinations_are_refused() {
     let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
@@ -345,22 +348,173 @@ async fn remote_routed_sources_and_destinations_are_refused() {
         commit(&h, &authored(id, wing, "notes", &format!("Routed note: a drawer in {wing}."))).await;
     }
 
-    // Remote-routed source.
-    for (id, routing) in [("drawer_r", "(remote)"), ("drawer_b", "(write: both)")] {
-        let error = call_error(&h, "agentpalace_move_drawer", json!({"drawer_id": id, "wing": "wing_there"})).await;
-        assert!(error.contains("source wing") && error.contains(routing) && error.contains("not supported"), "{error}");
+    let before = snapshot(&h).await;
+    let refused = |answer: &Value, routing: &str| {
+        assert_eq!(answer["success"], false, "{answer}");
+        assert_eq!(answer["reason"], "cross_palace_move", "{answer}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains(routing) && message.contains("same palaces"), "{answer}");
+    };
+    // Remote-routed source, local destination.
+    for (id, routing) in [("drawer_r", "(`remote`)"), ("drawer_b", "(`write: both`)")] {
+        let answer = move_drawer(&h, json!({"drawer_id": id, "wing": "wing_there"})).await;
+        refused(&answer, routing);
     }
-    // Remote-routed destination.
-    for (wing, routing) in [("wing_remote", "(remote)"), ("wing_both", "(write: both)")] {
-        let error = call_error(&h, "agentpalace_move_drawer", json!({"drawer_id": "drawer_h", "wing": wing})).await;
-        assert!(error.contains("destination wing") && error.contains(routing), "{error}");
+    // Local source, remote-routed destination.
+    for (wing, routing) in [("wing_remote", "(`remote`)"), ("wing_both", "(`write: both`)")] {
+        let answer = move_drawer(&h, json!({"drawer_id": "drawer_h", "wing": wing})).await;
+        refused(&answer, routing);
     }
+    // `remote` with `write: both`, both ways, though both name the same remote.
+    let answer = move_drawer(&h, json!({"drawer_id": "drawer_r", "wing": "wing_both"})).await;
+    refused(&answer, "(`write: both`)");
+    let answer = move_drawer(&h, json!({"drawer_id": "drawer_b", "wing": "wing_remote"})).await;
+    refused(&answer, "(`remote`)");
     assert!(move_events(&h).await.is_empty());
-    assert_eq!(get_drawer(&h, "drawer_h").await["drawer"]["wing"], "wing_here");
+    assert_eq!(snapshot(&h).await, before, "nothing was stored");
 
     // Local to local moves as usual.
     let moved = move_drawer(&h, json!({"drawer_id": "drawer_h", "wing": "wing_there"})).await;
     assert_eq!(moved["moved"], true, "{moved}");
+}
+
+/// The `drawer_move` outbox rows: `(state, payload)`.
+async fn queued_moves(harness: &TestHarness) -> Vec<(String, Value)> {
+    let path = harness.server.runtime.lock().await.storage.layout().sqlite_path.clone();
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT state, payload_json FROM replication_outbox WHERE mutation_kind='drawer_move' ORDER BY sequence")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .unwrap()
+        .map(|row| {
+            let (state, payload) = row.unwrap();
+            (state, serde_json::from_str(&payload).unwrap())
+        })
+        .collect()
+}
+
+/// A `write: both` move requires the drawer to still be in the wing and room it read, the place
+/// its queued replication was planned from. If another writer (another process sharing the
+/// palace) changed the room or the wing between the read and the local move, the move is
+/// `not_found`, nothing moves, and the staged replication is cancelled, so the two palaces
+/// cannot end up disagreeing. Undisturbed, the local move and the queued one name one room.
+#[tokio::test]
+async fn a_both_move_pins_the_room_and_wing_it_read_for_the_local_move() {
+    let hook = CapabilityHook::default();
+    let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
+    remotes.insert(
+        "hub".to_owned(),
+        Arc::new(LibMockRemote { capability_hook: hook.clone(), ..LibMockRemote::default() }),
+    );
+    let mut router = make_lib_router(remotes);
+    let both = ResolvedRouteRule {
+        mode: RouteMode::Combined,
+        remote: Some("hub".to_owned()),
+        write: WriteTarget::Both,
+    };
+    router.rules.wings.insert("wing_pa".to_owned(), both.clone());
+    router.rules.wings.insert("wing_pb".to_owned(), both);
+    let h = test_harness_with_mock_router(router).await;
+    for (id, content) in [
+        ("drawer_drift", "Pinned note: the room drifts away."),
+        ("drawer_roomonly", "Pinned note: a room-only move races."),
+        ("drawer_gone", "Pinned note: the wing is read once."),
+        ("drawer_calm", "Pinned note: nothing interferes."),
+    ] {
+        commit(&h, &authored(id, "wing_pa", "notes", content)).await;
+    }
+    let storage = h.server.runtime.lock().await.storage.clone();
+    let side_move = |drawer: &str, wing: &str, room: &str| {
+        let storage = storage.clone();
+        let request = DrawerMove {
+            drawer_id: DrawerId::new(drawer).unwrap(),
+            wing: WingId::new(wing).unwrap(),
+            room: Some(RoomId::new(room).unwrap()),
+            moved_by: "another-writer".to_owned(),
+            by: None,
+            expected_wing: None,
+            expected_room: None,
+        };
+        Box::pin(async move {
+            let outcome = storage.move_drawer(&request).await.unwrap();
+            assert!(matches!(outcome, MoveDrawerOutcome::Moved { .. }), "{outcome:?}");
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    };
+    let place = |answer: &Value| {
+        (
+            answer["drawer"]["wing"].as_str().unwrap().to_owned(),
+            answer["drawer"]["room"].as_str().unwrap().to_owned(),
+        )
+    };
+
+    // Each case: another writer changes the drawer's place after the tool read it.
+    for (drawer, arguments, side_wing, side_room) in [
+        // `room` omitted; the room changes.
+        ("drawer_drift", json!({"drawer_id": "drawer_drift", "wing": "wing_pb"}), "wing_pa", "elsewhere"),
+        // A room-only move; another room-only move wins the race.
+        (
+            "drawer_roomonly",
+            json!({"drawer_id": "drawer_roomonly", "wing": "wing_pa", "room": "archive"}),
+            "wing_pa",
+            "shelf",
+        ),
+        // The drawer leaves its wing.
+        ("drawer_gone", json!({"drawer_id": "drawer_gone", "wing": "wing_pb"}), "wing_local", "notes"),
+    ] {
+        *hook.lock().unwrap() = Some(side_move(drawer, side_wing, side_room));
+        let refused = move_drawer(&h, arguments).await;
+        assert!(hook.lock().unwrap().is_none(), "{drawer}: the hook ran inside the tool call");
+        assert_eq!(refused["success"], false, "{drawer}: {refused}");
+        assert_eq!(refused["reason"], "not_found", "{drawer}: {refused}");
+        assert_eq!(
+            place(&get_drawer(&h, drawer).await),
+            (side_wing.to_owned(), side_room.to_owned()),
+            "{drawer}: left where the other writer put it"
+        );
+    }
+    let queued = queued_moves(&h).await;
+    assert_eq!(queued.len(), 3, "{queued:?}");
+    assert!(queued.iter().all(|(state, _)| state != "pending"), "nothing is deliverable: {queued:?}");
+
+    // Undisturbed, the local move and the queued replication name one room.
+    let moved = move_drawer(&h, json!({"drawer_id": "drawer_calm", "wing": "wing_pb"})).await;
+    assert_eq!(moved["moved"], true, "{moved}");
+    assert_eq!(place(&get_drawer(&h, "drawer_calm").await), ("wing_pb".to_owned(), "notes".to_owned()));
+    let queued = queued_moves(&h).await;
+    assert_eq!(queued.len(), 4, "{queued:?}");
+    assert_eq!(queued[3].0, "pending", "{queued:?}");
+    assert_eq!(queued[3].1["request"]["room"], "notes", "{queued:?}");
+
+    // A drawer the palace did not hold when the tool read it, added by another writer during
+    // the call: `not_found`, never an unreplicated local move.
+    let mut late = authored("drawer_late", "wing_pa", "notes", "Pinned note: added mid-call.");
+    {
+        let mut runtime = h.server.runtime.lock().await;
+        let request = EmbeddingRequest::new(vec![late.content.clone()]).unwrap();
+        late.embedding = runtime.search.provider_mut().embed(&request).unwrap().vectors()[0].clone();
+    }
+    let adder = storage.clone();
+    *hook.lock().unwrap() = Some(Box::pin(async move {
+        adder
+            .commit_ingest(IngestCommitRequest {
+                ingest_kind: "mcp_write".to_owned(),
+                source_key: format!("mcp:{}", late.id),
+                source_file: String::new(),
+                content_hash: late.content_hash.clone(),
+                drawers: vec![late.clone()],
+                duplicate_strategy: DuplicateStrategy::Error,
+            })
+            .await
+            .unwrap();
+    }));
+    let refused =
+        move_drawer(&h, json!({"drawer_id": "drawer_late", "from_wing": "wing_pa", "wing": "wing_pb"})).await;
+    assert!(hook.lock().unwrap().is_none(), "the hook ran inside the tool call");
+    assert_eq!(refused["reason"], "not_found", "{refused}");
+    assert_eq!(place(&get_drawer(&h, "drawer_late").await), ("wing_pa".to_owned(), "notes".to_owned()));
+    assert_eq!(queued_moves(&h).await.len(), 4, "nothing was staged for it");
 }
 
 #[tokio::test]

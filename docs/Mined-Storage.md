@@ -216,6 +216,18 @@ is in exactly one wing at every moment. A row that vanished between the read and
 reported `not_found` and nothing is inserted. A drawer already in the requested wing and room is
 not written at all.
 
+Moves on one storage engine are serialized, so each move's read, checks and write form one
+decision against other moves. A caller that authorized the move against the drawer's current
+wing (the federation server's `POST /v1/drawers/moves`) passes that wing as `expected_wing`. A
+drawer no longer in that wing is then reported `not_found` and left where it is, and the write
+itself is a conditional merge (`target.wing = <expected wing>`), so a writer outside this
+engine cannot slip a move in between either. A refused conditional merge changes no row,
+although LanceDB may still record an empty table version. A move between two `write: both`
+wings also passes the room it read as `expected_room`, so the condition becomes
+`target.wing = <wing> AND target.room = <room>`. A drawer whose room changed in between,
+for example through another process on the same palace, is reported `not_found` too. Other
+local moves pass no expected place.
+
 **What a move changes.** Only the `wing` and `room` columns. The drawer keeps its ID, content,
 content hash, embedding, `filed_at`, `added_by`, `source_file`, stored provenance and every other
 column; nothing is re-embedded and no provenance history entry is added (the change events below
@@ -229,7 +241,9 @@ move followed by reconcile leaves the drawer in its new wing. The knowledge grap
 `source_drawer_id` only, and the palace graph and tunnels are derived from the stored rows at
 read time. Search indexes are maintained by LanceDB on the update. Mutation receipts and outbox
 operations are not rewritten: a completed receipt replays its original response, which names the
-wing at the time of that write, and moves are refused for wings that replicate (below).
+wing at the time of that write. A drawer's queued add still names the wing it was filed in; a
+move between two `write: both` wings queues its own `drawer_move` operation, ordered after that
+add, which moves the remote copy (see [Federation.md](Federation.md#drawer-moves-drawer_moves_v1)).
 
 **Refusals.** Nothing is written when a move is refused:
 
@@ -252,12 +266,17 @@ details `{"wing": <old wing>, "room": <old room>, "direction": "out"}` and one, 
 nanosecond later because a change ID is the event time plus the entity, with the new wing and room
 and `"direction": "in"`. Each names only its own side, so a reader scoped to one wing does not
 learn the other wing's name from the change feed (the drawer ID itself still spells the wing it
-was first filed in). If appending the events fails, the move stands and the tool reports success
-with a `warning`; a crash between the LanceDB write and that transaction leaves a moved drawer
-with no events.
+was first filed in). A move made through the federation server's `POST /v1/drawers/moves` adds
+`by` to both events' details: the authenticated owner, the token as credential and the asserted
+agent. If appending the events fails, the move stands and the tool reports success with a
+`warning`; a crash between the LanceDB write and that transaction leaves a moved drawer with no
+events.
 
-Moves are local-only, have no HTTP route or CLI command, and there is no wing-level rename: a
-wing is migrated by moving its drawers one at a time.
+A move never changes which palaces hold a drawer: across federated wings it is supported only
+when both wings are stored in the same palaces, and the federation server runs this same storage
+move for `POST /v1/drawers/moves` (see
+[Federation.md](Federation.md#drawer-moves-drawer_moves_v1)). Moves have no CLI command, and there
+is no wing-level rename: a wing is migrated by moving its drawers one at a time.
 
 ### Diary entry timespans
 
