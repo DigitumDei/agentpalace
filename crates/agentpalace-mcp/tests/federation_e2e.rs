@@ -3407,11 +3407,14 @@ async fn kg_invalidate_both_replicates_successfully() {
 /// reports `status: "queued"`; the worker keeps the intent retryable, never termially failed.
 #[tokio::test]
 async fn kg_invalidate_both_replication_fails_with_down_remote() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    // Hold the port for the whole test with a bound socket that never listens, so connections
+    // are refused. Binding a listener and dropping it frees the port, and a hub spawned by a
+    // concurrently running test can be given the same port: the "down" remote then accepts
+    // and acknowledges both mutations and no retryable entry ever appears (seen in CI).
+    let dead_socket = tokio::net::TcpSocket::new_v4().unwrap();
+    dead_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead_addr = dead_socket.local_addr().unwrap();
     let dead_url = format!("http://{dead_addr}");
-
     let local_dir = TempDir::new().unwrap();
 
     let mut remotes = BTreeMap::new();
