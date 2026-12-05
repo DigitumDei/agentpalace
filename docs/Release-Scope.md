@@ -166,6 +166,33 @@ recurring snapshot, which is filed rather than refused) or `near_duplicate`;
 `agentpalace_add_drawer` accepts `allow_near_duplicate` and reports series members under
 `similar`.
 
+The palace graph tools (`agentpalace_traverse`, `agentpalace_find_tunnels`,
+`agentpalace_graph_stats`; issue #132) group the local palace's drawers by room name; a room in
+two or more wings is a tunnel, and the `general` room is left out. Each room, tunnel, traversal
+step and tunnel summary carries `origin`: `mined` when every drawer in the room was written by
+repository mining (ingest mode `projects` or `projects-branch`, so the room is a mined
+directory), otherwise `curated`. One hand-filed drawer makes a room curated; conversation
+mining (`convos`), `mcp`, `diary`, `federation_write` and every other mode count as curated.
+- `agentpalace_traverse` still returns a bare array of steps, the start room first (hop 0).
+  Within each hop, steps are ordered curated before mined, then by wings shared with the room
+  they were reached from (`connected_via`, descending), wings the room spans (descending),
+  drawer count (descending) and name. A room reachable from several rooms of the previous hop
+  is reached from the one it shares most wings with. `limit` (default 50, clamped to 1-200)
+  caps the steps returned, the start room included; when steps are cut, the start step
+  carries `omitted` with how many. `include_mined` (default `true`) set to `false` lists and
+  walks curated rooms only (the start room is always listed). Before 0.3 the order within a
+  hop was drawer count, and the cap was a fixed 50.
+- `agentpalace_find_tunnels` orders tunnels curated before mined, then by wings descending,
+  drawer count descending and name; `include_mined` (default `true`) set to `false` drops
+  mined tunnels. Before 0.3 it ordered by drawer count.
+- `agentpalace_graph_stats` lists at most 10 `top_tunnels`, now **curated tunnels only by
+  default**; `include_mined: true` ranks mined tunnels after them. It adds `mined_rooms` and
+  `mined_tunnel_rooms`; `total_rooms`, `tunnel_rooms` and `total_edges` still count every room.
+
+The graph is derived from projected drawer columns (wing, room, hall, date, ingest mode) and
+reused while the drawer data is unchanged; see
+[Mined Storage → Palace graph snapshot](Mined-Storage.md#palace-graph-snapshot).
+
 Drawer results carry provenance format 1 (issue #157, see [Provenance.md](Provenance.md)).
 Every `agentpalace_search` result, local or remote and legacy rows included, and every
 `agentpalace_check_duplicate` match has a `provenance` object. It records:

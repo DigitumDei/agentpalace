@@ -219,6 +219,14 @@ Each run executes up to three tiers in order:
 3. **Version Retention** — removes version data rows older than
    `version_retention_hours` (default: `24`).
 
+A tier that commits a new LanceDB table version also makes the next palace graph call
+(`agentpalace_traverse`, `agentpalace_find_tunnels`, `agentpalace_graph_stats`) re-derive the
+graph once, because the persisted graph snapshot is keyed by the drawers table's data version.
+No action is needed. The snapshot lives in `storage.sqlite3` (`graph_documents`, key
+`palace_graph:v1`) and needs no separate backup: a missing, older-format or mismatched document
+is rebuilt on the next graph call. See
+[Mined Storage → Palace graph snapshot](Mined-Storage.md#palace-graph-snapshot).
+
 ### Configuration Defaults
 
 | Field | Default | Description |

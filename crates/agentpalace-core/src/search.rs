@@ -215,6 +215,19 @@ pub fn is_mined_ingest_mode(ingest_mode: &str) -> bool {
     MINED_INGEST_MODES.contains(&ingest_mode)
 }
 
+/// Ingest modes written by repository mining (`agentpalace mine <dir>`, the ingest crate's
+/// `PROJECTS_INGEST_KIND` and `PROJECTS_BRANCH_INGEST_KIND`). Their rooms are named after the
+/// repository's directories, so the palace graph treats a room filled only by these modes as
+/// a mined directory-room rather than a curated knowledge room (issue #132). Conversation
+/// mining (`convos`) is deliberately absent: its rooms are topics, not directories.
+pub const REPOSITORY_MINED_INGEST_MODES: [&str; 2] = ["projects", "projects-branch"];
+
+/// Whether `ingest_mode` was written by repository mining (see
+/// [`REPOSITORY_MINED_INGEST_MODES`]).
+pub fn is_repository_mined_ingest_mode(ingest_mode: &str) -> bool {
+    REPOSITORY_MINED_INGEST_MODES.contains(&ingest_mode)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

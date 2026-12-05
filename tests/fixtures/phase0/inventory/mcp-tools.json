@@ -177,9 +177,13 @@
     }
   },
   "mempalace_find_tunnels": {
-    "description": "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Local palace only; not federated in v1.",
+    "description": "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Each tunnel carries `origin` (`mined` when every drawer in the room was written by repository mining, otherwise `curated`). Ordered curated before mined, then by number of wings descending, drawer count descending, and room name. Local palace only; not federated in v1.",
     "input_schema": {
       "properties": {
+        "include_mined": {
+          "description": "Include mined directory-room tunnels, listed after curated ones (default: true)",
+          "type": "boolean"
+        },
         "wing_a": {
           "description": "First wing (optional)",
           "type": "string"
@@ -230,9 +234,14 @@
     }
   },
   "mempalace_graph_stats": {
-    "description": "Palace graph overview: total rooms, tunnel connections, edges between wings. Local palace only; not federated in v1.",
+    "description": "Palace graph overview: total rooms, tunnel connections, edges between wings. `top_tunnels` lists up to 10 curated tunnels by default (most wings first); pass `include_mined: true` to rank mined directory-room tunnels too, after the curated ones. `mined_rooms` and `mined_tunnel_rooms` count the rooms whose drawers were all written by repository mining; `total_rooms`, `tunnel_rooms` and `total_edges` always count every room. Local palace only; not federated in v1.",
     "input_schema": {
-      "properties": {},
+      "properties": {
+        "include_mined": {
+          "description": "Let mined directory-room tunnels appear in `top_tunnels`, after curated ones (default: false)",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     }
   },
@@ -717,9 +726,17 @@
     }
   },
   "mempalace_traverse": {
-    "description": "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Local palace only; not federated in v1.",
+    "description": "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Returns an array of steps; the first is the start room (hop 0). Each step carries `origin`: `mined` when every drawer in the room was written by repository mining (a directory-room), otherwise `curated`. Within each hop, curated rooms come before mined ones, then rooms sharing more wings with the room they were reached from (`connected_via`), then rooms spanning more wings, then larger drawer counts, then name. At most `limit` steps are returned, the start room included; when steps are cut, the start step carries `omitted` with how many. Local palace only; not federated in v1.",
     "input_schema": {
       "properties": {
+        "include_mined": {
+          "description": "List and walk through mined directory-rooms, after curated rooms within each hop (default: true). When false, only curated rooms are listed and walked; the start room is always listed.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum steps returned, the start room included (default: 50, clamped to 1-200)",
+          "type": "integer"
+        },
         "max_hops": {
           "description": "How many connections to follow (default: 2)",
           "type": "integer"

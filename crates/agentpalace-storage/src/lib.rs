@@ -77,7 +77,8 @@ pub use types::{
     AgentLineageRecord, ConfigEntry, DrawerFilter, DrawerMatch, DrawerStore, DuplicateStrategy,
     EntityRecord, GraphDocument, IngestCommitRequest, IngestFileRecord, IngestManifestEntry,
     IngestRun, IngestRunStatus, KnowledgeGraphFact, LineageMigrationRecord,
-    PROVISIONAL_OBSERVATION_TTL, RetryableRun, RevisionedWrite, SearchRequest, SelfObservationRecord, SelfObservationScope,
+    PROVISIONAL_OBSERVATION_TTL, RetryableRun, RevisionedWrite, RoomGraphRow, SearchRequest,
+    SelfObservationRecord, SelfObservationScope,
     SelfObservationStatus, StorageLayout, ToolStateEntry,
 };
 

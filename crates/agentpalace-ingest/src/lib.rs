@@ -4846,6 +4846,15 @@ mod tests {
     }
 
     #[test]
+    fn repository_mining_kinds_are_the_graphs_mined_modes() {
+        // The palace graph (issue #132) classifies rooms by these modes; keep them in lockstep.
+        assert_eq!(
+            agentpalace_core::REPOSITORY_MINED_INGEST_MODES,
+            [PROJECTS_INGEST_KIND, PROJECTS_BRANCH_INGEST_KIND]
+        );
+    }
+
+    #[test]
     fn build_drawers_batches_embedding_requests_when_capped() {
         let batches = Rc::new(RefCell::new(Vec::new()));
         let mut provider = RecordingEmbeddingProvider { dimensions: 4, batches: batches.clone() };

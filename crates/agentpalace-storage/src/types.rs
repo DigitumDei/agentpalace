@@ -405,9 +405,60 @@ pub enum RevisionedWrite<T> {
     },
 }
 
+/// The drawer columns the palace room graph is derived from (issue #132).
+///
+/// Borrowed from the store's current batch; bodies, embeddings and locators are never read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomGraphRow<'a> {
+    /// Drawer wing.
+    pub wing: &'a str,
+    /// Drawer room.
+    pub room: &'a str,
+    /// Drawer hall, when recorded.
+    pub hall: Option<&'a str>,
+    /// Authored or event date, when recorded.
+    pub date: Option<Date>,
+    /// How the drawer was written (`mcp`, `diary`, `projects`, `convos`, ...).
+    pub ingest_mode: &'a str,
+}
+
 #[async_trait]
 pub trait DrawerStore: Send + Sync {
     async fn ensure_schema(&self) -> Result<()>;
+
+    /// An opaque token naming the committed state of the drawer data, or `None` when this store
+    /// cannot tell.
+    ///
+    /// Two equal tokens read from the same palace mean the drawer rows are identical, so a value
+    /// derived from the rows may be reused while the token is unchanged. Every committed write
+    /// (add, delete, replace, mining) must produce a token never returned before for this
+    /// palace. Maintenance that rewrites storage without changing rows may also change it. The
+    /// default is `None` ("unknown"): callers then re-derive every time.
+    async fn data_version(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Call `visit` once per drawer matching `filter` (ignoring `filter.limit`) with only the
+    /// columns the room graph needs. Implementations should stream projected metadata rather
+    /// than materialize drawer bodies or embeddings.
+    async fn visit_room_graph_rows(
+        &self,
+        filter: &DrawerFilter,
+        visit: &mut (dyn for<'r> FnMut(RoomGraphRow<'r>) + Send),
+    ) -> Result<()> {
+        let mut filter = filter.clone();
+        filter.limit = None;
+        for drawer in self.list_drawers(&filter).await? {
+            visit(RoomGraphRow {
+                wing: drawer.wing.as_str(),
+                room: drawer.room.as_str(),
+                hall: drawer.hall.as_deref(),
+                date: drawer.date,
+                ingest_mode: &drawer.ingest_mode,
+            });
+        }
+        Ok(())
+    }
     async fn put_drawers(
         &self,
         drawers: &[DrawerRecord],
