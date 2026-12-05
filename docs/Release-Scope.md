@@ -29,8 +29,9 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 
 - Palace root contains `storage.sqlite3` for operational state.
 - Palace root contains `lancedb/` for drawer vectors and retrieval data.
-- `storage.sqlite3` also contains provider-neutral agent lineages, reviewed self-observations,
-  review history, and model/harness migration records used to compile identity packets.
+- `storage.sqlite3` also contains provider-neutral agent lineages, self-observations
+  (provisional, candidate, and reviewed), review history, and model/harness migration records
+  used to compile identity packets.
 - Mined project files are stored as **locator rows** (byte/line ranges resolved lazily from
   the checkout), tagged with **repository-view metadata** so canonical snapshots and branch
   deltas coexist and compose at search time. See [Mined Storage](Mined-Storage.md).
@@ -49,81 +50,103 @@ Full flag reference: [CLI Surface](CLI-Surface.md).
 
 ### MCP tool surface (75 tools)
 
-- `agentpalace_wake_up`
-- `agentpalace_status`
-- `agentpalace_remote_auth_start`
-- `agentpalace_remote_auth_status`
-- `agentpalace_list_wings`
-- `agentpalace_coordination_wings`
-- `agentpalace_list_rooms`
-- `agentpalace_get_taxonomy`
-- `agentpalace_get_aaak_spec`
-- `agentpalace_kg_query`
-- `agentpalace_kg_add`
-- `agentpalace_kg_invalidate`
-- `agentpalace_kg_timeline`
-- `agentpalace_kg_stats`
-- `agentpalace_traverse`
-- `agentpalace_find_tunnels`
-- `agentpalace_graph_stats`
-- `agentpalace_search`
-- `agentpalace_check_duplicate`
-- `agentpalace_add_drawer`
-- `agentpalace_delete_drawer`
-- `agentpalace_move_drawer`
-- `agentpalace_correct_drawer`
-- `agentpalace_get_drawer`
-- `agentpalace_diary_write`
-- `agentpalace_diary_read`
-- `agentpalace_diary_update`
-- `agentpalace_get_changes_since`
-- `agentpalace_identity_read`
-- `agentpalace_identity_update`
-- `agentpalace_task_create`
-- `agentpalace_task_list`
-- `agentpalace_task_get`
-- `agentpalace_task_claim`
-- `agentpalace_task_renew`
-- `agentpalace_task_transition`
-- `agentpalace_message_send`
-- `agentpalace_message_get`
-- `agentpalace_message_acknowledge`
-- `agentpalace_inbox_read`
-- `agentpalace_artifact_put`
-- `agentpalace_artifact_get`
-- `agentpalace_result_put`
-- `agentpalace_result_get`
-- `agentpalace_coordination_event_get`
-- `agentpalace_coordination_events`
-- `agentpalace_skill_propose`
-- `agentpalace_skill_get`
-- `agentpalace_skill_versions`
-- `agentpalace_skill_list`
-- `agentpalace_skill_record_outcome`
-- `agentpalace_skill_promote`
-- `agentpalace_skill_retire`
-- `agentpalace_skill_reviews`
-- `agentpalace_delegation_span_start`
-- `agentpalace_delegation_span_get`
-- `agentpalace_delegation_span_close`
-- `agentpalace_delegation_spans_for_task`
-- `agentpalace_delegation_checkpoint_append`
-- `agentpalace_delegation_checkpoint_get`
-- `agentpalace_delegation_trace`
-- `agentpalace_lineage_set`
-- `agentpalace_self_observation_propose`
-- `agentpalace_self_observation_review`
-- `agentpalace_identity_packet`
-- `agentpalace_migration_record`
-- `agentpalace_a2a_agent_card`
-- `agentpalace_a2a_task_import`
-- `agentpalace_a2a_task_export`
-- `agentpalace_a2a_message_import`
-- `agentpalace_a2a_artifact_import`
-- `agentpalace_mcp_tasks_get`
-- `agentpalace_mcp_tasks_update`
-- `agentpalace_mcp_tasks_cancel`
-- `agentpalace_mcp_tasks_import`
+| Tool | MCP profile |
+|---|---|
+| `agentpalace_wake_up` | memory |
+| `agentpalace_status` | memory, coordination |
+| `agentpalace_remote_auth_start` | memory, coordination |
+| `agentpalace_remote_auth_status` | memory, coordination |
+| `agentpalace_list_wings` | memory |
+| `agentpalace_coordination_wings` | coordination |
+| `agentpalace_list_rooms` | memory |
+| `agentpalace_get_taxonomy` | memory |
+| `agentpalace_get_aaak_spec` | memory |
+| `agentpalace_kg_query` | memory |
+| `agentpalace_kg_add` | memory |
+| `agentpalace_kg_invalidate` | memory |
+| `agentpalace_kg_timeline` | memory |
+| `agentpalace_kg_stats` | memory |
+| `agentpalace_traverse` | memory |
+| `agentpalace_find_tunnels` | memory |
+| `agentpalace_graph_stats` | memory |
+| `agentpalace_search` | memory |
+| `agentpalace_check_duplicate` | memory |
+| `agentpalace_add_drawer` | memory |
+| `agentpalace_delete_drawer` | memory |
+| `agentpalace_move_drawer` | memory |
+| `agentpalace_correct_drawer` | memory |
+| `agentpalace_get_drawer` | memory |
+| `agentpalace_diary_write` | memory |
+| `agentpalace_diary_read` | memory |
+| `agentpalace_diary_update` | memory |
+| `agentpalace_get_changes_since` | memory |
+| `agentpalace_identity_read` | memory |
+| `agentpalace_identity_update` | memory |
+| `agentpalace_task_create` | coordination |
+| `agentpalace_task_list` | coordination |
+| `agentpalace_task_get` | coordination |
+| `agentpalace_task_claim` | coordination |
+| `agentpalace_task_renew` | coordination |
+| `agentpalace_task_transition` | coordination |
+| `agentpalace_message_send` | coordination |
+| `agentpalace_message_get` | coordination |
+| `agentpalace_message_acknowledge` | coordination |
+| `agentpalace_inbox_read` | coordination |
+| `agentpalace_artifact_put` | coordination |
+| `agentpalace_artifact_get` | coordination |
+| `agentpalace_result_put` | coordination |
+| `agentpalace_result_get` | coordination |
+| `agentpalace_coordination_event_get` | coordination |
+| `agentpalace_coordination_events` | coordination |
+| `agentpalace_skill_propose` | coordination |
+| `agentpalace_skill_get` | coordination |
+| `agentpalace_skill_versions` | coordination |
+| `agentpalace_skill_list` | coordination |
+| `agentpalace_skill_record_outcome` | coordination |
+| `agentpalace_skill_promote` | coordination |
+| `agentpalace_skill_retire` | coordination |
+| `agentpalace_skill_reviews` | coordination |
+| `agentpalace_delegation_span_start` | coordination |
+| `agentpalace_delegation_span_get` | coordination |
+| `agentpalace_delegation_span_close` | coordination |
+| `agentpalace_delegation_spans_for_task` | coordination |
+| `agentpalace_delegation_checkpoint_append` | coordination |
+| `agentpalace_delegation_checkpoint_get` | coordination |
+| `agentpalace_delegation_trace` | coordination |
+| `agentpalace_lineage_set` | memory |
+| `agentpalace_self_observation_propose` | memory |
+| `agentpalace_self_observation_review` | memory |
+| `agentpalace_identity_packet` | memory |
+| `agentpalace_migration_record` | memory |
+| `agentpalace_a2a_agent_card` | coordination |
+| `agentpalace_a2a_task_import` | coordination |
+| `agentpalace_a2a_task_export` | coordination |
+| `agentpalace_a2a_message_import` | coordination |
+| `agentpalace_a2a_artifact_import` | coordination |
+| `agentpalace_mcp_tasks_get` | coordination |
+| `agentpalace_mcp_tasks_update` | coordination |
+| `agentpalace_mcp_tasks_cancel` | coordination |
+| `agentpalace_mcp_tasks_import` | coordination |
+
+#### MCP capability profiles
+
+`agentpalace serve --mcp-profile <memory|coordination|full>` (stdio and HTTP) selects which
+of these tools one server offers. The column above gives each tool's profile:
+
+- `memory`: 34 tools, the 31 marked `memory` plus the 3 marked `memory, coordination`.
+- `coordination`: 44 tools, the 41 marked `coordination` plus the same 3 shared tools.
+- `full`: all 75 tools. This is the default and the surface of a server started without the
+  flag.
+
+`tools/list` returns the profile's tools in the order of the table. A `tools/call` for a tool
+outside the profile gets the same error as a name that is not a tool (`-32601`,
+`Unknown tool: <name>`) and does no work. Descriptions and responses are the same under every
+profile, so some text names a tool that the profile does not offer: under `coordination`, the
+`protocol` text in `agentpalace_status` names memory tools, and the descriptions of
+`agentpalace_inbox_read` and `agentpalace_coordination_events` name
+`agentpalace_get_changes_since`. A new tool must be given a profile in
+`crates/agentpalace-mcp/src/profiles.rs`, or the crate does not compile. See
+[CLI Surface](CLI-Surface.md#serve) for the flag and `agentpalace setup --mcp-profile`.
 
 The nine protocol-adapter tools (`agentpalace_a2a_*`, `agentpalace_mcp_tasks_*`) translate between
 AgentPalace coordination records and the A2A and `io.modelcontextprotocol/tasks` wire models
@@ -142,6 +165,33 @@ lift for newer drawers without changing `similarity`. `agentpalace_add_drawer` a
 recurring snapshot, which is filed rather than refused) or `near_duplicate`;
 `agentpalace_add_drawer` accepts `allow_near_duplicate` and reports series members under
 `similar`.
+
+The palace graph tools (`agentpalace_traverse`, `agentpalace_find_tunnels`,
+`agentpalace_graph_stats`; issue #132) group the local palace's drawers by room name; a room in
+two or more wings is a tunnel, and the `general` room is left out. Each room, tunnel, traversal
+step and tunnel summary carries `origin`: `mined` when every drawer in the room was written by
+repository mining (ingest mode `projects` or `projects-branch`, so the room is a mined
+directory), otherwise `curated`. One hand-filed drawer makes a room curated; conversation
+mining (`convos`), `mcp`, `diary`, `federation_write` and every other mode count as curated.
+- `agentpalace_traverse` still returns a bare array of steps, the start room first (hop 0).
+  Within each hop, steps are ordered curated before mined, then by wings shared with the room
+  they were reached from (`connected_via`, descending), wings the room spans (descending),
+  drawer count (descending) and name. A room reachable from several rooms of the previous hop
+  is reached from the one it shares most wings with. `limit` (default 50, clamped to 1-200)
+  caps the steps returned, the start room included; when steps are cut, the start step
+  carries `omitted` with how many. `include_mined` (default `true`) set to `false` lists and
+  walks curated rooms only (the start room is always listed). Before 0.3 the order within a
+  hop was drawer count, and the cap was a fixed 50.
+- `agentpalace_find_tunnels` orders tunnels curated before mined, then by wings descending,
+  drawer count descending and name; `include_mined` (default `true`) set to `false` drops
+  mined tunnels. Before 0.3 it ordered by drawer count.
+- `agentpalace_graph_stats` lists at most 10 `top_tunnels`, now **curated tunnels only by
+  default**; `include_mined: true` ranks mined tunnels after them. It adds `mined_rooms` and
+  `mined_tunnel_rooms`; `total_rooms`, `tunnel_rooms` and `total_edges` still count every room.
+
+The graph is derived from projected drawer columns (wing, room, hall, date, ingest mode) and
+reused while the drawer data is unchanged; see
+[Mined Storage → Palace graph snapshot](Mined-Storage.md#palace-graph-snapshot).
 
 Drawer results carry provenance format 1 (issue #157, see [Provenance.md](Provenance.md)).
 Every `agentpalace_search` result, local or remote and legacy rows included, and every

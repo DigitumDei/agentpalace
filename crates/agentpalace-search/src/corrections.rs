@@ -745,9 +745,63 @@ where
     C: DrawerCorrectionStore,
     S: DrawerStore,
 {
+    drawer_correction_members_visible(record, corrections, store, None::<KeepEveryRecord>).await
+}
+
+/// The filter type of an unfiltered [`drawer_correction_members_visible`] call.
+type KeepEveryRecord = fn(&CorrectionRecord, &HashMap<DrawerId, DrawerRecord>) -> bool;
+
+/// Every drawer a correction record names: its targets, then its replacement.
+pub fn correction_named_drawers(record: &CorrectionRecord) -> impl Iterator<Item = &DrawerId> {
+    record.targets.iter().map(|target| &target.target_id).chain(record.replacement_id.as_ref())
+}
+
+/// [`drawer_correction_members`], keeping only the correction records `visible` accepts.
+/// `visible` gets each record and the stored drawers that the reported records name
+/// ([`correction_named_drawers`]); a named drawer that no longer exists is absent from the map.
+/// `None` keeps every record and reads nothing extra.
+///
+/// The HTTP server hides a record in a wing the token may not read (a correction's wing is
+/// where it was filed, which is not always the drawer's current wing: a drawer may move,
+/// issue #88, once its corrections are withdrawn, and its history keeps them) or naming a
+/// diary drawer. A hidden record is left out of `corrections` and `introduced_by`, and a
+/// chain with any hidden link is left out whole (with its head); what is left then reads as
+/// a drawer with less, or no, history.
+pub async fn drawer_correction_members_visible<C, S, F>(
+    record: &DrawerRecord,
+    corrections: &C,
+    store: &S,
+    visible: Option<F>,
+) -> Result<Map<String, Value>>
+where
+    C: DrawerCorrectionStore,
+    S: DrawerStore,
+    F: Fn(&CorrectionRecord, &HashMap<DrawerId, DrawerRecord>) -> bool,
+{
     let drawer_id = &record.id;
-    let history = corrections.correction_history(drawer_id)?;
-    let chain = corrections.correction_chains(std::slice::from_ref(drawer_id))?.remove(drawer_id);
+    let mut history = corrections.correction_history(drawer_id)?;
+    let mut chain =
+        corrections.correction_chains(std::slice::from_ref(drawer_id))?.remove(drawer_id);
+    if let Some(visible) = visible {
+        let reported = history
+            .corrections
+            .iter()
+            .chain(history.introduced_by.as_ref())
+            .chain(chain.iter().flat_map(|chain| chain.links.iter().map(|link| &link.correction)));
+        let named = reported
+            .flat_map(correction_named_drawers)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let named = load_drawers(store, named).await?;
+        history.corrections.retain(|correction| visible(correction, &named));
+        if history.introduced_by.as_ref().is_some_and(|correction| !visible(correction, &named)) {
+            history.introduced_by = None;
+        }
+        chain = chain
+            .filter(|chain| chain.links.iter().all(|link| visible(&link.correction, &named)));
+    }
     // Stored bodies of the chain's later links, to say where a link no longer applies.
     let later = chain
         .as_ref()

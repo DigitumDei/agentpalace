@@ -35,20 +35,31 @@ rewritten. A copied palace keeps its ID.
 ### Operational self-continuity records
 
 Self-continuity data is operational state, not mined vector content. Migration
-`0009_agent_lineages` creates four tables in `storage.sqlite3`:
+`0009_agent_lineages` creates four tables in `storage.sqlite3`; migration
+`0016_provisional_self_observations` rebuilds the two observation tables to add the
+`provisional` status and the `expires_at` column:
 
 | Table | Purpose |
 |---|---|
 | `agent_lineages` | Stable provider-neutral lineage identity, description, default selection, and optimistic revision. A partial unique index permits only one default lineage. |
-| `self_observations` | Candidate, promoted, superseded, or retired observations with scope, behavioral consequence, confidence, evidence, counterevidence, runtime metadata, and revision. |
+| `self_observations` | Candidate, provisional, promoted, superseded, or retired observations with scope, behavioral consequence, confidence, evidence, counterevidence, runtime metadata, revision, and `expires_at`. A `CHECK` requires `expires_at` on every provisional row and forbids it on candidate and promoted rows; retired and superseded rows keep whatever they had. |
 | `self_observation_reviews` | Append-only review history recording each status transition, reviewer, reason, revision, and time. |
 | `lineage_migrations` | Evidence-backed records of continuity and change across model or harness transitions. |
 
 Foreign keys keep observations and migrations attached to an existing lineage.
-Promoting a candidate that names `supersedes_observation_id` updates the old
-observation and writes both review records in the same SQLite transaction.
-Lineage writes and observation reviews use expected revisions; conflicts make no
-change and return the actual revision to the MCP caller.
+Promoting an observation that names `supersedes_observation_id` updates the old
+(promoted or provisional) observation and writes both review records in the same
+SQLite transaction; an old observation that is already retired is left unchanged. Lineage writes and observation reviews use expected revisions;
+conflicts make no change and return the actual revision to the MCP caller. A review
+takes the write lock before it reads, so of two concurrent reviews of one observation
+the second waits, sees the first one's revision, and is refused with it.
+
+A provisional observation's `expires_at` is its proposal time plus 14 days, stored when
+it is proposed and cleared when it is promoted. Expiry is evaluated against the current
+time whenever a packet is compiled: no background job runs, and an expired row keeps
+status `provisional` until it is reviewed. Migration 0016 copies every existing row with
+its status, revision and timestamps unchanged and `expires_at` NULL, so no historical
+candidate becomes active.
 
 These records are compiled with `identity.txt` at read time. They do not add rows
 to LanceDB, do not require embeddings, and are not federated. See
@@ -268,6 +279,41 @@ rewrites both; the reverse order would leave a new body with stale metadata that
 retry would treat as a no-op.
 The entry's `diary:<id>` ingest manifest keeps the original content hash; reconcile
 matches committed drawer ids, not hashes.
+
+### Palace graph snapshot
+
+The palace graph behind `agentpalace_traverse`, `agentpalace_find_tunnels` and
+`agentpalace_graph_stats` (issue #132) is derived from the canonical view of the drawers table
+(branch-view `projects-branch` rows excluded, as for search), reading only the `wing`, `room`,
+`hall`, `date` and `ingest_mode` columns; bodies and embeddings are never read. A room is
+`mined` when every drawer in it has ingest mode `projects` or `projects-branch`
+(`agentpalace_core::REPOSITORY_MINED_INGEST_MODES`), otherwise `curated`.
+
+The derived snapshot is persisted in the `graph_documents` SQLite table under the key
+`palace_graph:v1` as `{ "format": 2, "data_version": "...", "snapshot": { ... } }`. No
+migration adds it: the table already existed. `data_version` is the drawers table's data
+version, `lance:v<table version>:t<commit time in nanoseconds>`, read from the latest committed
+LanceDB manifest. Every committed write (add, delete, move or replace, diary write or update,
+mining, prune) creates a new table version, so the token changes. The commit time is part of
+the token so that a drawers table rebuilt from scratch, whose version numbers start again, never
+matches an older document.
+
+On each graph tool call the MCP server reads the current data version and then:
+
+1. uses its in-memory snapshot if that was derived or loaded for exactly this version;
+2. otherwise uses the persisted document if it has `format` 2 and exactly this `data_version`;
+3. otherwise derives the graph, keeps it in memory, and overwrites the persisted document.
+
+The version is read before deriving. A write that lands during a derivation can only make the
+snapshot newer than the version it is filed under, and that version is never current again, so
+a snapshot is never served for data it does not describe. This holds across processes: a server
+whose in-memory snapshot predates another process's write sees a new version and re-derives
+(or loads the document the other process persisted for that version). Index optimisation,
+compaction and version pruning may create a table version without changing rows; the next
+graph call then re-derives once. A document written by an older build (a bare snapshot with no
+`format` or `data_version`) is ignored and replaced. A failure to read or write the document is
+logged as `WARN palace graph snapshot persistence failed` and never fails the tool call. A
+drawer store that cannot report a data version derives the graph on every call.
 
 ### Locator fields
 
