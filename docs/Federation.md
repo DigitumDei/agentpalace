@@ -435,6 +435,22 @@ On the MCP side, corrections follow the wing's write routing:
   by its label (a `diary:` source), the whole correction or withdrawal is local, even in a
   `remote` or `write: both` wing: nothing is sent and nothing is queued. When the labels
   disagree, local wins, because sending is the harm.
+- **Replacements inherit the routing, not the label.** A replacement is filed without a
+  source label, so it shows no `source_file` in search or wake-up, and duplicate checks that
+  compare source labels do not match it with the labelled drawer. Instead, a held drawer that is the replacement of a local
+  correction is followed back to that correction's targets, and on through their own
+  introducing corrections, using local correction records only: if any drawer on that
+  lineage is kept local by its label, so is the correction or withdrawal. Correcting the
+  replacement of a `diary:`-labelled drawer (and its replacement in turn) therefore stays
+  local. The walk visits each drawer once and stops after 64 rounds.
+- **Known limit: deleted drawers carry no label.** The labels are read from the drawers the
+  local palace still holds. If every labelled drawer on a correction's lineage was deleted,
+  nothing is left to keep it local, and a later correction of its replacement, or a
+  withdrawal of it, follows the wing's routing again: in a `remote` or `write: both` wing
+  its reason (and any new content) is sent to, or queued for, the remote. This covers a
+  correction with a replacement whose labelled target was deleted, as well as a `retracted`
+  correction whose only target was deleted. Withdraw such a correction, or correct its
+  replacement, before deleting the labelled drawer.
 
 A replicated correction can reach the remote before one of its targets does, because its
 ordering key orders it only after writes to its first target. When the remote answers
