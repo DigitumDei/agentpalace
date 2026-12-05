@@ -67,9 +67,9 @@ below).
 | `held_by.palace_id` | That palace's [palace ID](#palace-id), or `null` when an older remote reports none. |
 | `content_origin.kind` | `local`: first filed on the holding palace. `federated`: first filed on another palace and reached this one through federation. `unknown`: not recorded. |
 | `content_origin.palace_id` | Palace ID of the palace where the content was first filed, or `null`. It travels end to end across hops. |
-| `content_origin.record_id` | The record's ID on that palace when it differs from this copy, or `null`. |
-| `content_origin.via` | For content that crossed a hop: the `remote:<name>` it reached you through. `null` for local content. |
-| `filed.at` | When the row was filed (RFC 3339, UTC). For mined rows (`mode` `projects`, `projects-branch`, `convos`) this is the **mining** time, not when the content was authored. |
+| `content_origin.record_id` | The record's ID on that palace, or `null`. `null` for local content. A [replica](#replicas) shares its drawer ID with the record on the filing palace, so there it equals this copy's ID. |
+| `content_origin.via` | For content that crossed a hop: the `remote:<name>` it reached you through. `null` for local content, and for a [replica](#replicas) held by the palace that answered. |
+| `filed.at` | When the row was filed (RFC 3339, UTC). For mined rows (`mode` `projects`, `projects-branch`, `convos`) this is the **mining** time, not when the content was authored. On a [replica](#replicas), `filed` describes the delivery to the holding palace. |
 | `filed.mode` | How the row was written: `mcp`, `diary`, `projects`, `convos`, `federation_write`, and so on. |
 | `filed.owner.status` | `authenticated`: an account identity from the hub's authentication, with `id` and `email_at_write`. `local`: filed through this palace's own local interface (stdio MCP or the CLI) with **no** account identity. That is not a verified user. `unknown`: no owner recorded. Never inferred from an agent name. |
 | `filed.credential` | `{ name, assurance: "credential_authenticated" }`: the identity the transport authenticated, on the HTTP server the bearer token's `name`. It identifies the holder of a token, not a human and not a model. `null` for local writes and for every row written before 0.3. |
@@ -103,7 +103,7 @@ Rows written from 0.3 onward record their provenance when they are written:
 - local MCP writes, diary writes and CLI mining store owner `local`, the caller-asserted agent and
   this palace's ID;
 - hub writes store the token as `credential`, any differing claimed name as `agent`, and the
-  hub's palace ID.
+  hub's palace ID. A [replica](#replicas) also records the palace that first filed it.
 
 An `added_by` longer than 128 bytes is not stored as a structured agent. Readers then report the
 verbatim `added_by` as the asserted label.
@@ -138,18 +138,25 @@ repeating it would add nothing. That is the case only when all of these hold:
 - the remote's object has no `upstream` of its own and is not `truncated`;
 - the remote's `held_by.origin` is `local`, and its `held_by.palace_id` is `null` or the palace
   ID in your `held_by`;
-- the remote's `content_origin` is `local` with `record_id` and `via` `null` and `palace_id`
-  `null` or the holding palace's ID (and the remote returned a drawer ID, which becomes your
-  `record_id`), or `unknown` with every other member `null`.
+- the remote's `content_origin` is one of:
+  - `local` with `record_id` and `via` `null` and `palace_id` `null` or the holding palace's
+    ID (and the remote returned a drawer ID, which becomes your `record_id`);
+  - `federated` with a `palace_id`, a `record_id` and `via: null`: a [replica](#replicas) the
+    remote holds. Both IDs are copied to your object unchanged;
+  - `unknown` with every other member `null`.
 
-A remote `content_origin` of kind `federated` always keeps `upstream`: the content crossed a hop
-before it reached the remote, and the remote's own `via` is only in its object.
+A remote `content_origin` of kind `federated` with a `via` keeps `upstream`: the content crossed
+a hop before it reached the remote, and the remote's own `via` is only in its object.
 
 On a result whose `held_by.origin` is `remote:<name>`, read `upstream` like this:
 
 - `upstream` not `null`: the remote's own object, verbatim.
-- `upstream: null`, `content_origin.kind: "federated"` and a `content_origin.record_id`: the
-  remote reported the record as first filed on itself, and everything it reported is in this
+- `upstream: null`, `content_origin.kind: "federated"`, a `content_origin.record_id`, and a
+  `content_origin.palace_id` equal to `held_by.palace_id`: the remote reported the record as
+  first filed on itself, and everything it reported is in this object.
+- `upstream: null`, `content_origin.kind: "federated"`, a `content_origin.record_id`, and a
+  `content_origin.palace_id` that differs from `held_by.palace_id`: the remote holds a
+  [replica](#replicas) first filed on that palace, and everything it reported is in this
   object.
 - `upstream: null` and `content_origin.kind: "unknown"`: the remote reported an unknown origin,
   and everything it reported is in this object.
@@ -164,13 +171,53 @@ remote" must read `held_by.origin` instead.
 
 For a chain where C files a drawer, B reads it from C and A reads it from B, A sees
 `content_origin.palace_id` = C's ID and `via: "remote:<A's name for B>"`. B's object is in
-`upstream`, because B reports content origin `federated`. B's hop from C was lossless, so B's
+`upstream`, because B reports content origin `federated` with a `via`. B's hop from C was lossless, so B's
 object has `upstream: null`: by the rules above it says everything C reported. Each further hop
 adds one level, starting from B's object.
 
 A remote older than 0.3 sends either no provenance or the earlier redacted `ProvenanceResponse`
 shape. Its results report `content_origin.kind: "federated"` with `palace_id` and `record_id`
 `null`, whatever attribution that shape carries, and the old object verbatim in `upstream`.
+
+## Replicas
+
+A drawer filed into a `write: both` wing is filed locally, then replicated to the remote. The
+same happens to the replacement of a `write: both` correction. From issue #212, when the remote
+advertises `replica_origin_v1`, replication tells it which palace first filed the content
+(`origin_palace_id`, see [Federation.md](Federation.md#replica-origin-replica_origin_v1)). The
+remote then records the replica as content first filed elsewhere. Read from the remote, the
+replica reports:
+
+- `held_by`: the remote;
+- `content_origin`: `kind: "federated"`, `palace_id` = the palace that filed it, `record_id`
+  = the drawer ID (replication keeps the ID), `via: null`;
+- `filed`: the **delivery** to the remote: the owner and credential of the token that
+  replicated it, the agent it claimed, mode `federation_write`, and the time the remote
+  received it. The original filing time is not carried. The filing palace's owner is not
+  recorded on the replica.
+
+Any other palace reading the replica through that remote sees the filing palace's ID in
+`content_origin.palace_id`, with `via` naming its own remote. The palace that filed the drawer
+sees its own ID there, with `kind: "federated"`, when it reads the remote's copy. Its own local
+copy still reports `kind: "local"`.
+
+Limits:
+
+- The filing palace is **asserted by the writer, not authenticated**. Any token allowed to
+  write the wing can name any palace, as it can name any `added_by` or `drawer_id`. The remote
+  checks only that the value looks like a palace ID. It ignores its own ID, and refuses `local`
+  and any value starting with `remote:`.
+- A remote without `replica_origin_v1` still receives the replica, without the filing palace.
+  It records itself as the origin, as before.
+- Replicas already on a remote before this change keep the remote's ID as their origin.
+  Nothing rewrites them.
+
+In storage, a replica keeps the remote's own ID as its stored origin, and the filing palace in
+the stored provenance's `federated_original` member. When a stored federated origin is read,
+the rule is: a value starting with `remote:` is a reader-relative label, reported as `via`; any
+other value is the palace ID of the first-filing palace, reported as `content_origin.palace_id`
+with `via: null`. A build older than 0.3 already cannot read hub rows written by 0.3: their
+creator entry carries a `credential` member that those builds do not accept.
 
 ## Palace ID
 
@@ -233,7 +280,9 @@ A correction filed through a remote palace (`POST /v1/drawers/corrections`, for 
 `remote`-routed wing or a `write: both` replica) is attributed by that server: `by.owner` is the
 token's authenticated owner, `by.credential` the token's name, and `by.agent` the caller's
 `added_by` as a caller-asserted agent when it differs from the token name. Its replacement gets
-the provenance of a drawer added through `POST /v1/drawers`. A `write: both` correction is
+the provenance of a drawer added through `POST /v1/drawers`, so a `write: both` replacement on a
+remote that advertises `replica_origin_v1` records the local palace as its first-filing palace
+(see [Replicas](#replicas)). A `write: both` correction is
 therefore attributed to `local` in the local palace and to the replication token's owner on the
 remote, under one correction ID. See [Federation.md](Federation.md#drawer-corrections-drawer_corrections_v1).
 

@@ -1522,16 +1522,22 @@ where
         let queue_limit = config.low_cpu.effective_queue_limit().min(Semaphore::MAX_PERMITS);
         let runtime = McpRuntime::new(config, provider, lineage_id).await?;
         let federation_worker = runtime.federation.as_ref().and_then(|router| {
-            (!router.remotes.is_empty())
-                .then(|| (runtime.outbox.clone(), router.remotes.clone(), runtime.metrics.clone()))
+            (!router.remotes.is_empty()).then(|| {
+                (
+                    runtime.outbox.clone(),
+                    router.remotes.clone(),
+                    runtime.metrics.clone(),
+                    runtime.storage.palace_id().to_owned(),
+                )
+            })
         });
         let auth = Arc::new(auth::RemoteAuth::new(
             runtime.federation.as_ref().map_or_else(BTreeMap::new, |router| router.oauth_remotes.clone()),
         ));
         let leases = Arc::new(LeaseRuntime::from_runtime(&runtime));
         let runtime = Arc::new(Mutex::new(runtime));
-        if let Some((outbox, remotes, metrics)) = federation_worker {
-            tokio::spawn(run_replication_worker(outbox, remotes, metrics));
+        if let Some((outbox, remotes, metrics, palace_id)) = federation_worker {
+            tokio::spawn(run_replication_worker(outbox, remotes, metrics, palace_id));
             tokio::spawn(run_staged_reconciliation(runtime.clone()));
         }
         Ok(Self {
@@ -3828,6 +3834,7 @@ where
                                     drawer_id: Some(existing_drawer_id.to_owned()),
                                     operation_id: None,
                                     allow_near_duplicate,
+                                    origin_palace_id: None,
                                 },
                             },
                         )
@@ -3964,6 +3971,7 @@ where
                             drawer_id: Some(drawer_id.as_str().to_owned()),
                             operation_id: None,
                             allow_near_duplicate,
+                            origin_palace_id: None,
                         },
                     },
                 )
@@ -16767,6 +16775,7 @@ mod tests {
                         drawer_id: Some(pinned_id.as_str().to_owned()),
                         operation_id: None,
                         allow_near_duplicate: false,
+                        origin_palace_id: None,
                     },
                 },
             )
@@ -16847,6 +16856,7 @@ mod tests {
                         drawer_id: Some(pinned_id.as_str().to_owned()),
                         operation_id: None,
                         allow_near_duplicate: false,
+                        origin_palace_id: None,
                     },
                 },
             )

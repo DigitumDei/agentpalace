@@ -43,9 +43,16 @@ pub const LOCAL_ORIGIN: &str = "local";
 /// Sentinel `origin_id` that rows written before 0.3 store for "this palace".
 pub const LEGACY_LOCAL_ORIGIN_ID: &str = "local";
 
+/// Prefix of every reader-relative remote label, `remote:<name>`.
+pub const REMOTE_ORIGIN_PREFIX: &str = "remote:";
+
 /// Format a remote's configured name as a reader-relative origin, `remote:<name>`.
 pub fn remote_origin(name: &str) -> String {
-    if name.starts_with("remote:") { name.to_owned() } else { format!("remote:{name}") }
+    if name.starts_with(REMOTE_ORIGIN_PREFIX) {
+        name.to_owned()
+    } else {
+        format!("{REMOTE_ORIGIN_PREFIX}{name}")
+    }
 }
 
 /// Which palace holds the copy that answered, from the reader's point of view.
@@ -79,10 +86,12 @@ pub struct ContentOrigin {
     pub kind: ContentOriginKind,
     /// Palace ID of the palace where the content was first filed, or `null`.
     pub palace_id: Option<String>,
-    /// The record's ID on that palace when it differs from this copy, or `null`.
+    /// The record's ID on that palace, or `null`. `null` for content first filed on
+    /// the holding palace. A replica (issue #212) shares the filing palace's ID.
     pub record_id: Option<String>,
-    /// For content that crossed a hop: the reader-relative `remote:<name>` it came
-    /// through. `null` for content first filed on the holding palace.
+    /// For content read through a remote: the reader-relative `remote:<name>` it came
+    /// through. `null` for content first filed on the holding palace, and for a
+    /// replica held by the answering palace (its first-filing palace is `palace_id`).
     pub via: Option<String>,
 }
 
@@ -206,14 +215,30 @@ fn legacy_agent(added_by: &str) -> Option<AgentLabel> {
     non_empty(added_by).map(AgentLabel::asserted)
 }
 
+/// The content origin of a stored federated origin (issue #212).
+///
+/// Reader-relative remote labels are always written `remote:<name>` (see
+/// [`remote_origin`]). So a stored `origin_id` that starts with `remote:` is the label the
+/// content came through and is reported as `via`, with no palace ID. Any other value is the
+/// palace ID of the palace that first filed the content (a replica, recorded from the
+/// sender's `origin_palace_id`) and is reported as `palace_id`, with `via: null`.
+fn stored_federated_origin(origin_id: &str, record_id: Option<&str>) -> ContentOrigin {
+    let (palace_id, via) = if origin_id.starts_with(REMOTE_ORIGIN_PREFIX) {
+        (None, Some(origin_id.to_owned()))
+    } else {
+        (Some(origin_id.to_owned()), None)
+    };
+    ContentOrigin {
+        kind: ContentOriginKind::Federated,
+        palace_id,
+        record_id: record_id.map(str::to_owned),
+        via,
+    }
+}
+
 fn content_origin_from_stored(stored: &PersistedProvenance) -> ContentOrigin {
     if let Some(original) = &stored.federated_original {
-        return ContentOrigin {
-            kind: ContentOriginKind::Federated,
-            palace_id: None,
-            record_id: original.record_id.clone(),
-            via: Some(original.origin.origin_id().to_owned()),
-        };
+        return stored_federated_origin(original.origin.origin_id(), original.record_id.as_deref());
     }
     match &stored.storage_origin {
         StorageOrigin::Local(local) => ContentOrigin {
@@ -227,12 +252,9 @@ fn content_origin_from_stored(stored: &PersistedProvenance) -> ContentOrigin {
             record_id: None,
             via: None,
         },
-        StorageOrigin::Federated(federated) => ContentOrigin {
-            kind: ContentOriginKind::Federated,
-            palace_id: None,
-            record_id: federated.original_record_id().map(str::to_owned),
-            via: Some(federated.origin_id().to_owned()),
-        },
+        StorageOrigin::Federated(federated) => {
+            stored_federated_origin(federated.origin_id(), federated.original_record_id())
+        }
     }
 }
 
@@ -353,9 +375,11 @@ impl RecordProvenance {
     /// without loss (issue #213): it parsed and re-serializes to the same value,
     /// it has no `upstream` of its own and is not truncated, the remote holds it
     /// locally under the palace ID this reader reports, and its content origin is
-    /// `local` on that palace or `unknown`. Everything the remote said is then in
-    /// the translated object. A remote `federated` origin, a multi-hop chain, an
-    /// unrecognised member and an older server's shape all keep `upstream`.
+    /// `local` on that palace, `unknown`, or `federated` with a palace ID, a record ID
+    /// and `via: null` (a replica the remote holds, issue #212). Everything the remote
+    /// said is then in the translated object. A remote `federated` origin with a `via`,
+    /// a multi-hop chain, an unrecognised member and an older server's shape all keep
+    /// `upstream`.
     pub fn from_remote(
         remote_name: &str,
         remote_palace_id: Option<&str>,
@@ -551,8 +575,13 @@ fn translated_without_loss(
         ContentOriginKind::Unknown => {
             origin.palace_id.is_none() && origin.record_id.is_none() && origin.via.is_none()
         }
-        // The remote's own `via` exists only in its object.
-        ContentOriginKind::Federated => false,
+        // A remote `via` exists only in the remote's object, so it keeps `upstream`. A
+        // replica (#212) reports `via: null` with the first-filing palace and its record ID,
+        // which the translation copies unchanged; without both IDs the result would read like
+        // an older remote's.
+        ContentOriginKind::Federated => {
+            origin.via.is_none() && origin.palace_id.is_some() && origin.record_id.is_some()
+        }
     };
     // Parsing dropped nothing: a member this build does not know keeps `upstream`.
     origin_kept
@@ -1094,6 +1123,159 @@ mod tests {
             current = next;
         }
         assert!(found_truncated || value.get("truncated") == Some(&Value::Bool(true)));
+    }
+
+    // ─── Replicas (issue #212) ───────────────────────────────────────────────
+
+    /// What a hub stores for a replica: its own authenticated delivery facts, its own
+    /// palace ID as `storage_origin`, and the first-filing palace in `federated_original`.
+    fn replica_stored(origin_id: &str, record_id: &str) -> PersistedProvenance {
+        let mut provenance = stored(alice(), StorageOrigin::local("palace-hub").expect("origin"), |entry| {
+            entry.with_credential(AgentName::new("alice").expect("name"))
+        });
+        provenance.federated_original = Some(crate::provenance::FederatedOriginalProvenance {
+            origin: StorageOrigin::federated(origin_id, Some(record_id.to_owned())).expect("origin"),
+            record_id: Some(record_id.to_owned()),
+            creator: OwnerIdentity::Unknown,
+            source_author: None,
+            source_refs: Vec::new(),
+        });
+        provenance.validate().expect("valid replica provenance");
+        provenance
+    }
+
+    #[test]
+    fn stored_replica_reports_the_first_filing_palace() {
+        let mut result = RecordProvenance::for_local_record(
+            &record("alice", "federation_write", Some(replica_stored("palace-a", "drawer_test"))),
+            false,
+        );
+        result.apply_local_palace_id("palace-hub");
+        assert_eq!(result.held_by.palace_id.as_deref(), Some("palace-hub"));
+        assert_eq!(
+            result.content_origin,
+            ContentOrigin {
+                kind: ContentOriginKind::Federated,
+                palace_id: Some("palace-a".to_owned()),
+                record_id: Some("drawer_test".to_owned()),
+                via: None,
+            }
+        );
+        // The delivery facts stay the hub's authenticated ones.
+        assert_eq!(result.filed.owner.status, OwnerSummaryStatus::Authenticated);
+        assert_eq!(result.filed.credential.as_ref().map(|c| c.name.as_str()), Some("alice"));
+    }
+
+    #[test]
+    fn stored_remote_label_is_still_reported_as_via() {
+        // Both stored shapes: `federated_original`, and a `Federated` storage origin.
+        let original = replica_stored("remote:beta", "drawer_b");
+        let federated = stored(
+            OwnerIdentity::Unknown,
+            StorageOrigin::federated("remote:beta", Some("drawer_b".to_owned())).expect("origin"),
+            |entry| entry,
+        );
+        for provenance in [original, federated] {
+            let mut result = RecordProvenance::for_local_record(
+                &record("alice", "federation_write", Some(provenance)),
+                false,
+            );
+            result.apply_local_palace_id("palace-hub");
+            assert_eq!(
+                result.content_origin,
+                ContentOrigin {
+                    kind: ContentOriginKind::Federated,
+                    palace_id: None,
+                    record_id: Some("drawer_b".to_owned()),
+                    via: Some("remote:beta".to_owned()),
+                }
+            );
+        }
+        // A `Federated` storage origin naming a palace follows the same rule.
+        let by_palace = stored(
+            OwnerIdentity::Unknown,
+            StorageOrigin::federated("palace-a", Some("drawer_a".to_owned())).expect("origin"),
+            |entry| entry,
+        );
+        let result = RecordProvenance::for_local_record(&record("x", "mcp", Some(by_palace)), false);
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-a"));
+        assert_eq!(result.content_origin.via, None);
+    }
+
+    #[test]
+    fn replica_stored_form_round_trips_and_older_rows_read_the_same() {
+        let replica = replica_stored("palace-a", "drawer_test");
+        let json = serde_json::to_value(&replica).expect("serialize");
+        assert_eq!(
+            json["federated_original"],
+            json!({
+                "origin": {"kind": "federated", "origin_id": "palace-a", "original_record_id": "drawer_test"},
+                "record_id": "drawer_test",
+                "creator": {"status": "unknown"}
+            })
+        );
+        assert_eq!(json["storage_origin"], json!({"kind": "local", "origin_id": "palace-hub"}));
+        let restored: PersistedProvenance = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(restored, replica);
+
+        // A hub row written before #212 has no `federated_original` and still reads as
+        // first filed on the hub.
+        let mut older = serde_json::to_value(&replica).expect("serialize");
+        older.as_object_mut().expect("object").remove("federated_original");
+        let older: PersistedProvenance = serde_json::from_value(older).expect("deserialize");
+        assert_eq!(older.federated_original, None);
+        let mut result =
+            RecordProvenance::for_local_record(&record("alice", "federation_write", Some(older)), false);
+        result.apply_local_palace_id("palace-hub");
+        assert_eq!(result.content_origin.kind, ContentOriginKind::Local);
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-hub"));
+        assert_eq!(result.content_origin.via, None);
+    }
+
+    fn hub_replica_result() -> Value {
+        let mut at_hub = RecordProvenance::for_local_record(
+            &record("alice", "federation_write", Some(replica_stored("palace-a", "drawer_test"))),
+            false,
+        );
+        at_hub.apply_local_palace_id("palace-hub");
+        at_hub.to_value()
+    }
+
+    #[test]
+    fn remote_replica_is_translated_without_loss() {
+        let reported = hub_replica_result();
+        let result = RecordProvenance::from_remote(
+            "hub",
+            Some("palace-hub"),
+            "drawer_test",
+            Some(&reported),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(result.upstream, None, "a replica's `via: null` loses nothing");
+        assert_eq!(result.held_by.origin, "remote:hub");
+        assert_eq!(result.held_by.palace_id.as_deref(), Some("palace-hub"));
+        assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-a"));
+        assert_eq!(result.content_origin.record_id.as_deref(), Some("drawer_test"));
+        assert_eq!(result.content_origin.via.as_deref(), Some("remote:hub"));
+    }
+
+    #[test]
+    fn remote_federated_origin_with_via_or_missing_ids_keeps_upstream() {
+        let mut with_via = hub_replica_result();
+        with_via["content_origin"]["via"] = json!("remote:a-at-hub");
+        assert_eq!(translate(Some("palace-hub"), &with_via).upstream.as_ref(), Some(&with_via));
+
+        let mut no_record = hub_replica_result();
+        no_record["content_origin"]["record_id"] = Value::Null;
+        assert_eq!(translate(Some("palace-hub"), &no_record).upstream.as_ref(), Some(&no_record));
+
+        let mut no_palace = hub_replica_result();
+        no_palace["content_origin"]["palace_id"] = Value::Null;
+        assert_eq!(translate(Some("palace-hub"), &no_palace).upstream.as_ref(), Some(&no_palace));
+
+        // The other conditions still apply: a holding palace ID this reader was not told.
+        let replica = hub_replica_result();
+        assert_eq!(translate(Some("palace-x"), &replica).upstream.as_ref(), Some(&replica));
     }
 
     const PALACE_C: &str = "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f";

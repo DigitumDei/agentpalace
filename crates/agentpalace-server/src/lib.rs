@@ -38,7 +38,7 @@ use axum::{Json, Router};
 use blake3::Hasher;
 use agentpalace_config::AgentPalaceConfig;
 use agentpalace_core::{
-    AgentAttribution, AgentName, SourceAuthor, SourceReference,
+    AgentAttribution, AgentName, FederatedOriginalProvenance, SourceAuthor, SourceReference,
     BUILD_VERSION, DIARY_ROOM, DIARY_TOPIC_PREFIX, DrawerId, DrawerRecord, PersistedProvenance,
     ProvenanceAction, ProvenanceHistoryEntry, RoomId, RecordingTime, SHARED_AGENT_DIARY_WING,
     Freshness, SearchQuery, SourceLocator, StorageOrigin,
@@ -1651,6 +1651,7 @@ where
             agentpalace_federation::SEARCH_FRESHNESS_CAPABILITY.to_owned(),
             agentpalace_federation::DUPLICATE_SERIES_CAPABILITY.to_owned(),
             agentpalace_federation::PROVENANCE_V1_CAPABILITY.to_owned(),
+            agentpalace_federation::REPLICA_ORIGIN_V1_CAPABILITY.to_owned(),
             agentpalace_federation::CHANGES_COMMIT_ORDER_CAPABILITY.to_owned(),
             agentpalace_federation::DRAWER_CORRECTIONS_V1_CAPABILITY.to_owned(),
         ],
@@ -1841,6 +1842,10 @@ where
     // normalize it exactly as storage does (`SourceAuthor`/`SourceReference` trim), so the
     // receipt hash, recovery comparison and stored row all see the same values.
     validate_source_fields(body.source_author.as_deref(), &body.source_refs)?;
+    // A replica's first-filing palace (#212). Not part of the receipt hash: it is filled at
+    // delivery time, so a retry of the same queued add may carry it when the first attempt
+    // did not. A replay returns the stored response and never changes a stored origin.
+    let replica_palace = replica_origin(state.storage.palace_id(), body.origin_palace_id.as_deref())?;
     let mut body = body;
     body.source_author = body.source_author.map(|author| author.trim().to_owned());
     body.source_refs = body.source_refs.iter().map(|reference| reference.trim().to_owned()).collect();
@@ -1869,6 +1874,7 @@ where
             OffsetDateTime::now_utc(),
         )?,
     };
+    check_replica_record_id(replica_palace.as_deref(), resolved_target_id.as_str())?;
     // The drawer id to actually store. Set once a receipt pins the target on the
     // first attempt and then consulted (unchanged) on recovery, so a re-applied
     // mutation lands on the same id instead of a freshly derived one.
@@ -2036,13 +2042,17 @@ where
         now,
     )
     .await?;
-    record.provenance = Some(drawer_provenance(
+    let mut provenance = drawer_provenance(
         state.storage.palace_id(),
         &auth.0,
         body.added_by.as_deref(),
         body.source_author.as_deref(),
         &body.source_refs,
-    )?);
+    )?;
+    if let Some(origin) = &replica_palace {
+        record_replica_origin(&mut provenance, origin, &drawer_id)?;
+    }
+    record.provenance = Some(provenance);
 
     state
         .storage
@@ -2353,6 +2363,14 @@ where
             "`replacement_drawer_id` applies only to a correction with `content`".to_owned(),
         ));
     }
+    if body.origin_palace_id.is_some() && body.content.is_none() {
+        return Err(ServerError::InvalidParams(
+            "`origin_palace_id` applies only to a correction with `content`".to_owned(),
+        ));
+    }
+    // The replacement's first-filing palace (#212). Not part of the operation's identity, so
+    // a retry that gained it replays the stored correction unchanged.
+    let replica_palace = replica_origin(state.storage.palace_id(), body.origin_palace_id.as_deref())?;
     let valid_to = body.valid_to.as_deref().map(parse_date).transpose()?;
     let expected_heads = body
         .expected_heads
@@ -2415,6 +2433,9 @@ where
         }),
         None => None,
     };
+    if let Some(proposed) = &replacement {
+        check_replica_record_id(replica_palace.as_deref(), proposed.drawer_id.as_str())?;
+    }
     let mut request = NewCorrection {
         kind,
         wing: wing.clone(),
@@ -2510,13 +2531,12 @@ where
                 now,
             )
             .await?;
-            drawer.provenance = Some(drawer_provenance(
-                state.storage.palace_id(),
-                auth,
-                body.added_by.as_deref(),
-                None,
-                &[],
-            )?);
+            let mut provenance =
+                drawer_provenance(state.storage.palace_id(), auth, body.added_by.as_deref(), None, &[])?;
+            if let Some(origin) = &replica_palace {
+                record_replica_origin(&mut provenance, origin, drawer_id)?;
+            }
+            drawer.provenance = Some(provenance);
             Some(IngestCommitRequest {
                 ingest_kind: "federation_write".to_owned(),
                 source_key: format!("federation:{}", drawer_id.as_str()),
@@ -2553,6 +2573,7 @@ where
         ("valid_to", body.valid_to.is_some()),
         ("expected_heads", !body.expected_heads.is_empty()),
         ("replacement_drawer_id", body.replacement_drawer_id.is_some()),
+        ("origin_palace_id", body.origin_palace_id.is_some()),
     ];
     if let Some((field, _)) = misplaced.iter().find(|(_, present)| *present) {
         return Err(ServerError::InvalidParams(format!(
@@ -2967,6 +2988,66 @@ fn drawer_provenance(
         .map_err(invalid)?;
     provenance.validate().map_err(invalid)?;
     Ok(provenance)
+}
+
+/// Validate a replica's `origin_palace_id` (issue #212) and decide whether to record it.
+///
+/// The value must pass the palace ID rule this server applies to its own ID when it stores
+/// a content origin ([`StorageOrigin::local`]: non-empty, bounded, printable ASCII). It may
+/// not be the pre-0.3 `"local"` sentinel or start with `remote:`, because a reader would
+/// take either for something other than a palace ID. Returns `None` when the member is
+/// absent or names this palace itself, in which case the drawer is stored as today.
+fn replica_origin(own_palace_id: &str, origin: Option<&str>) -> Result<Option<String>, ServerError> {
+    let Some(origin) = origin else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| ServerError::InvalidParams(format!("origin_palace_id: {reason}"));
+    if origin.starts_with(agentpalace_core::record_provenance::REMOTE_ORIGIN_PREFIX) {
+        return Err(invalid(format!(
+            "must be a palace ID, not a `{}` label",
+            agentpalace_core::record_provenance::REMOTE_ORIGIN_PREFIX
+        )));
+    }
+    if origin == agentpalace_core::record_provenance::LEGACY_LOCAL_ORIGIN_ID {
+        return Err(invalid("`local` is reserved and is not a palace ID".to_owned()));
+    }
+    StorageOrigin::local(origin).map_err(|error| invalid(format!("invalid palace id: {error}")))?;
+    Ok((origin != own_palace_id).then(|| origin.to_owned()))
+}
+
+/// Refuse, before any receipt or correction row is written, a replica whose drawer ID could
+/// not be stored as the first-filing palace's record ID (it is longer than a record ID may be).
+fn check_replica_record_id(origin: Option<&str>, drawer_id: &str) -> Result<(), ServerError> {
+    match origin {
+        Some(origin) => StorageOrigin::federated(origin, Some(drawer_id.to_owned()))
+            .map(|_| ())
+            .map_err(|error| {
+                ServerError::InvalidParams(format!("drawer ID cannot be recorded for a replica: {error}"))
+            }),
+        None => Ok(()),
+    }
+}
+
+/// Record that the drawer `drawer_id` was first filed on the palace `origin` (issue #212).
+///
+/// The creator entry, owner and credential are left as they are: they describe the
+/// authenticated delivery to this palace. The original filer's owner is unknown here.
+fn record_replica_origin(
+    provenance: &mut PersistedProvenance,
+    origin: &str,
+    drawer_id: &DrawerId,
+) -> Result<(), ServerError> {
+    let invalid =
+        |error: ProvenanceError| ServerError::InvalidParams(format!("invalid provenance: {error}"));
+    let record_id = drawer_id.as_str().to_owned();
+    provenance.federated_original = Some(FederatedOriginalProvenance {
+        origin: StorageOrigin::federated(origin, Some(record_id.clone())).map_err(invalid)?,
+        record_id: Some(record_id),
+        creator: OwnerIdentity::Unknown,
+        source_author: None,
+        source_refs: Vec::new(),
+    });
+    provenance.validate().map_err(invalid)
 }
 
 /// Build durable provenance for a KG invalidation while retaining the original
@@ -8222,6 +8303,234 @@ mod tests {
             .expect("unclaimed drawer found");
         assert_eq!(hit["provenance"]["filed"]["credential"]["name"], "alice");
         assert_eq!(hit["provenance"]["filed"]["agent"], Value::Null, "{hit}");
+    }
+
+    // ─── Replica origin (issue #212) ─────────────────────────────────────────
+
+    const REPLICA_FILER: &str = "0b7e1f6a-2c3d-4e5f-8a9b-0c1d2e3f4a5b";
+
+    async fn post_add(harness: &Harness, body: Value) -> (StatusCode, Value) {
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(authed_json_request(Method::POST, "/v1/drawers", ALICE_TOKEN, body))
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    /// The format-1 provenance search reports for the drawer whose content is `content`.
+    async fn searched_provenance(harness: &Harness, query: &str, content: &str) -> Value {
+        let body = body_json(
+            harness
+                .router
+                .clone()
+                .oneshot(authed_json_request(
+                    Method::POST,
+                    "/v1/drawers/search",
+                    ALICE_TOKEN,
+                    json!({"query": query, "limit": 10}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["content"] == content)
+            .unwrap_or_else(|| panic!("`{content}` not found: {body}"))["provenance"]
+            .clone()
+    }
+
+    async fn stored_provenance(harness: &Harness, id: &str) -> Option<PersistedProvenance> {
+        harness
+            .state
+            .storage
+            .drawer_store()
+            .get_drawer(&DrawerId::new(id).unwrap())
+            .await
+            .unwrap()
+            .expect("drawer stored")
+            .provenance
+    }
+
+    #[tokio::test]
+    async fn info_advertises_replica_origin_v1() {
+        let harness = make_harness().await;
+        let body = body_json(
+            harness.router.clone().oneshot(authed_get("/v1/info", ALICE_TOKEN)).await.unwrap(),
+        )
+        .await;
+        let capabilities = body["capabilities"].as_array().unwrap();
+        assert!(capabilities.iter().any(|c| c == "replica_origin_v1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn replica_add_records_the_first_filing_palace_and_replays_keep_it() {
+        let harness = make_harness().await;
+        let hub = harness.state.storage.palace_id().to_owned();
+        let drawer_id = "drawer_wing_code_prov_00000000000000000000000000000a01";
+        let content = "replicated note about the quarterly rotation";
+        let request = json!({
+            "wing": "wing_code", "room": "prov", "content": content, "added_by": "claude",
+            "drawer_id": drawer_id, "operation_id": "op-replica-1",
+            "origin_palace_id": REPLICA_FILER,
+        });
+        let (status, added) = post_add(&harness, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        assert_eq!(added["drawer_id"], drawer_id);
+
+        let provenance = searched_provenance(&harness, "quarterly rotation", content).await;
+        assert_eq!(provenance["held_by"], json!({"origin": "local", "palace_id": hub}));
+        assert_eq!(
+            provenance["content_origin"],
+            json!({"kind": "federated", "palace_id": REPLICA_FILER, "record_id": drawer_id, "via": null}),
+            "{provenance}"
+        );
+        // `filed` describes the authenticated delivery to this palace.
+        assert_eq!(provenance["filed"]["credential"]["name"], "alice");
+        assert_eq!(provenance["filed"]["agent"]["name"], "claude");
+        assert_eq!(provenance["filed"]["mode"], "federation_write");
+
+        let (status, got) = get_drawer_as(&harness, ALICE_TOKEN, drawer_id).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(
+            got["provenance"]["federated_original"]["origin"],
+            json!({"kind": "federated", "origin_id": REPLICA_FILER, "original_record_id": drawer_id}),
+            "{got}"
+        );
+        assert_eq!(got["provenance"]["federated_original"]["creator"]["status"], "unknown");
+        assert_eq!(got["provenance"]["storage_origin"], json!({"kind": "local", "origin_id": hub}));
+
+        // A replay with another or no origin answers from the receipt and changes nothing.
+        let mut other = request.clone();
+        other["origin_palace_id"] = json!("1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5");
+        let mut without = request.clone();
+        without.as_object_mut().unwrap().remove("origin_palace_id");
+        for retry in [request, other, without] {
+            let (status, replay) = post_add(&harness, retry).await;
+            assert_eq!(status, StatusCode::OK, "{replay}");
+            assert_eq!(replay, added);
+        }
+        let stored = stored_provenance(&harness, drawer_id).await.unwrap();
+        assert_eq!(
+            stored.federated_original.as_ref().map(|original| original.origin.origin_id()),
+            Some(REPLICA_FILER)
+        );
+    }
+
+    #[tokio::test]
+    async fn replica_origin_naming_this_palace_is_ignored_and_absence_changes_nothing() {
+        let harness = make_harness().await;
+        let hub = harness.state.storage.palace_id().to_owned();
+        let own = "drawer_wing_code_prov_00000000000000000000000000000a02";
+        let plain = "drawer_wing_code_prov_00000000000000000000000000000a03";
+        let (status, body) = post_add(
+            &harness,
+            json!({"wing": "wing_code", "room": "prov", "content": "note filed with the hub's own id",
+                   "drawer_id": own, "origin_palace_id": hub}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = post_add(
+            &harness,
+            json!({"wing": "wing_code", "room": "prov", "content": "note filed with no origin member",
+                   "drawer_id": plain, "allow_near_duplicate": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for id in [own, plain] {
+            let stored = stored_provenance(&harness, id).await.unwrap();
+            assert_eq!(stored.federated_original, None);
+            let json = serde_json::to_value(&stored).unwrap();
+            assert!(json.get("federated_original").is_none(), "{json}");
+            assert_eq!(json["storage_origin"], json!({"kind": "local", "origin_id": hub}));
+        }
+        for content in ["note filed with the hub's own id", "note filed with no origin member"] {
+            let provenance = searched_provenance(&harness, content, content).await;
+            assert_eq!(
+                provenance["content_origin"],
+                json!({"kind": "local", "palace_id": hub, "record_id": null, "via": null}),
+                "{provenance}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_replica_origin_is_refused_and_stores_nothing() {
+        let harness = make_harness().await;
+        let drawer_id = "drawer_wing_code_prov_00000000000000000000000000000a04";
+        for bad in [
+            json!("remote:beta"),
+            json!("local"),
+            json!(""),
+            json!("has space"),
+            json!("x".repeat(1024)),
+        ] {
+            let (status, body) = post_add(
+                &harness,
+                json!({"wing": "wing_code", "room": "prov", "content": "refused replica note",
+                       "drawer_id": drawer_id, "operation_id": "op-bad-origin", "origin_palace_id": bad}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert_eq!(body["code"], "invalid_params", "{bad}: {body}");
+        }
+        let (status, _) = get_drawer_as(&harness, ALICE_TOKEN, drawer_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The refused attempts left no receipt: the same operation now files normally.
+        let (status, body) = post_add(
+            &harness,
+            json!({"wing": "wing_code", "room": "prov", "content": "refused replica note",
+                   "drawer_id": drawer_id, "operation_id": "op-bad-origin"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn replica_correction_records_the_replacement_origin() {
+        let harness = make_harness().await;
+        let target =
+            add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "the standup is at nine").await;
+        let replacement = "drawer_wing_alpha_facts_00000000000000000000000000000b01";
+        let content = "the standup moved to half past nine";
+        let (status, filed) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"kind": "corrected", "targets": [target], "content": content, "reason": "moved",
+                   "record_id": "corr_00000000000000000000000000000b01",
+                   "replacement_drawer_id": replacement, "origin_palace_id": REPLICA_FILER}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{filed}");
+        assert_eq!(filed["success"], true, "{filed}");
+        assert_eq!(filed["replacement_drawer_id"], replacement);
+        let stored = stored_provenance(&harness, replacement).await.unwrap();
+        let original = stored.federated_original.expect("replica origin recorded");
+        assert_eq!(original.origin.origin_id(), REPLICA_FILER);
+        assert_eq!(original.record_id.as_deref(), Some(replacement));
+        assert_eq!(original.creator, OwnerIdentity::Unknown);
+        let provenance = searched_provenance(&harness, "standup half past nine", content).await;
+        assert_eq!(provenance["content_origin"]["kind"], "federated", "{provenance}");
+        assert_eq!(provenance["content_origin"]["palace_id"], REPLICA_FILER, "{provenance}");
+        assert_eq!(provenance["content_origin"]["via"], Value::Null, "{provenance}");
+
+        // Where the member does not apply, or is not a palace ID, it is refused.
+        let other = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "facts", "the office opens at eight").await;
+        for body in [
+            json!({"kind": "retracted", "targets": [other], "reason": "r", "origin_palace_id": REPLICA_FILER}),
+            json!({"kind": "corrected", "targets": [other], "content": "the office opens at seven",
+                   "reason": "r", "origin_palace_id": "remote:beta"}),
+            json!({"action": "withdraw", "correction_id": filed["correction_id"], "reason": "r",
+                   "origin_palace_id": REPLICA_FILER}),
+        ] {
+            let (status, answer) = post_correction(&harness, ALICE_TOKEN, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        }
     }
 
     #[tokio::test]

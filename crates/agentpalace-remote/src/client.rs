@@ -1668,6 +1668,7 @@ mod tests {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         }
     }
 
@@ -2366,6 +2367,7 @@ mod tests {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         }
     }
 
