@@ -222,7 +222,11 @@ wing (the federation server's `POST /v1/drawers/moves`) passes that wing as `exp
 drawer no longer in that wing is then reported `not_found` and left where it is, and the write
 itself is a conditional merge (`target.wing = <expected wing>`), so a writer outside this
 engine cannot slip a move in between either. A refused conditional merge changes no row,
-although LanceDB may still record an empty table version. Local moves pass no expected wing.
+although LanceDB may still record an empty table version. A move between two `write: both`
+wings also passes the room it read as `expected_room`, so the condition becomes
+`target.wing = <wing> AND target.room = <room>`. A drawer whose room changed in between,
+for example through another process on the same palace, is reported `not_found` too. Other
+local moves pass no expected place.
 
 **What a move changes.** Only the `wing` and `room` columns. The drawer keeps its ID, content,
 content hash, embedding, `filed_at`, `added_by`, `source_file`, stored provenance and every other

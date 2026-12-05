@@ -16,8 +16,9 @@
 //! and that transaction leaves a moved drawer with no events.
 //!
 //! Moves on one engine are serialized. A caller that authorized a move against the drawer's
-//! current wing passes that wing as `expected_wing`; the move then happens only if the drawer
-//! is still there, checked both before the write and by the write itself.
+//! current wing passes that wing as `expected_wing` (and the room it read as `expected_room`,
+//! when the room matters too); the move then happens only if the drawer is still there,
+//! checked both before the write and by the write itself.
 //!
 //! Only authored drawers move. Diary entries (their summary rows are tied to the entry) and
 //! mined or source-backed drawers (the next mining run would recreate them in their old place)
@@ -68,6 +69,11 @@ pub struct DrawerMove {
     /// moved elsewhere since is answered [`MoveRejection::NotFound`] and left where it is.
     /// `None` (local moves) checks nothing.
     pub expected_wing: Option<WingId>,
+    /// Precondition, with `expected_wing` only: move only if the drawer is also still in this
+    /// room. A `write: both` move passes the place it read and queued for the remote, so a
+    /// drawer whose room changed since (another process's move) is answered
+    /// [`MoveRejection::NotFound`] and left where it is. Ignored when `expected_wing` is `None`.
+    pub expected_room: Option<RoomId>,
 }
 
 /// Why a drawer is not movable.
@@ -175,8 +181,9 @@ impl StorageEngine {
     ///
     /// Moves on one engine are serialized, so the read, the checks and the write are one
     /// decision against other moves. With [`DrawerMove::expected_wing`] set, a drawer not in
-    /// that wing is [`MoveRejection::NotFound`], and the write itself is conditional on the
-    /// stored wing, so even a writer outside this engine cannot slip a move in between.
+    /// that wing (or not in [`DrawerMove::expected_room`], when given) is
+    /// [`MoveRejection::NotFound`], and the write itself is conditional on the stored wing
+    /// (and room), so even a writer outside this engine cannot slip a move in between.
     ///
     /// The correction check and the write are not one transaction: a correction begun between
     /// them is not seen.
@@ -185,8 +192,12 @@ impl StorageEngine {
         let Some(current) = self.drawer_store().get_drawer(&request.drawer_id).await? else {
             return Ok(MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
         };
-        if request.expected_wing.as_ref().is_some_and(|expected| *expected != current.wing) {
-            return Ok(MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
+        if let Some(expected) = &request.expected_wing {
+            let room_differs =
+                request.expected_room.as_ref().is_some_and(|room| *room != current.room);
+            if *expected != current.wing || room_differs {
+                return Ok(MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
+            }
         }
         let wing = request.wing.clone();
         let room = request.room.clone().unwrap_or_else(|| current.room.clone());
@@ -213,7 +224,11 @@ impl StorageEngine {
         moved.room = room.clone();
         self.signal_activity();
         let written = match &request.expected_wing {
-            Some(expected) => self.drawer_store().replace_drawer_in_wing(&moved, expected).await?,
+            Some(expected) => {
+                self.drawer_store()
+                    .replace_drawer_in_place(&moved, expected, request.expected_room.as_ref())
+                    .await?
+            }
             None => self.drawer_store().replace_drawer(&moved).await?,
         };
         if !written {
@@ -381,6 +396,7 @@ mod tests {
             moved_by: "mover".to_owned(),
             by: None,
             expected_wing: None,
+            expected_room: None,
         }
     }
 
@@ -543,7 +559,7 @@ mod tests {
         let mut moved = before.clone();
         moved.wing = wing("wing_beta");
         // (LanceDB may still commit an empty version here; the row is what matters.)
-        assert!(!engine.drawer_store().replace_drawer_in_wing(&moved, &wing("wing_alpha")).await.unwrap());
+        assert!(!engine.drawer_store().replace_drawer_in_place(&moved, &wing("wing_alpha"), None).await.unwrap());
         assert_eq!(stored(&engine, "drawer_p").await, before);
 
         // The right expected wing moves it.
@@ -551,6 +567,38 @@ mod tests {
         let outcome = engine.move_drawer(&move_request).await.unwrap();
         assert!(matches!(outcome, MoveDrawerOutcome::Moved { .. }), "{outcome:?}");
         assert_eq!(stored(&engine, "drawer_p").await.wing, wing("wing_beta"));
+    }
+
+    #[tokio::test]
+    async fn an_expected_room_that_no_longer_holds_the_drawer_changes_nothing() {
+        let (_dir, engine) = open().await;
+        file(&engine, &drawer("drawer_q", "wing_alpha", "shelf", "mcp")).await;
+        let before = stored(&engine, "drawer_q").await;
+
+        // The caller read room `notes`, but the drawer is now in room `shelf` of the same wing.
+        let mut move_request = request("drawer_q", "wing_alpha", Some("archive"));
+        move_request.expected_wing = Some(wing("wing_alpha"));
+        move_request.expected_room = Some(room("notes"));
+        assert_eq!(rejection(engine.move_drawer(&move_request).await.unwrap()), MoveRejection::NotFound);
+        assert_eq!(stored(&engine, "drawer_q").await, before);
+        assert!(move_events(&engine).is_empty());
+
+        // The conditional write alone refuses too, for a writer that skipped the read.
+        let mut moved = before.clone();
+        moved.room = room("archive");
+        let refused = engine
+            .drawer_store()
+            .replace_drawer_in_place(&moved, &wing("wing_alpha"), Some(&room("notes")))
+            .await
+            .unwrap();
+        assert!(!refused);
+        assert_eq!(stored(&engine, "drawer_q").await, before);
+
+        // The right place moves it.
+        move_request.expected_room = Some(room("shelf"));
+        let outcome = engine.move_drawer(&move_request).await.unwrap();
+        assert!(matches!(outcome, MoveDrawerOutcome::Moved { .. }), "{outcome:?}");
+        assert_eq!(stored(&engine, "drawer_q").await.room, room("archive"));
     }
 
     #[tokio::test]

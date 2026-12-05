@@ -395,10 +395,11 @@ async fn queued_moves(harness: &TestHarness) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// A `write: both` move with `room` omitted pins the room it read, and the wing, for the local
-/// move as well as the queued replication. Another writer changing the room between the read
-/// and the write cannot leave the palaces with different rooms. A drawer that left its wing in
-/// between is refused and nothing is queued.
+/// A `write: both` move requires the drawer to still be in the wing and room it read, the place
+/// its queued replication was planned from. If another writer (another process sharing the
+/// palace) changed the room or the wing between the read and the local move, the move is
+/// `not_found`, nothing moves, and the staged replication is cancelled, so the two palaces
+/// cannot end up disagreeing. Undisturbed, the local move and the queued one name one room.
 #[tokio::test]
 async fn a_both_move_pins_the_room_and_wing_it_read_for_the_local_move() {
     let hook = CapabilityHook::default();
@@ -416,8 +417,14 @@ async fn a_both_move_pins_the_room_and_wing_it_read_for_the_local_move() {
     router.rules.wings.insert("wing_pa".to_owned(), both.clone());
     router.rules.wings.insert("wing_pb".to_owned(), both);
     let h = test_harness_with_mock_router(router).await;
-    commit(&h, &authored("drawer_pin", "wing_pa", "notes", "Pinned note: the room is read once.")).await;
-    commit(&h, &authored("drawer_gone", "wing_pa", "notes", "Pinned note: the wing is read once.")).await;
+    for (id, content) in [
+        ("drawer_drift", "Pinned note: the room drifts away."),
+        ("drawer_roomonly", "Pinned note: a room-only move races."),
+        ("drawer_gone", "Pinned note: the wing is read once."),
+        ("drawer_calm", "Pinned note: nothing interferes."),
+    ] {
+        commit(&h, &authored(id, "wing_pa", "notes", content)).await;
+    }
     let storage = h.server.runtime.lock().await.storage.clone();
     let side_move = |drawer: &str, wing: &str, room: &str| {
         let storage = storage.clone();
@@ -428,36 +435,57 @@ async fn a_both_move_pins_the_room_and_wing_it_read_for_the_local_move() {
             moved_by: "another-writer".to_owned(),
             by: None,
             expected_wing: None,
+            expected_room: None,
         };
         Box::pin(async move {
             let outcome = storage.move_drawer(&request).await.unwrap();
             assert!(matches!(outcome, MoveDrawerOutcome::Moved { .. }), "{outcome:?}");
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
     };
+    let place = |answer: &Value| {
+        (
+            answer["drawer"]["wing"].as_str().unwrap().to_owned(),
+            answer["drawer"]["room"].as_str().unwrap().to_owned(),
+        )
+    };
 
-    // Another writer moves the drawer to room `elsewhere` after the tool read it.
-    *hook.lock().unwrap() = Some(side_move("drawer_pin", "wing_pa", "elsewhere"));
-    let moved = move_drawer(&h, json!({"drawer_id": "drawer_pin", "wing": "wing_pb"})).await;
+    // Each case: another writer changes the drawer's place after the tool read it.
+    for (drawer, arguments, side_wing, side_room) in [
+        // `room` omitted; the room changes.
+        ("drawer_drift", json!({"drawer_id": "drawer_drift", "wing": "wing_pb"}), "wing_pa", "elsewhere"),
+        // A room-only move; another room-only move wins the race.
+        (
+            "drawer_roomonly",
+            json!({"drawer_id": "drawer_roomonly", "wing": "wing_pa", "room": "archive"}),
+            "wing_pa",
+            "shelf",
+        ),
+        // The drawer leaves its wing.
+        ("drawer_gone", json!({"drawer_id": "drawer_gone", "wing": "wing_pb"}), "wing_local", "notes"),
+    ] {
+        *hook.lock().unwrap() = Some(side_move(drawer, side_wing, side_room));
+        let refused = move_drawer(&h, arguments).await;
+        assert!(hook.lock().unwrap().is_none(), "{drawer}: the hook ran inside the tool call");
+        assert_eq!(refused["success"], false, "{drawer}: {refused}");
+        assert_eq!(refused["reason"], "not_found", "{drawer}: {refused}");
+        assert_eq!(
+            place(&get_drawer(&h, drawer).await),
+            (side_wing.to_owned(), side_room.to_owned()),
+            "{drawer}: left where the other writer put it"
+        );
+    }
+    let queued = queued_moves(&h).await;
+    assert_eq!(queued.len(), 3, "{queued:?}");
+    assert!(queued.iter().all(|(state, _)| state != "pending"), "nothing is deliverable: {queued:?}");
+
+    // Undisturbed, the local move and the queued replication name one room.
+    let moved = move_drawer(&h, json!({"drawer_id": "drawer_calm", "wing": "wing_pb"})).await;
     assert_eq!(moved["moved"], true, "{moved}");
-    assert!(hook.lock().unwrap().is_none(), "the hook ran inside the tool call");
-    let local = get_drawer(&h, "drawer_pin").await;
-    assert_eq!((local["drawer"]["wing"].as_str(), local["drawer"]["room"].as_str()), (Some("wing_pb"), Some("notes")), "{local}");
+    assert_eq!(place(&get_drawer(&h, "drawer_calm").await), ("wing_pb".to_owned(), "notes".to_owned()));
     let queued = queued_moves(&h).await;
-    assert_eq!(queued.len(), 1, "{queued:?}");
-    assert_eq!(queued[0].0, "pending", "{queued:?}");
-    assert_eq!(queued[0].1["request"]["room"], "notes", "both palaces get the same room: {queued:?}");
-
-    // Another writer moves the drawer out of its wing after the tool read it: refused, the
-    // drawer stays where that writer put it, and the staged replication is cancelled.
-    *hook.lock().unwrap() = Some(side_move("drawer_gone", "wing_local", "notes"));
-    let refused = move_drawer(&h, json!({"drawer_id": "drawer_gone", "wing": "wing_pb"})).await;
-    assert_eq!(refused["success"], false, "{refused}");
-    assert_eq!(refused["reason"], "not_found", "{refused}");
-    let local = get_drawer(&h, "drawer_gone").await;
-    assert_eq!(local["drawer"]["wing"], "wing_local", "{local}");
-    let queued = queued_moves(&h).await;
-    assert_eq!(queued.len(), 2, "{queued:?}");
-    assert_ne!(queued[1].0, "pending", "the second move's replication is not deliverable: {queued:?}");
+    assert_eq!(queued.len(), 4, "{queued:?}");
+    assert_eq!(queued[3].0, "pending", "{queued:?}");
+    assert_eq!(queued[3].1["request"]["room"], "notes", "{queued:?}");
 }
 
 #[tokio::test]

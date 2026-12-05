@@ -2888,6 +2888,9 @@ where
         // nothing and answers NotFound, so this token never moves a drawer out of, or learns
         // the room of, a wing it cannot write.
         expected_wing: Some(current.wing.clone()),
+        // Not the room: authorization is per wing, and on the hub its own move lock orders
+        // concurrent room changes, so a later move simply moves the drawer again.
+        expected_room: None,
     };
     let outcome = state.storage.move_drawer(&request).await?;
     let committed = matches!(outcome, MoveDrawerOutcome::Moved { .. } | MoveDrawerOutcome::Unchanged { .. });
@@ -12087,6 +12090,7 @@ mod tests {
                 moved_by: "tidier".to_owned(),
                 by: None,
                 expected_wing: None,
+                expected_room: None,
             })
             .await
             .unwrap();
@@ -16718,6 +16722,7 @@ mod tests {
                 moved_by: "test".to_owned(),
                 by: None,
                 expected_wing: None,
+                expected_room: None,
             })
             .await
             .unwrap();

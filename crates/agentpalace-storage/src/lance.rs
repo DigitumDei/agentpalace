@@ -20,7 +20,7 @@ use time::{Date, OffsetDateTime};
 
 use crate::error::{Result, StorageError};
 use crate::types::{DrawerFilter, DrawerMatch, DrawerStore, DuplicateStrategy, SearchRequest};
-use agentpalace_core::{DrawerId, DrawerRecord, EmbeddingProfile, WingId};
+use agentpalace_core::{DrawerId, DrawerRecord, EmbeddingProfile, RoomId, WingId};
 
 /// Statistics about vector-index coverage for the embedding column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,16 +605,20 @@ impl LanceDrawerStore {
 
 impl LanceDrawerStore {
     /// Like [`DrawerStore::replace_drawer`], but only when the stored row is still in
-    /// `expected_wing`. The wing is checked by the merge itself, in the same commit as the
-    /// write, so a row moved to another wing in the meantime is left alone. Returns
-    /// `Ok(false)`, leaving every row unchanged, when the row is missing or in another wing
-    /// (LanceDB may still record an empty table version).
-    pub async fn replace_drawer_in_wing(
+    /// `expected_wing` (and in `expected_room`, when given). The place is checked by the merge
+    /// itself, in the same commit as the write, so a row moved elsewhere in the meantime is
+    /// left alone. Returns `Ok(false)`, leaving every row unchanged, when the row is missing
+    /// or elsewhere (LanceDB may still record an empty table version).
+    pub async fn replace_drawer_in_place(
         &self,
         drawer: &DrawerRecord,
         expected_wing: &WingId,
+        expected_room: Option<&RoomId>,
     ) -> Result<bool> {
-        let condition = format!("target.wing = '{}'", escape_sql(expected_wing.as_str()));
+        let mut condition = format!("target.wing = '{}'", escape_sql(expected_wing.as_str()));
+        if let Some(room) = expected_room {
+            condition.push_str(&format!(" AND target.room = '{}'", escape_sql(room.as_str())));
+        }
         self.merge_replace(drawer, Some(condition)).await
     }
 

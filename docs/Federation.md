@@ -533,9 +533,12 @@ when the drawer's current wing and the destination wing are stored in the same p
   remote copy in the new wing. The result carries `replication`. A move that answers
   `moved: false` locally queues nothing. The local move uses the same room as the queued
   operation (the room read at the start, when `room` is omitted) and requires the drawer
-  to still be in the wing that was read. If another writer changes the room in between,
-  both palaces still get the same room. If the drawer left its wing in between, the move is
-  `not_found` and the queued operation is cancelled.
+  to still be in the wing and room that were read: the place the queued operation was
+  planned from. If another writer (for example a second MCP process on the same palace)
+  changed the drawer's wing or room in between, nothing moves, the answer is `not_found`,
+  and the queued operation is cancelled, so the two palaces cannot end up in different
+  places. The server's route checks only the wing (see above): the hub serializes its own
+  moves, and a later room change there simply moves the drawer again.
 - **Delivery.** `success: true` completes the operation, including `moved: false`. A
   `not_found` answer is retried while the outbox still holds an undelivered write that
   creates that drawer on that remote (the corrections' target-missing rule); otherwise the

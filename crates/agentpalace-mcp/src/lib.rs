@@ -4674,14 +4674,17 @@ where
             _ => None,
         };
 
-        // A staged replication pins the destination room and was planned from the wing read
-        // above, so the local move uses the same room and requires the drawer to still be in
-        // that wing: another writer changing either in between cannot leave the two palaces
-        // disagreeing. A drawer that left its wing is `not_found`, and the staged operation is
-        // cancelled below. Without replication, storage resolves an omitted room itself.
-        let (room, expected_wing) = match &staged {
-            Some(_) => (destination_room.clone(), Some(source_wing.clone())),
-            None => (room, None),
+        // A staged replication was planned from the place read above and pins the destination
+        // room, so the local move uses the same room and requires the drawer to still be in the
+        // wing and room that were read. If another writer (another process sharing this palace)
+        // changed either in between, the move is `not_found` and the staged operation is
+        // cancelled below, so the two palaces cannot end up disagreeing. Without replication,
+        // storage resolves an omitted room itself and checks nothing.
+        let (room, expected_wing, expected_room) = match &staged {
+            Some(_) => {
+                (destination_room.clone(), Some(source_wing.clone()), source_room.clone())
+            }
+            None => (room, None, None),
         };
         let request = DrawerMove {
             drawer_id: drawer_id.clone(),
@@ -4690,6 +4693,7 @@ where
             moved_by,
             by: None,
             expected_wing,
+            expected_room,
         };
         let commit_started = std::time::Instant::now();
         // On an error the move's outcome is unknown, so a staged intent is left staged: startup
