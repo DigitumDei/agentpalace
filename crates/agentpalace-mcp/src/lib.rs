@@ -13939,6 +13939,22 @@ mod tests {
         };
         fragment_for_maintenance(&storage, "first").await;
         let probe = maintenance_probe(&storage);
+        // Also count lease claims. The idle clock starts at `signal_activity`, which runs
+        // before each write, so on a loaded machine where one write outlasts `idle_secs`
+        // a pass can start mid-batch and finish without the fragments written after it.
+        // Passes are serialised by the lease, so the Nth release ends the Nth claim.
+        probe
+            .execute_batch(
+                "CREATE TABLE maintenance_claims (claimed INTEGER NOT NULL);
+                 INSERT INTO maintenance_claims VALUES (0);
+                 CREATE TRIGGER maintenance_probe_claim AFTER UPDATE ON maintenance_leases
+                 WHEN OLD.holder = '' AND NEW.holder != ''
+                 BEGIN UPDATE maintenance_claims SET claimed = claimed + 1; END;",
+            )
+            .unwrap();
+        let claimed_maintenance = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT claimed FROM maintenance_claims", [], |row| row.get(0)).unwrap()
+        };
         let server = harness.server.clone();
         let (client, stream) = tokio::io::duplex(8192);
         let (read, write) = tokio::io::split(stream);
@@ -13952,10 +13968,16 @@ mod tests {
             if round == 1 {
                 fragment_for_maintenance(&storage, "second").await;
             }
-            let baseline = completed_maintenance(&probe);
-            // Continuing read-only MCP traffic must not starve maintenance.
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                while completed_maintenance(&probe) == baseline {
+            // Wait for a pass that claimed the lease after every write above had committed:
+            // only that pass is guaranteed to see all the fragments. Consume the activity
+            // flag first, as the scheduler's window check would, so that pass cannot abort
+            // on a signal from a write that has already finished.
+            storage.take_activity_signal();
+            let claimed_before = claimed_maintenance(&probe);
+            // Continuing read-only MCP traffic must not starve maintenance. The timeout is a
+            // hang guard: a pass already running must finish before the awaited one starts.
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while completed_maintenance(&probe) <= claimed_before {
                     write
                         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
                         .await

@@ -436,10 +436,12 @@ async fn version_skew_is_hard_error() {
 
 #[tokio::test]
 async fn unreachable_remote_is_degradable() {
-    // Bind a listener to get a free port, then drop it so nothing is listening.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // Hold the port for the whole test with a bound socket that never listens, so connections
+    // are refused. Binding a listener and dropping it frees the port, and a server spawned by a
+    // concurrently running test can be given the same port and answer.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
 
     let client = client_for(addr, Some(TEST_TOKEN));
 
@@ -448,8 +450,9 @@ async fn unreachable_remote_is_degradable() {
         Err(ref err @ RemoteError::Unreachable { .. }) => {
             assert!(err.is_degradable(), "Unreachable must be degradable");
         }
-        other => panic!("expected Unreachable for dropped listener, got: {other:?}"),
+        other => panic!("expected Unreachable for refused connection, got: {other:?}"),
     }
+    drop(socket);
 }
 
 // ─── Test 9: ingest_batch_round_trip ─────────────────────────────────────────
