@@ -1112,7 +1112,7 @@ curl -s -X POST http://127.0.0.1:8765/v1/drawers/search \
 To exercise federated **reads** (combined search, wake-up fan-out), point an MCP
 client at `agentpalace serve --stdio` launched with `AGENTPALACE_CONFIG_DIR=/tmp/client` in its
 environment (an MCP client typically sets this in its server-launch config, since
-`agentpalace serve --stdio` itself takes no CLI arguments) — the fan-out lives in the MCP
+`agentpalace serve --stdio` has no config-directory flag) — the fan-out lives in the MCP
 server, not the CLI.
 
 The hub checks each batch against its `server.checkouts.wing_demo` directory

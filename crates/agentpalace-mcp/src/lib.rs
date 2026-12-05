@@ -4,8 +4,11 @@ mod auth;
 mod federation;
 mod maintenance;
 mod metrics;
+mod profiles;
 mod replication;
 mod wake_up_budget;
+
+pub use profiles::{McpProfile, UnknownMcpProfile};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -527,8 +530,17 @@ impl ToolName {
         }
     }
 
+    /// Look a tool up by name. Walks the whole list without an early exit, so a hit and a miss
+    /// cost the same number of comparisons (see `profiles::resolve_offered_tool`).
     fn from_name(name: &str) -> Option<Self> {
-        Self::all().into_iter().find(|tool| tool.as_str() == name)
+        let mut found = None;
+        for tool in Self::all() {
+            let matches = tool.as_str() == name;
+            if matches && found.is_none() {
+                found = Some(tool);
+            }
+        }
+        found
     }
 
     fn definition(self) -> ToolDefinition {
@@ -1320,8 +1332,18 @@ fn coordination_definition(
     }
 }
 
+/// Every tool, in `tools/list` order: the `full` profile's surface.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    ToolName::all().into_iter().map(ToolName::definition).collect()
+    tool_definitions_for_profile(McpProfile::Full)
+}
+
+/// The tools `profile` offers, in the same order as [`tool_definitions`].
+pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<ToolDefinition> {
+    ToolName::all()
+        .into_iter()
+        .filter(|tool| profile.offers(*tool))
+        .map(ToolName::definition)
+        .collect()
 }
 
 pub async fn serve_transport<P, R, W>(
@@ -1414,6 +1436,7 @@ pub struct McpServer<P> {
     auth: Arc<auth::RemoteAuth>,
     lease_queue_limit: Arc<Semaphore>,
     queue_limit: Arc<Semaphore>,
+    profile: McpProfile,
 }
 
 impl<P> Clone for McpServer<P> {
@@ -1425,7 +1448,23 @@ impl<P> Clone for McpServer<P> {
             auth: self.auth.clone(),
             lease_queue_limit: self.lease_queue_limit.clone(),
             queue_limit: self.queue_limit.clone(),
+            profile: self.profile,
         }
+    }
+}
+
+impl<P> McpServer<P> {
+    /// Restrict this server to the tools `profile` offers. Servers start with
+    /// [`McpProfile::Full`], which is every tool.
+    #[must_use]
+    pub fn with_profile(mut self, profile: McpProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// The profile this server answers `tools/list` and `tools/call` with.
+    pub fn profile(&self) -> McpProfile {
+        self.profile
     }
 }
 
@@ -1550,6 +1589,7 @@ where
             auth,
             lease_queue_limit: Arc::new(Semaphore::new(queue_limit)),
             queue_limit: Arc::new(Semaphore::new(queue_limit)),
+            profile: McpProfile::Full,
         })
     }
 
@@ -1586,7 +1626,7 @@ where
                 "jsonrpc":"2.0",
                 "id":request.id,
                 "result":{
-                    "tools":tool_definitions().into_iter().map(|tool| {
+                    "tools":tool_definitions_for_profile(self.profile).into_iter().map(|tool| {
                         json!({
                             "name": tool.name,
                             "description": tool.description,
@@ -1612,7 +1652,9 @@ where
     }
 
     async fn dispatch_tool(&self, call: ToolCallRequest) -> Value {
-        let Some(tool) = ToolName::from_name(&call.name) else {
+        // A tool outside this server's profile takes the same branch, with the same response,
+        // as a name that is not a tool, before any queue permit, lock, storage or route work.
+        let Some(tool) = profiles::resolve_offered_tool(self.profile, &call.name) else {
             return jsonrpc_error(
                 call.id,
                 ErrorCode::MethodNotFound,
@@ -8673,6 +8715,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
+    mod mcp_profiles;
     mod wake_up_budget;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -16599,6 +16642,7 @@ mod tests {
             lease_queue_limit: Arc::new(Semaphore::new(8)),
             runtime: Arc::new(Mutex::new(runtime)),
             queue_limit: Arc::new(Semaphore::new(8)),
+            profile: McpProfile::Full,
         };
         seed_drawers(&server).await;
         TestHarness { _tempdir: tempdir, server }
@@ -18690,6 +18734,7 @@ mod tests {
             auth: Arc::new(auth::RemoteAuth::new(BTreeMap::new())),
             lease_queue_limit: Arc::new(Semaphore::new(queue_limit)),
             queue_limit: Arc::new(Semaphore::new(queue_limit)),
+            profile: McpProfile::Full,
         };
         seed_drawers(&server).await;
         seed_knowledge_graph(&server).await;
