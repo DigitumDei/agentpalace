@@ -486,6 +486,35 @@ async fn a_both_move_pins_the_room_and_wing_it_read_for_the_local_move() {
     assert_eq!(queued.len(), 4, "{queued:?}");
     assert_eq!(queued[3].0, "pending", "{queued:?}");
     assert_eq!(queued[3].1["request"]["room"], "notes", "{queued:?}");
+
+    // A drawer the palace did not hold when the tool read it, added by another writer during
+    // the call: `not_found`, never an unreplicated local move.
+    let mut late = authored("drawer_late", "wing_pa", "notes", "Pinned note: added mid-call.");
+    {
+        let mut runtime = h.server.runtime.lock().await;
+        let request = EmbeddingRequest::new(vec![late.content.clone()]).unwrap();
+        late.embedding = runtime.search.provider_mut().embed(&request).unwrap().vectors()[0].clone();
+    }
+    let adder = storage.clone();
+    *hook.lock().unwrap() = Some(Box::pin(async move {
+        adder
+            .commit_ingest(IngestCommitRequest {
+                ingest_kind: "mcp_write".to_owned(),
+                source_key: format!("mcp:{}", late.id),
+                source_file: String::new(),
+                content_hash: late.content_hash.clone(),
+                drawers: vec![late.clone()],
+                duplicate_strategy: DuplicateStrategy::Error,
+            })
+            .await
+            .unwrap();
+    }));
+    let refused =
+        move_drawer(&h, json!({"drawer_id": "drawer_late", "from_wing": "wing_pa", "wing": "wing_pb"})).await;
+    assert!(hook.lock().unwrap().is_none(), "the hook ran inside the tool call");
+    assert_eq!(refused["reason"], "not_found", "{refused}");
+    assert_eq!(place(&get_drawer(&h, "drawer_late").await), ("wing_pa".to_owned(), "notes".to_owned()));
+    assert_eq!(queued_moves(&h).await.len(), 4, "nothing was staged for it");
 }
 
 #[tokio::test]

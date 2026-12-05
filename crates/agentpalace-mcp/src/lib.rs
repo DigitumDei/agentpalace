@@ -4642,11 +4642,18 @@ where
             }
         };
 
+        // From here the move is made in the local palace. A drawer it did not hold when it was
+        // read above is `not_found` now, without asking storage again: another process sharing
+        // this palace could have added the drawer since, and moving it here with nothing
+        // staged would leave a `write: both` remote copy where its queued add puts it.
+        if current.is_none() {
+            return move_outcome_json(&drawer_id, MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
+        }
+
         // `write: both`: stage the replication before the local move (activated after it,
         // cancelled if nothing moved). The payload names the destination room explicitly, so
         // the remote copy ends where the local one does, and it is ordered with the drawer's
-        // other mutations (its add included) by the drawer ID. A drawer the local palace does
-        // not hold stages nothing: storage answers `not_found`.
+        // other mutations (its add included) by the drawer ID.
         let staged = match (&replicate_to, &destination_room, &current) {
             (Some(remote), Some(destination_room), Some(_)) => Some(
                 self.stage_replication(
