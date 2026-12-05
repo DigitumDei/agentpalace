@@ -496,6 +496,38 @@ CREATE INDEX IF NOT EXISTS idx_replication_outbox_claim
         )?)
     }
 
+    /// Whether the outbox still holds an undelivered `drawer_correction` operation bound for
+    /// `destination_remote` that bears on drawer `drawer_id` there: a correction naming it as a
+    /// target (`request.targets`) or as its pinned replacement, or a withdrawal
+    /// (`request.action = "withdraw"`) of correction `correction_id`. With `correction_id`
+    /// `None` (the remote did not name the correction), any undelivered withdrawal counts.
+    ///
+    /// This is the "in correction" retry rule of replicated moves (issue #88): a move that
+    /// reached the remote while a queued withdrawal (or correction) touching its drawer was
+    /// still on its way is retried, and fails permanently otherwise.
+    pub fn holds_undelivered_correction_of(
+        &self,
+        destination_remote: &str,
+        drawer_id: &str,
+        correction_id: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox o \
+             WHERE o.destination_remote=?1 \
+               AND o.state IN ('staged','pending','leased','retryable') \
+               AND o.mutation_kind='drawer_correction' \
+               AND (json_extract(o.payload_json,'$.request.replacement_drawer_id')=?2 \
+                 OR EXISTS(SELECT 1 FROM json_each(o.payload_json,'$.request.targets') t \
+                           WHERE t.value=?2) \
+                 OR (json_extract(o.payload_json,'$.request.action')='withdraw' \
+                     AND (?3 IS NULL \
+                          OR json_extract(o.payload_json,'$.request.correction_id')=?3))))",
+            params![destination_remote, drawer_id, correction_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Confirm that the local mutation behind a staged operation committed, moving it to
     /// [`OutboxState::Pending`] where it becomes deliverable.
     ///

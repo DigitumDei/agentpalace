@@ -2783,6 +2783,10 @@ where
 /// in a wing this token cannot write, and a diary drawer, are reported as `not_found`, exactly
 /// like a drawer this palace does not hold, so the answer says nothing about other wings.
 ///
+/// The wing check and the move are one decision: the move carries the authorized wing as
+/// `expected_wing`, so a drawer moved into another wing between the read and the write is
+/// left there and answered `not_found`.
+///
 /// No receipt is kept: a move to where the drawer already is answers `moved: false` and writes
 /// nothing, so a replay after a lost response is harmless. `operation_id` is validated only.
 async fn route_drawers_moves<P>(
@@ -2832,6 +2836,10 @@ where
             .as_ref()
             .map_or_else(|| auth.0.name().to_owned(), |agent| agent.agent_name.as_str().to_owned()),
         by: Some(agentpalace_search::correction_actor_json(&actor)),
+        // The wing authorized above. If another request moved the drawer since, storage moves
+        // nothing and answers NotFound, so this token never moves a drawer out of, or learns
+        // the room of, a wing it cannot write.
+        expected_wing: Some(current.wing.clone()),
     };
     let outcome = state.storage.move_drawer(&request).await?;
     let response = match outcome {
@@ -12026,6 +12034,7 @@ mod tests {
                 room: None,
                 moved_by: "tidier".to_owned(),
                 by: None,
+                expected_wing: None,
             })
             .await
             .unwrap();
@@ -16656,6 +16665,7 @@ mod tests {
                 room: None,
                 moved_by: "test".to_owned(),
                 by: None,
+                expected_wing: None,
             })
             .await
             .unwrap();

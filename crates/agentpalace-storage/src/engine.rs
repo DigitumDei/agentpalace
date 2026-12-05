@@ -39,6 +39,9 @@ pub struct StorageEngine {
     stale_after: Duration,
     activity_signal: Arc<AtomicBool>,
     last_activity_at: Arc<Mutex<Instant>>,
+    /// Serializes [`StorageEngine::move_drawer`] calls on this engine (and its clones), so a
+    /// move's read, checks and write are one decision against other moves.
+    pub(crate) move_lock: Arc<tokio::sync::Mutex<()>>,
     /// Test-only: two-way barrier after tier 1 completion.
     /// After tier 1 finishes, the maintenance code notifies the test via
     /// the sender, then waits on the receiver for the test's go-ahead
@@ -65,6 +68,7 @@ impl StorageEngine {
             stale_after: Duration::hours(1),
             activity_signal: Arc::new(AtomicBool::new(false)),
             last_activity_at: Arc::new(Mutex::new(Instant::now())),
+            move_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             test_tier_1_notify: Arc::new(Mutex::new(None)),
             #[cfg(test)]

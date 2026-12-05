@@ -15,6 +15,10 @@
 //! server also records who made it under `by` in both events. A crash between the LanceDB write
 //! and that transaction leaves a moved drawer with no events.
 //!
+//! Moves on one engine are serialized. A caller that authorized a move against the drawer's
+//! current wing passes that wing as `expected_wing`; the move then happens only if the drawer
+//! is still there, checked both before the write and by the write itself.
+//!
 //! Only authored drawers move. Diary entries (their summary rows are tied to the entry) and
 //! mined or source-backed drawers (the next mining run would recreate them in their old place)
 //! are refused, as is a drawer that is a target or the replacement of a pending or live
@@ -59,6 +63,11 @@ pub struct DrawerMove {
     /// (the `by` shape of a correction). Added to both events' details as `by`; `None` leaves
     /// the details as `wing`, `room` and `direction` only.
     pub by: Option<serde_json::Value>,
+    /// Precondition: move only if the drawer is still in this wing. A caller that authorized
+    /// the move against the drawer's wing (the federation server) passes that wing, so a drawer
+    /// moved elsewhere since is answered [`MoveRejection::NotFound`] and left where it is.
+    /// `None` (local moves) checks nothing.
+    pub expected_wing: Option<WingId>,
 }
 
 /// Why a drawer is not movable.
@@ -164,12 +173,21 @@ impl StorageEngine {
     /// then appended in one transaction; if that fails the move stands and the error is
     /// returned in [`MoveDrawerOutcome::Moved::event_error`].
     ///
+    /// Moves on one engine are serialized, so the read, the checks and the write are one
+    /// decision against other moves. With [`DrawerMove::expected_wing`] set, a drawer not in
+    /// that wing is [`MoveRejection::NotFound`], and the write itself is conditional on the
+    /// stored wing, so even a writer outside this engine cannot slip a move in between.
+    ///
     /// The correction check and the write are not one transaction: a correction begun between
     /// them is not seen.
     pub async fn move_drawer(&self, request: &DrawerMove) -> Result<MoveDrawerOutcome> {
+        let _serialized = self.move_lock.lock().await;
         let Some(current) = self.drawer_store().get_drawer(&request.drawer_id).await? else {
             return Ok(MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
         };
+        if request.expected_wing.as_ref().is_some_and(|expected| *expected != current.wing) {
+            return Ok(MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
+        }
         let wing = request.wing.clone();
         let room = request.room.clone().unwrap_or_else(|| current.room.clone());
         if let Some(reason) = not_movable_reason(&current) {
@@ -194,7 +212,11 @@ impl StorageEngine {
         moved.wing = wing.clone();
         moved.room = room.clone();
         self.signal_activity();
-        if !self.drawer_store().replace_drawer(&moved).await? {
+        let written = match &request.expected_wing {
+            Some(expected) => self.drawer_store().replace_drawer_in_wing(&moved, expected).await?,
+            None => self.drawer_store().replace_drawer(&moved).await?,
+        };
+        if !written {
             return Ok(MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
         }
 
@@ -358,6 +380,7 @@ mod tests {
             room: room_name.map(room),
             moved_by: "mover".to_owned(),
             by: None,
+            expected_wing: None,
         }
     }
 
@@ -499,6 +522,35 @@ mod tests {
         for (_, details) in &events {
             assert_eq!(details["by"], by, "{details}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_expected_wing_that_no_longer_holds_the_drawer_changes_nothing() {
+        let (_dir, engine) = open().await;
+        file(&engine, &drawer("drawer_p", "wing_gamma", "notes", "mcp")).await;
+        let before = stored(&engine, "drawer_p").await;
+        let version = engine.drawer_store().table_version().await.unwrap();
+
+        // The caller authorized against wing_alpha, but the drawer is now in wing_gamma.
+        let mut move_request = request("drawer_p", "wing_beta", Some("archive"));
+        move_request.expected_wing = Some(wing("wing_alpha"));
+        assert_eq!(rejection(engine.move_drawer(&move_request).await.unwrap()), MoveRejection::NotFound);
+        assert_eq!(stored(&engine, "drawer_p").await, before);
+        assert_eq!(engine.drawer_store().table_version().await.unwrap(), version);
+        assert!(move_events(&engine).is_empty());
+
+        // The conditional write alone refuses too, for a writer that skipped the read.
+        let mut moved = before.clone();
+        moved.wing = wing("wing_beta");
+        // (LanceDB may still commit an empty version here; the row is what matters.)
+        assert!(!engine.drawer_store().replace_drawer_in_wing(&moved, &wing("wing_alpha")).await.unwrap());
+        assert_eq!(stored(&engine, "drawer_p").await, before);
+
+        // The right expected wing moves it.
+        move_request.expected_wing = Some(wing("wing_gamma"));
+        let outcome = engine.move_drawer(&move_request).await.unwrap();
+        assert!(matches!(outcome, MoveDrawerOutcome::Moved { .. }), "{outcome:?}");
+        assert_eq!(stored(&engine, "drawer_p").await.wing, wing("wing_beta"));
     }
 
     #[tokio::test]

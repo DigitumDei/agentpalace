@@ -473,6 +473,12 @@ not move.
   `GET /v1/drawers/{id}` would show that correction to the token: a committed correction
   in a wing the token may write, whose targets and replacement all exist and are not diary
   drawers. A pending correction is not named.
+- **The wing check and the move are one decision.** The route passes the wing it authorized
+  to storage as the move's expected source wing. Moves on one palace are serialized, and the
+  write itself only updates a row still in that wing. A drawer that another request moved
+  into a different wing in the meantime is left where it is and answered `not_found`, so a
+  token never moves a drawer out of a wing it cannot write, and the answer never names that
+  wing or its room.
 - **Attribution.** Both `drawer_moved` events get `actor` `moved_by` (the token name when
   `moved_by` is absent), and their `details` carry `by`: the authenticated owner, the token
   name as the credential, and `moved_by` as the caller-asserted agent when it differs from
@@ -501,6 +507,10 @@ when the drawer's current wing and the destination wing are stored in the same p
   (`reason: "drawer_in_another_wing"`), and nothing is sent anywhere. A drawer the local
   palace does not hold, without `from_wing`, is `not_found` with a `hint` naming
   `from_wing`.
+- **Source labels route too.** When the local palace holds the drawer, its stored source
+  label is applied to both wings' routing, as the add applied it. A drawer kept local by a
+  `diary:` label in a wing routed to a remote is therefore moved locally, and nothing is
+  sent to the remote.
 - **`write: both` wings.** A remote known to lack `drawer_moves_v1` is refused before
   anything is stored; an unreachable one does not block the local move. The outbox
   operation (`mutation_kind` `drawer_move`) carries the drawer ID, the destination wing,
@@ -513,8 +523,13 @@ when the drawer's current wing and the destination wing are stored in the same p
   `not_found` answer is retried while the outbox still holds an undelivered write that
   creates that drawer on that remote (the corrections' target-missing rule); otherwise the
   operation fails permanently and is listed under `replication.recent_terminal_failures`
-  in `agentpalace_status`. Any other refusal (for example `drawer_in_correction`, because
-  the remote copy was corrected directly) is also permanent. The local move is never rolled
+  in `agentpalace_status`. A `drawer_in_correction` answer is retried while the outbox
+  still holds an undelivered correction or withdrawal for that remote that bears on the
+  drawer: a correction naming it as a target or replacement, or the withdrawal of the
+  correction the answer names (any undelivered withdrawal when the answer names none). This
+  covers a withdrawal queued under its correction's first target that has not been
+  delivered yet. Otherwise, for example when the remote copy was corrected directly, it is
+  permanent. Any other refusal is also permanent. The local move is never rolled
   back. A staged move left by a crash is activated at startup if the local drawer is in
   the staged destination, and cancelled otherwise.
 - **Known limit.** Between the local move and its delivery, a combined read sees the

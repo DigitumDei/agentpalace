@@ -603,6 +603,44 @@ impl LanceDrawerStore {
     }
 }
 
+impl LanceDrawerStore {
+    /// Like [`DrawerStore::replace_drawer`], but only when the stored row is still in
+    /// `expected_wing`. The wing is checked by the merge itself, in the same commit as the
+    /// write, so a row moved to another wing in the meantime is left alone. Returns
+    /// `Ok(false)`, leaving every row unchanged, when the row is missing or in another wing
+    /// (LanceDB may still record an empty table version).
+    pub async fn replace_drawer_in_wing(
+        &self,
+        drawer: &DrawerRecord,
+        expected_wing: &WingId,
+    ) -> Result<bool> {
+        let condition = format!("target.wing = '{}'", escape_sql(expected_wing.as_str()));
+        self.merge_replace(drawer, Some(condition)).await
+    }
+
+    /// One update-only merge keyed on `id`, optionally limited to rows matching `condition`.
+    async fn merge_replace(&self, drawer: &DrawerRecord, condition: Option<String>) -> Result<bool> {
+        let expected_dimensions = self.profile.metadata().dimensions;
+        if drawer.embedding.len() != expected_dimensions {
+            return Err(StorageError::InvalidEmbeddingDimensions {
+                drawer_id: drawer.id.as_str().to_owned(),
+                expected: expected_dimensions,
+                actual: drawer.embedding.len(),
+            });
+        }
+        let table = self.table().await?;
+        // An update-only merge commits as one table version: unlike Overwrite's
+        // delete-then-add, a failure cannot leave the row missing, and a
+        // missing id inserts nothing.
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_matched_update_all(condition);
+        let result = merge
+            .execute(drawers_to_reader(self.schema(), std::slice::from_ref(drawer))?)
+            .await?;
+        Ok(result.num_updated_rows > 0)
+    }
+}
+
 #[cfg(test)]
 impl LanceDrawerStore {
     /// Current table version, for tests that assert a write is one commit.
@@ -701,24 +739,7 @@ impl DrawerStore for LanceDrawerStore {
     }
 
     async fn replace_drawer(&self, drawer: &DrawerRecord) -> Result<bool> {
-        let expected_dimensions = self.profile.metadata().dimensions;
-        if drawer.embedding.len() != expected_dimensions {
-            return Err(StorageError::InvalidEmbeddingDimensions {
-                drawer_id: drawer.id.as_str().to_owned(),
-                expected: expected_dimensions,
-                actual: drawer.embedding.len(),
-            });
-        }
-        let table = self.table().await?;
-        // An update-only merge commits as one table version: unlike Overwrite's
-        // delete-then-add, a failure cannot leave the row missing, and a
-        // missing id inserts nothing.
-        let mut merge = table.merge_insert(&["id"]);
-        merge.when_matched_update_all(None);
-        let result = merge
-            .execute(drawers_to_reader(self.schema(), std::slice::from_ref(drawer))?)
-            .await?;
-        Ok(result.num_updated_rows > 0)
+        self.merge_replace(drawer, None).await
     }
 
     async fn get_drawer(&self, id: &DrawerId) -> Result<Option<DrawerRecord>> {

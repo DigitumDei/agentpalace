@@ -216,6 +216,14 @@ is in exactly one wing at every moment. A row that vanished between the read and
 reported `not_found` and nothing is inserted. A drawer already in the requested wing and room is
 not written at all.
 
+Moves on one storage engine are serialized, so each move's read, checks and write form one
+decision against other moves. A caller that authorized the move against the drawer's current
+wing (the federation server's `POST /v1/drawers/moves`) passes that wing as `expected_wing`. A
+drawer no longer in that wing is then reported `not_found` and left where it is, and the write
+itself is a conditional merge (`target.wing = <expected wing>`), so a writer outside this
+engine cannot slip a move in between either. A refused conditional merge changes no row,
+although LanceDB may still record an empty table version. Local moves pass no expected wing.
+
 **What a move changes.** Only the `wing` and `room` columns. The drawer keeps its ID, content,
 content hash, embedding, `filed_at`, `added_by`, `source_file`, stored provenance and every other
 column; nothing is re-embedded and no provenance history entry is added (the change events below

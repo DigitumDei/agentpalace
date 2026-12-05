@@ -6013,6 +6013,48 @@ async fn a_mistaken_from_wing_never_sends_a_local_drawer_to_a_remote() {
     assert_eq!(local_place(&server, &id).await, ("wing_mnear".to_owned(), "facts".to_owned()));
 }
 
+/// A drawer whose `diary:` source label kept it local although its wing is routed to a
+/// remote is routed by that label on both sides of a move, as the add routed it: it moves
+/// locally, and nothing is sent to the remote that never held it.
+#[tokio::test]
+async fn a_drawer_kept_local_by_its_diary_label_moves_locally_between_remote_wings() {
+    let (addr, all, moves) = spawn_counting_stub(&["drawers", "idempotent_mutations", "drawer_moves_v1"]).await;
+    let local_dir = TempDir::new().unwrap();
+    let rules = BTreeMap::from([
+        ("wing_mdla".to_owned(), combined_wing_rule_remote_write()),
+        ("wing_mdlb".to_owned(), combined_wing_rule_remote_write()),
+    ]);
+    let server = mcp_server_with_hub(&local_dir, &format!("http://{addr}"), rules, RouteMode::Local, None).await;
+    let seen = all.load(std::sync::atomic::Ordering::SeqCst);
+    let add = call_tool(
+        &server,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_mdla", "room": "facts", "content": "the standup notes go in the team channel",
+               "source_file": "diary:standup", "added_by": "e2e", "allow_near_duplicate": true}),
+    )
+    .await;
+    assert_eq!(add["success"], true, "{add}");
+    let id = add["drawer_id"].as_str().unwrap().to_owned();
+    assert_eq!(local_place(&server, &id).await, ("wing_mdla".to_owned(), "facts".to_owned()));
+    assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "the add stayed local");
+
+    let moved = call_tool(
+        &server,
+        3,
+        "agentpalace_move_drawer",
+        json!({"drawer_id": id, "wing": "wing_mdlb", "room": "archive", "moved_by": "tidier"}),
+    )
+    .await;
+    assert_eq!(moved["success"], true, "{moved}");
+    assert_eq!(moved["moved"], true, "{moved}");
+    assert!(moved.get("applied_to").is_none_or(|value| value != "remote:hub"), "{moved}");
+    assert!(moved.get("replication").is_none(), "{moved}");
+    assert_eq!(local_place(&server, &id).await, ("wing_mdlb".to_owned(), "archive".to_owned()));
+    assert_eq!(moves.load(std::sync::atomic::Ordering::SeqCst), 0, "no move reached the remote");
+    assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "no request reached the remote");
+}
+
 /// Two `write: both` wings of one remote: the local move commits, then the outbox moves the
 /// remote copy, and both palaces agree on wing and room.
 #[tokio::test]
