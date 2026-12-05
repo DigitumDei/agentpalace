@@ -78,6 +78,12 @@ Use `agentpalace serve` for HTTP MCP at `/mcp` and federation REST on the same p
 Use `agentpalace serve --stdio` for local MCP clients. Regular commands such as `mine`
 and `search` use the same executable. See [HTTP MCP setup](docs/Federation.md#http-mcp-endpoint).
 
+Both forms take `--mcp-profile <memory|coordination|full>`. The default, `full`, offers all
+75 tools. `memory` offers the 34 memory tools and `coordination` the 44 coordination tools;
+three tools (`agentpalace_status` and the two remote sign-in tools) are in both.
+`agentpalace setup --mcp-profile <name>` registers `serve --stdio --mcp-profile <name>`.
+See [MCP capability profiles](docs/Release-Scope.md#mcp-capability-profiles).
+
 ## Crates
 
 | Crate | Purpose |
