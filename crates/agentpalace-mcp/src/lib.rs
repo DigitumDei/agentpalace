@@ -4674,13 +4674,22 @@ where
             _ => None,
         };
 
+        // A staged replication pins the destination room and was planned from the wing read
+        // above, so the local move uses the same room and requires the drawer to still be in
+        // that wing: another writer changing either in between cannot leave the two palaces
+        // disagreeing. A drawer that left its wing is `not_found`, and the staged operation is
+        // cancelled below. Without replication, storage resolves an omitted room itself.
+        let (room, expected_wing) = match &staged {
+            Some(_) => (destination_room.clone(), Some(source_wing.clone())),
+            None => (room, None),
+        };
         let request = DrawerMove {
             drawer_id: drawer_id.clone(),
             wing,
             room,
             moved_by,
             by: None,
-            expected_wing: None,
+            expected_wing,
         };
         let commit_started = std::time::Instant::now();
         // On an error the move's outcome is unknown, so a staged intent is left staged: startup
@@ -16780,7 +16789,16 @@ mod tests {
         /// [`RemoteError::UnknownOutcome`] so the MCP tool surface's structured unknown-outcome
         /// result can be asserted end to end.
         mutation_unknown_outcome: bool,
+        /// Run (once) by the next `has_capability` call, which then answers `None` (unknown).
+        /// Lets a test change the local palace at a known point inside a `write: both` tool
+        /// call: after the tool read the drawer and before it writes.
+        capability_hook: CapabilityHook,
     }
+
+    /// See `LibMockRemote::capability_hook`.
+    type CapabilityHook = std::sync::Arc<
+        std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+    >;
 
     /// Canned outcomes for `LibMockRemote::coordination_events`/`coordination_inbox`.
     #[derive(Clone, Copy, Default)]
@@ -16808,6 +16826,7 @@ mod tests {
                 coordination_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 coordination_fanout_outcome: LibMockFanoutOutcome::default(),
                 mutation_unknown_outcome: false,
+                capability_hook: CapabilityHook::default(),
             }
         }
     }
@@ -16830,6 +16849,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl agentpalace_remote::RemoteApi for LibMockRemote {
+        async fn has_capability(&self, _capability: &str) -> agentpalace_remote::Result<Option<bool>> {
+            let hook = self.capability_hook.lock().expect("capability hook lock").take();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+            Ok(None)
+        }
         async fn info(&self) -> agentpalace_remote::Result<agentpalace_federation::InfoResponse> {
             Err(agentpalace_remote::RemoteError::Unreachable {
                 remote: "mock".to_owned(),

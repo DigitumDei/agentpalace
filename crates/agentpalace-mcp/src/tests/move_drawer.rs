@@ -378,6 +378,88 @@ async fn remote_routed_sources_and_destinations_are_refused() {
     assert_eq!(moved["moved"], true, "{moved}");
 }
 
+/// The `drawer_move` outbox rows: `(state, payload)`.
+async fn queued_moves(harness: &TestHarness) -> Vec<(String, Value)> {
+    let path = harness.server.runtime.lock().await.storage.layout().sqlite_path.clone();
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT state, payload_json FROM replication_outbox WHERE mutation_kind='drawer_move' ORDER BY sequence")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .unwrap()
+        .map(|row| {
+            let (state, payload) = row.unwrap();
+            (state, serde_json::from_str(&payload).unwrap())
+        })
+        .collect()
+}
+
+/// A `write: both` move with `room` omitted pins the room it read, and the wing, for the local
+/// move as well as the queued replication. Another writer changing the room between the read
+/// and the write cannot leave the palaces with different rooms. A drawer that left its wing in
+/// between is refused and nothing is queued.
+#[tokio::test]
+async fn a_both_move_pins_the_room_and_wing_it_read_for_the_local_move() {
+    let hook = CapabilityHook::default();
+    let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
+    remotes.insert(
+        "hub".to_owned(),
+        Arc::new(LibMockRemote { capability_hook: hook.clone(), ..LibMockRemote::default() }),
+    );
+    let mut router = make_lib_router(remotes);
+    let both = ResolvedRouteRule {
+        mode: RouteMode::Combined,
+        remote: Some("hub".to_owned()),
+        write: WriteTarget::Both,
+    };
+    router.rules.wings.insert("wing_pa".to_owned(), both.clone());
+    router.rules.wings.insert("wing_pb".to_owned(), both);
+    let h = test_harness_with_mock_router(router).await;
+    commit(&h, &authored("drawer_pin", "wing_pa", "notes", "Pinned note: the room is read once.")).await;
+    commit(&h, &authored("drawer_gone", "wing_pa", "notes", "Pinned note: the wing is read once.")).await;
+    let storage = h.server.runtime.lock().await.storage.clone();
+    let side_move = |drawer: &str, wing: &str, room: &str| {
+        let storage = storage.clone();
+        let request = DrawerMove {
+            drawer_id: DrawerId::new(drawer).unwrap(),
+            wing: WingId::new(wing).unwrap(),
+            room: Some(RoomId::new(room).unwrap()),
+            moved_by: "another-writer".to_owned(),
+            by: None,
+            expected_wing: None,
+        };
+        Box::pin(async move {
+            let outcome = storage.move_drawer(&request).await.unwrap();
+            assert!(matches!(outcome, MoveDrawerOutcome::Moved { .. }), "{outcome:?}");
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    };
+
+    // Another writer moves the drawer to room `elsewhere` after the tool read it.
+    *hook.lock().unwrap() = Some(side_move("drawer_pin", "wing_pa", "elsewhere"));
+    let moved = move_drawer(&h, json!({"drawer_id": "drawer_pin", "wing": "wing_pb"})).await;
+    assert_eq!(moved["moved"], true, "{moved}");
+    assert!(hook.lock().unwrap().is_none(), "the hook ran inside the tool call");
+    let local = get_drawer(&h, "drawer_pin").await;
+    assert_eq!((local["drawer"]["wing"].as_str(), local["drawer"]["room"].as_str()), (Some("wing_pb"), Some("notes")), "{local}");
+    let queued = queued_moves(&h).await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(queued[0].0, "pending", "{queued:?}");
+    assert_eq!(queued[0].1["request"]["room"], "notes", "both palaces get the same room: {queued:?}");
+
+    // Another writer moves the drawer out of its wing after the tool read it: refused, the
+    // drawer stays where that writer put it, and the staged replication is cancelled.
+    *hook.lock().unwrap() = Some(side_move("drawer_gone", "wing_local", "notes"));
+    let refused = move_drawer(&h, json!({"drawer_id": "drawer_gone", "wing": "wing_pb"})).await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(refused["reason"], "not_found", "{refused}");
+    let local = get_drawer(&h, "drawer_gone").await;
+    assert_eq!(local["drawer"]["wing"], "wing_local", "{local}");
+    let queued = queued_moves(&h).await;
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_ne!(queued[1].0, "pending", "the second move's replication is not deliverable: {queued:?}");
+}
+
 #[tokio::test]
 async fn a_moved_drawer_survives_reconcile_and_still_blocks_copies_in_its_old_wing() {
     let h = test_harness().await;

@@ -528,6 +528,24 @@ CREATE INDEX IF NOT EXISTS idx_replication_outbox_claim
         )?)
     }
 
+    /// Whether the outbox still holds an undelivered `drawer_move` operation bound for
+    /// `destination_remote` that moves drawer `drawer_id` (its `entity_id`).
+    ///
+    /// This is the "target in another wing" retry rule of replicated corrections (issue #88): a
+    /// correction that reached the remote before the move bringing one of its targets into its
+    /// wing is retried while that move is still on its way, and fails permanently otherwise.
+    pub fn holds_undelivered_move_of(&self, destination_remote: &str, drawer_id: &str) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox \
+             WHERE destination_remote=?1 \
+               AND state IN ('staged','pending','leased','retryable') \
+               AND mutation_kind='drawer_move' AND entity_id=?2)",
+            params![destination_remote, drawer_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Confirm that the local mutation behind a staged operation committed, moving it to
     /// [`OutboxState::Pending`] where it becomes deliverable.
     ///

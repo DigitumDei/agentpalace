@@ -436,7 +436,11 @@ ordering key orders it only after writes to its first target. When the remote an
 that creates a missing target: the add of that drawer, or a correction whose pinned
 replacement it is. Otherwise the operation fails permanently and is listed under
 `replication.recent_terminal_failures` in `agentpalace_status`; the local correction
-stands. Any other refusal (for example `head_mismatch`) is also permanent.
+stands. Likewise, when the remote answers `target_in_another_wing` (a target was moved into
+the correction's wing locally, and that move has not reached the remote yet, because it is
+ordered under the moved drawer's ID), the worker retries while the outbox still holds an
+undelivered `drawer_move` for that remote of one of the correction's targets, and otherwise
+fails permanently. Any other refusal (for example `head_mismatch`) is also permanent.
 
 Combined search unions both sides: when several palaces return the same drawer, its
 `replaces` lists are merged (an entry per drawer and correction, each tagged with its
@@ -483,9 +487,18 @@ not move.
   `moved_by` is absent), and their `details` carry `by`: the authenticated owner, the token
   name as the credential, and `moved_by` as the caller-asserted agent when it differs from
   the token name, in the shape of a correction's `by`.
-- **Idempotency.** No receipt is kept. A replay after a lost response finds the drawer
-  already in place and answers `moved: false`, so nothing would be lost by not recording
-  the first answer. `operation_id` is validated like any other operation ID and not stored.
+- **Idempotency.** With an `operation_id`, the move is recorded in the server's mutation
+  receipts (operation kind `drawer_move`, owner-scoped like the add route's; no new table).
+  Once that operation has moved the drawer, or found it already in place, the same request
+  replays the original answer and changes nothing, even if another client has moved the
+  drawer since. So a retry after a lost response never moves it back. A replay is answered
+  only to a token that may still write the wing it names as `from_wing`, otherwise
+  `not_found`. The same operation ID with a different request (drawer, destination wing,
+  room, or recorded actor) is HTTP 409 `operation_id_conflict`, as on `POST /v1/drawers`. A
+  refusal completes no receipt, so a retry is evaluated again; the outbox relies on this
+  when it retries `not_found`. Without an `operation_id`, nothing is recorded, and a repeat
+  of a completed move answers `moved: false`. A crash between the move and its receipt
+  leaves the receipt pending, and the retry is evaluated again.
 
 The client (`RemoteApi::move_drawer`) refuses a remote that does not advertise
 `drawer_moves_v1` with `CapabilityMissing` before sending anything.
@@ -518,7 +531,11 @@ when the drawer's current wing and the destination wing are stored in the same p
   operation's ID as `operation_id`. Its ordering key is the drawer ID, so it is delivered
   after the drawer's own queued add, which names the old wing; the move then puts the
   remote copy in the new wing. The result carries `replication`. A move that answers
-  `moved: false` locally queues nothing.
+  `moved: false` locally queues nothing. The local move uses the same room as the queued
+  operation (the room read at the start, when `room` is omitted) and requires the drawer
+  to still be in the wing that was read. If another writer changes the room in between,
+  both palaces still get the same room. If the drawer left its wing in between, the move is
+  `not_found` and the queued operation is cancelled.
 - **Delivery.** `success: true` completes the operation, including `moved: false`. A
   `not_found` answer is retried while the outbox still holds an undelivered write that
   creates that drawer on that remote (the corrections' target-missing rule); otherwise the

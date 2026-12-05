@@ -69,6 +69,9 @@ enum DeliveryFailure {
     /// The remote refused a replicated move because its drawer is held by a correction there
     /// (`drawer_in_correction`), naming that correction when it may.
     InCorrection { drawer_id: String, correction_id: Option<String> },
+    /// The remote refused a replicated correction because its targets are not all in one wing
+    /// there (`target_in_another_wing`). Carries the correction's own targets.
+    TargetInAnotherWing { target_ids: Vec<String> },
     /// The remote refused a replicated correction or move for any other reason: permanent,
     /// and the local correction or move stays as it is.
     Refused(String),
@@ -161,6 +164,9 @@ async fn deliver_claimed(
         }
         Err(DeliveryFailure::InCorrection { drawer_id, correction_id }) => {
             in_correction_disposition(outbox, &operation, &drawer_id, correction_id.as_deref())
+        }
+        Err(DeliveryFailure::TargetInAnotherWing { target_ids }) => {
+            target_in_another_wing_disposition(outbox, &operation, &target_ids)
         }
     };
     let elapsed_ms = started_at.elapsed().as_millis() as u64;
@@ -326,6 +332,41 @@ fn in_correction_disposition(
     }
 }
 
+/// The "target in another wing" rule of a replicated correction (issue #88): the remote refused
+/// the correction because its targets are not all in one wing there. Retry while this outbox
+/// still holds an undelivered move of one of the targets for the same remote (see
+/// [`OutboxStore::holds_undelivered_move_of`]), since delivering it may bring the target into
+/// the correction's wing; otherwise fail permanently. The local correction stands either way.
+fn target_in_another_wing_disposition(
+    outbox: &OutboxStore,
+    operation: &OutboxOperation,
+    target_ids: &[String],
+) -> Disposition {
+    let remote = &operation.destination_remote;
+    for target in target_ids {
+        match outbox.holds_undelivered_move_of(remote, target) {
+            Ok(true) => {
+                return Disposition::Retry(bounded_message(format!(
+                    "target `{target}` is in another wing on remote `{remote}`; a queued move of \
+                     it has not been delivered"
+                )));
+            }
+            Ok(false) => {}
+            // The rule cannot be evaluated; keep the correction rather than drop it.
+            Err(error) => {
+                return Disposition::Retry(bounded_message(format!(
+                    "could not check the outbox for a move of `{target}`: {error}"
+                )));
+            }
+        }
+    }
+    Disposition::Fail(bounded_message(format!(
+        "remote `{remote}` refused the replicated correction (reason `target_in_another_wing`): \
+         its targets [{}] are not all in one wing there, and nothing queued here moves them",
+        target_ids.join(", ")
+    )))
+}
+
 #[cfg(test)]
 async fn deliver(
     remote: &dyn RemoteApi,
@@ -341,6 +382,10 @@ async fn deliver(
         DeliveryFailure::InCorrection { drawer_id, .. } => RemoteError::InvalidResponse {
             remote: operation.destination_remote.clone(),
             message: format!("drawer in correction: {drawer_id}"),
+        },
+        DeliveryFailure::TargetInAnotherWing { target_ids } => RemoteError::InvalidResponse {
+            remote: operation.destination_remote.clone(),
+            message: format!("target in another wing: {}", target_ids.join(", ")),
         },
         DeliveryFailure::Refused(message) => RemoteError::InvalidResponse {
             remote: operation.destination_remote.clone(),
@@ -403,6 +448,7 @@ async fn deliver_outcome(
             .replacement_drawer_id
             .as_ref()
             .and_then(|_| replica_origin_for(&info, local_palace_id));
+        let targets = request.targets.clone();
         let answer = remote.correct_drawer(request).await?;
         if answer["success"] == true {
             return Ok(());
@@ -414,6 +460,9 @@ async fn deliver_outcome(
                 .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default();
             return Err(DeliveryFailure::TargetsMissing { target_ids });
+        }
+        if reason == "target_in_another_wing" {
+            return Err(DeliveryFailure::TargetInAnotherWing { target_ids: targets });
         }
         let message = answer["message"].as_str().unwrap_or_default();
         Err(DeliveryFailure::Refused(format!(
@@ -1313,6 +1362,114 @@ mod tests {
         deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
         assert_eq!(state_of(&outbox, &moved), OutboxState::Replicated);
         assert_eq!(remote.get_drawer(replacement).await.unwrap()["wing"], "wing_moved");
+        handle.abort();
+    }
+
+    /// File a drawer on the hub in `wing` and return its ID.
+    #[allow(clippy::unwrap_used)]
+    async fn hub_drawer_in(remote: &dyn RemoteApi, wing: &str, content: &str) -> String {
+        let mut request = add_request(content, None);
+        request.wing = wing.into();
+        let response = remote.add_drawer(request).await.unwrap();
+        assert!(response.success);
+        response.drawer_id.unwrap()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_correction_claimed_before_the_move_of_its_target_waits_and_lands_after_it() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let first = hub_drawer(&remote, "the cafeteria opens at eight").await;
+        let moved_in = hub_drawer_in(&remote, "wing_elsewhere", "the cafeteria closes at three").await;
+        let record_id = "corr_000000000000000000000000000000f1";
+        let replacement = "drawer_wing_corr_facts_000000000000000000000000000000f1";
+        let path = directory.path().join("outbox.sqlite3");
+        let outbox = OutboxStore::new(&path);
+        outbox.ensure_schema().unwrap();
+        let metrics = PhaseMeter::default();
+
+        // Locally the second drawer was moved into the first one's wing (queued under its own
+        // ID), then both were corrected together (queued under the first target).
+        let moved = queue(
+            &outbox,
+            "drawer-move:f1",
+            "drawer_move",
+            &moved_in,
+            &moved_in,
+            drawer_move(&moved_in, "wing_corr", "facts"),
+        );
+        let corr = queue(
+            &outbox,
+            "drawer_correction:f1",
+            "drawer_correction",
+            record_id,
+            &first,
+            correction(record_id, &[&first, &moved_in], "the cafeteria opens at nine", replacement),
+        );
+
+        // The move's first attempt hits a transient error, so the correction is delivered first.
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, moved.operation_id);
+        let later = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        assert!(matches!(
+            outbox.schedule_retry(&claimed.operation_id, WORKER_ID, claimed.revision, "transient", later).unwrap(),
+            RevisionedWrite::Applied(_)
+        ));
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, corr.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
+        let waiting = outbox.get_operation(&corr.operation_id).unwrap().unwrap();
+        assert_eq!(waiting.state, OutboxState::Retryable, "{waiting:?}");
+        assert!(waiting.last_error.as_deref().unwrap_or_default().contains(&moved_in), "{waiting:?}");
+        assert!(remote.get_drawer(replacement).await.is_err(), "nothing was stored on the hub");
+
+        // The move lands, then the retried correction does.
+        make_retries_due(&path);
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, moved.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
+        assert_eq!(state_of(&outbox, &moved), OutboxState::Replicated);
+        make_retries_due(&path);
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        assert_eq!(claimed.operation_id, corr.operation_id);
+        deliver_claimed(&outbox, &remote, claimed, &metrics, LOCAL_PALACE).await;
+        assert_eq!(state_of(&outbox, &corr), OutboxState::Replicated);
+        assert_eq!(remote.get_drawer(&moved_in).await.unwrap()["head_correction_id"], record_id);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_correction_of_targets_in_two_wings_with_no_queued_move_is_a_dead_letter() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let first = hub_drawer(&remote, "the shuttle leaves at five").await;
+        let other = hub_drawer_in(&remote, "wing_elsewhere", "the shuttle returns at seven").await;
+        let record_id = "corr_000000000000000000000000000000f2";
+        let path = directory.path().join("outbox.sqlite3");
+        let outbox = OutboxStore::new(&path);
+        outbox.ensure_schema().unwrap();
+        let corr = queue(
+            &outbox,
+            "drawer_correction:f2",
+            "drawer_correction",
+            record_id,
+            &first,
+            correction(
+                record_id,
+                &[&first, &other],
+                "the shuttle leaves at six",
+                "drawer_wing_corr_facts_000000000000000000000000000000f2",
+            ),
+        );
+        let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+        deliver_claimed(&outbox, &remote, claimed, &PhaseMeter::default(), LOCAL_PALACE).await;
+        let failed = outbox.get_operation(&corr.operation_id).unwrap().unwrap();
+        assert_eq!(failed.state, OutboxState::Failed, "{failed:?}");
+        assert!(failed.last_error.as_deref().unwrap_or_default().contains("target_in_another_wing"), "{failed:?}");
         handle.abort();
     }
 

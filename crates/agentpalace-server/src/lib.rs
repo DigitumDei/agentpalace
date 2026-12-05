@@ -78,7 +78,7 @@ use agentpalace_storage::{
     KnowledgeGraphStore, MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunSummary,
     MaintenanceSettings, MaintenanceSkipReason, Message as CoordinationMessage, NewArtifact,
     NewMessage, NewReceipt, NewTask, NewTaskResult, RECEIPT_KIND_DRAWER_ADD,
-    RECEIPT_KIND_DRAWER_DELETE, RECEIPT_KIND_KG_ADD, RECEIPT_KIND_KG_INVALIDATE, ReceiptOutcome,
+    RECEIPT_KIND_DRAWER_DELETE, RECEIPT_KIND_DRAWER_MOVE, RECEIPT_KIND_KG_ADD, RECEIPT_KIND_KG_INVALIDATE, ReceiptOutcome,
     ReceiptState, RevisionedWrite, StorageEngine, Task as CoordinationTask,
     TaskResult as CoordinationTaskResult, TaskState, UNSCOPED_WING,
 };
@@ -2787,8 +2787,13 @@ where
 /// `expected_wing`, so a drawer moved into another wing between the read and the write is
 /// left there and answered `not_found`.
 ///
-/// No receipt is kept: a move to where the drawer already is answers `moved: false` and writes
-/// nothing, so a replay after a lost response is harmless. `operation_id` is validated only.
+/// With an `operation_id`, a durable receipt (`drawer_move`, in the existing receipt store)
+/// makes a retry safe: once that operation has moved the drawer (or found it already in place),
+/// the same request replays the original answer and changes nothing, even if the drawer was
+/// moved elsewhere since; the same operation ID with a different request is `409`, as on the
+/// add route. A refusal completes no receipt, so a retry is evaluated again (the outbox retries
+/// `not_found` while the drawer's add is on its way). Without an `operation_id` nothing is
+/// recorded.
 async fn route_drawers_moves<P>(
     State(state): State<Arc<ServerState<P>>>,
     auth: axum::extract::Extension<AuthIdentity>,
@@ -2800,7 +2805,7 @@ where
     let drawer_id = DrawerId::new(&body.drawer_id)?;
     let wing = WingId::new(&body.wing)?;
     let room = body.room.as_deref().map(RoomId::new).transpose()?;
-    validated_operation(body.operation_id.clone(), &auth.0)?;
+    let operation = validated_operation(body.operation_id.clone(), &auth.0)?;
 
     // The destination first: it is the caller's own input, so refusing it reveals nothing.
     if is_diary_wing_or_room(wing.as_str(), room.as_ref().map_or("", RoomId::as_str)) {
@@ -2818,6 +2823,54 @@ where
             "message": "no such drawer in this palace; nothing was stored",
         })
     };
+    let actor = server_correction_actor(&auth.0, body.moved_by.as_deref());
+    // The change events' `actor`: the asserted agent when one is given, else the token.
+    let moved_by = actor
+        .agent
+        .as_ref()
+        .map_or_else(|| auth.0.name().to_owned(), |agent| agent.agent_name.as_str().to_owned());
+
+    // Idempotency gate. Without an `operation_id` the behaviour below is unchanged.
+    let receipts = state.storage.receipt_store();
+    if let Some((op, operation_key)) = operation.as_ref() {
+        let request_hash = mutation_request_hash(&[
+            ("drawer_id", json!(drawer_id.as_str())),
+            ("wing", json!(wing.as_str())),
+            ("room", json!(room.as_ref().map(RoomId::as_str))),
+            // The recorded actor, as the add route hashes its effective author, so two
+            // identities cannot share one receipt.
+            ("effective_moved_by", json!(&moved_by)),
+        ]);
+        let outcome = receipts.begin_receipt(&NewReceipt {
+            operation_key: operation_key.clone(),
+            operation_kind: RECEIPT_KIND_DRAWER_MOVE.to_owned(),
+            request_hash,
+            target_id: drawer_id.as_str().to_owned(),
+            provenance: Some(receipt_provenance(&auth.0, operation_key)?),
+        })?;
+        match outcome {
+            ReceiptOutcome::Conflict { .. } => {
+                return Err(ServerError::IdempotencyConflict(format!(
+                    "operation `{op}` was already used by a different move request"
+                )));
+            }
+            ReceiptOutcome::Replay(receipt) => {
+                // The stored answer is not an authorization proof: it names the wing the drawer
+                // came from, so it is replayed only to a token that may still write that wing
+                // (the destination was checked above and is part of the request hash).
+                let response = receipt.response.unwrap_or_else(|| json!({"success": true}));
+                let from_wing = response["from_wing"].as_str().unwrap_or_default();
+                let from_room = response["from_room"].as_str().unwrap_or_default();
+                if !may_correct_in(&auth.0, from_wing, from_room) {
+                    return Ok(Json(not_found()));
+                }
+                return Ok(Json(response));
+            }
+            // A pending receipt is a refused attempt, or one that crashed: evaluate it again.
+            ReceiptOutcome::Recover(_) | ReceiptOutcome::Fresh(_) => {}
+        }
+    }
+
     let Some(current) = state.storage.drawer_store().get_drawer(&drawer_id).await? else {
         return Ok(Json(not_found()));
     };
@@ -2825,16 +2878,11 @@ where
         return Ok(Json(not_found()));
     }
 
-    let actor = server_correction_actor(&auth.0, body.moved_by.as_deref());
     let request = DrawerMove {
         drawer_id: drawer_id.clone(),
         wing,
         room,
-        // The change events' `actor`: the asserted agent when one is given, else the token.
-        moved_by: actor
-            .agent
-            .as_ref()
-            .map_or_else(|| auth.0.name().to_owned(), |agent| agent.agent_name.as_str().to_owned()),
+        moved_by,
         by: Some(agentpalace_search::correction_actor_json(&actor)),
         // The wing authorized above. If another request moved the drawer since, storage moves
         // nothing and answers NotFound, so this token never moves a drawer out of, or learns
@@ -2842,6 +2890,7 @@ where
         expected_wing: Some(current.wing.clone()),
     };
     let outcome = state.storage.move_drawer(&request).await?;
+    let committed = matches!(outcome, MoveDrawerOutcome::Moved { .. } | MoveDrawerOutcome::Unchanged { .. });
     let response = match outcome {
         MoveDrawerOutcome::Moved { from_wing, from_room, wing, room, event_error } => {
             let mut result = json!({
@@ -2917,6 +2966,9 @@ where
             return Err(ServerError::DiaryNotFederated);
         }
     };
+    if committed && let Some((_, operation_key)) = operation.as_ref() {
+        receipts.complete_receipt(operation_key, &response)?;
+    }
     Ok(Json(response))
 }
 
@@ -17061,6 +17113,60 @@ mod tests {
         let events = moved_events(&harness);
         assert_eq!(events.len(), 4);
         assert_eq!(events[3].actor.as_deref(), Some("alice"));
+    }
+
+    /// A keyed move replays its committed answer: a retry after another client moved the drawer
+    /// elsewhere does not move it back. The same operation ID with another request is a 409. A
+    /// refused attempt completes no receipt, so its retry is evaluated again.
+    #[tokio::test]
+    async fn moves_route_replays_a_committed_operation_and_never_moves_the_drawer_back() {
+        let harness = make_harness().await;
+        let id = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "notes", "rust note moved once").await;
+        let request = json!({"drawer_id": id, "wing": "wing_beta", "room": "archive", "operation_id": "op-move-1"});
+        let (status, first) = post_move(&harness, ALICE_TOKEN, request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["moved"], true, "{first}");
+
+        // The answer was lost; meanwhile another client moved the drawer on.
+        let (_, other) = post_move(&harness, ALICE_TOKEN, json!({"drawer_id": id, "wing": "wing_beta", "room": "shelf"})).await;
+        assert_eq!(other["moved"], true, "{other}");
+        let before = all_rows(&harness).await;
+        let (status, retried) = post_move(&harness, ALICE_TOKEN, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(retried, first, "the original answer is replayed");
+        assert_eq!(place_of(&harness, &id).await, place("wing_beta", "shelf"), "not moved back");
+        assert_eq!(all_rows(&harness).await, before, "nothing was written");
+        assert_eq!(moved_events(&harness).len(), 4);
+
+        // The same operation ID with a different request.
+        let (status, conflict) = post_move(
+            &harness,
+            ALICE_TOKEN,
+            json!({"drawer_id": id, "wing": "wing_beta", "room": "attic", "operation_id": "op-move-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(place_of(&harness, &id).await, place("wing_beta", "shelf"));
+
+        // A refusal is not recorded: once the correction holding the drawer is withdrawn, the
+        // same keyed request moves it.
+        let held = add_for_correction(&harness, ALICE_TOKEN, "wing_alpha", "notes", "javascript fact held").await;
+        let (_, filed) =
+            post_correction(&harness, ALICE_TOKEN, json!({"kind": "retracted", "reason": "r", "targets": [held]})).await;
+        assert_eq!(filed["success"], true, "{filed}");
+        let keyed = json!({"drawer_id": held, "wing": "wing_beta", "operation_id": "op-move-2"});
+        let (_, refused) = post_move(&harness, ALICE_TOKEN, keyed.clone()).await;
+        assert_eq!(refused["reason"], "drawer_in_correction", "{refused}");
+        let (_, withdrawn) = post_correction(
+            &harness,
+            ALICE_TOKEN,
+            json!({"action": "withdraw", "reason": "r", "correction_id": filed["correction_id"]}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true, "{withdrawn}");
+        let (_, moved) = post_move(&harness, ALICE_TOKEN, keyed).await;
+        assert_eq!(moved["moved"], true, "{moved}");
+        assert_eq!(place_of(&harness, &held).await, place("wing_beta", "notes"));
     }
 
     #[tokio::test]
