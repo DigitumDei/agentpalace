@@ -350,9 +350,9 @@ pub struct DrawerMoveRequest {
     /// Client-declared agent name, recorded as the caller-asserted actor of the change events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_by: Option<String>,
-    /// Caller's operation identity (a replicated move sends its outbox operation ID). Validated
-    /// like any other `operation_id`; no receipt is kept, because a move to where the drawer
-    /// already is answers `moved: false` and writes nothing.
+    /// Caller's operation identity (a replicated move sends its outbox operation ID). With it,
+    /// the hub keeps a receipt, so a retry of a committed move replays its answer and never
+    /// moves the drawer back; the same ID with a different request is refused with 409.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
 }
