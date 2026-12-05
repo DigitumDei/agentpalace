@@ -197,6 +197,58 @@ fn compiled_binary_serves_stdio_with_stub_embeddings() {
     assert!(exit.success());
 }
 
+/// `serve --stdio --mcp-profile memory` lists only memory tools and answers a coordination
+/// tool exactly as an unknown name.
+#[test]
+fn compiled_binary_serves_stdio_with_mcp_profile() {
+    let tempdir = TempDir::new().unwrap();
+    let home_dir = tempdir.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentpalace"))
+        .args(["serve", "--stdio", "--mcp-profile", "memory"])
+        .env("AGENTPALACE_CONFIG_DIR", &home_dir)
+        .env("AGENTPALACE_PALACE_PATH", tempdir.path().join("palace"))
+        .env("AGENTPALACE_STUB_EMBEDDINGS", "1")
+        .env_remove("AGENTPALACE_LINEAGE_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agentpalace_task_create","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agentpalace_not_a_real_tool","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"agentpalace_status","arguments":{}}}"#,
+        ] {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let mut responses = Vec::new();
+    for line in StdBufReader::new(child.stdout.take().unwrap()).lines().take(4) {
+        responses.push(serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap());
+    }
+    let by_id = |id: i64| responses.iter().find(|response| response["id"] == id).unwrap();
+    let names = by_id(1)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(names, agentpalace_mcp::McpProfile::Memory.tool_names());
+    assert_eq!(
+        by_id(2)["error"],
+        serde_json::json!({"code":-32601,"message":"Unknown tool: agentpalace_task_create"})
+    );
+    assert_eq!(
+        by_id(3)["error"],
+        serde_json::json!({"code":-32601,"message":"Unknown tool: agentpalace_not_a_real_tool"})
+    );
+    assert_eq!(agentpalace_mcp::decode_tool_payload(by_id(4)).unwrap()["total_drawers"], 0);
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn compiled_binary_falls_back_for_missing_bound_lineage_and_explains_creation() {
     let tempdir = TempDir::new().unwrap();

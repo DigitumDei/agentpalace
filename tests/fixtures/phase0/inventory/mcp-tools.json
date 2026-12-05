@@ -237,7 +237,7 @@
     }
   },
   "mempalace_identity_packet": {
-    "description": "Compile the identity constitution, stable lineage, reviewed self-observations, and recent model/harness migrations into a portable identity packet. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
+    "description": "Compile the identity constitution, stable lineage, durable (promoted) self-observations, provisional self-observations, and recent model/harness migrations into a portable identity packet. Provisional observations are in their own section, each labelled tentative with its expires_at, newest first and at most provisional_limit of them; the section reports how many active ones were omitted and how many expired without review. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
     "input_schema": {
       "properties": {
         "agent_name": {
@@ -249,7 +249,11 @@
           "type": "string"
         },
         "include_candidates": {
-          "description": "Include unreviewed candidates in a separate section (default false)",
+          "description": "Include unreviewed candidates in a separate section (default false). Provisional observations are included either way",
+          "type": "boolean"
+        },
+        "include_expired": {
+          "description": "Also list expired provisional observations, labelled expired, so they can be promoted or retired (default false). They never shape the packet",
           "type": "boolean"
         },
         "migration_limit": {
@@ -262,6 +266,10 @@
         },
         "observation_limit": {
           "description": "Max promoted observations and, separately, candidates before runtime filtering (default 20, max 50)",
+          "type": "integer"
+        },
+        "provisional_limit": {
+          "description": "Max active provisional observations shown, newest first (default 10, max 50)",
           "type": "integer"
         }
       },
@@ -579,7 +587,7 @@
     }
   },
   "mempalace_self_observation_propose": {
-    "description": "Propose an evidence-backed candidate observation about a persistent agent lineage. Candidates do not shape the compiled identity packet until promoted through explicit review. Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
+    "description": "Propose an evidence-backed observation about a persistent agent lineage. By default the observation is provisional: it is active as tentative guidance in the next identity packet and wake-up compiled from this palace, without a separate promotion, until it is retired, promoted, or expires 14 days after it was proposed. It does not reach contexts that are already running; apply it yourself in the current session if it helps. Review it with mempalace_self_observation_review: retire to stop its influence, promote to make it durable. Pass provisional: false to file a plain candidate that stays out of the default packet until promoted (older clients that omit the argument now get a provisional observation). Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
     "input_schema": {
       "properties": {
         "author": {
@@ -587,7 +595,7 @@
           "type": "string"
         },
         "behavioral_consequence": {
-          "description": "How this should change future behavior if promoted",
+          "description": "How this should change future behavior while it is active",
           "type": "string"
         },
         "confidence": {
@@ -623,6 +631,10 @@
           "description": "Model associated with the observation (required with engine scope unless harness is provided)",
           "type": "string"
         },
+        "provisional": {
+          "description": "true (default): active as tentative guidance from the next packet until retired, promoted, or 14 days pass. false: a plain candidate, excluded from the default packet until promoted",
+          "type": "boolean"
+        },
         "scope": {
           "description": "Applicability scope (default lineage)",
           "enum": [
@@ -637,7 +649,7 @@
           "type": "string"
         },
         "supersedes_observation_id": {
-          "description": "Older observation to supersede if this candidate is promoted",
+          "description": "Promoted or provisional observation of the same lineage that this one replaces; it is marked superseded when this observation is promoted, and stays as it is until then",
           "type": "string"
         }
       },
@@ -653,11 +665,11 @@
     }
   },
   "mempalace_self_observation_review": {
-    "description": "Review a candidate self-observation and either promote it into the compiled identity packet or retire it. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another.",
+    "description": "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction; if that observation was already retired it is left as it is. The response's supersession member reports the outcome (superseded or already_retired). retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
     "input_schema": {
       "properties": {
         "decision": {
-          "description": "Review outcome",
+          "description": "promote: make it durable (no expiry). retire: stop its influence from the next packet",
           "enum": [
             "promote",
             "retire"
@@ -670,7 +682,7 @@
           "type": "integer"
         },
         "observation_id": {
-          "description": "Candidate observation to review",
+          "description": "Provisional (active or expired) or candidate observation to review",
           "type": "string"
         },
         "reason": {

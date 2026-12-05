@@ -10,8 +10,10 @@ The persistent self is assembled from five distinct layers:
    relationship. It is loaded on every wake-up.
 2. **Lineage** — a stable, provider-neutral identifier for the continuing collaborator. A lineage
    is not a model name or a harness session.
-3. **Reviewed self-observations** — evidence-backed working patterns that have been explicitly
-   promoted. Unreviewed candidates are kept separate.
+3. **Self-observations** — evidence-backed working patterns. A new observation is provisional:
+   it shapes the next identity packet as tentative guidance straight away and lapses after 14
+   days unless it is promoted to durable or retired first. Plain candidates, filed only on
+   request, are kept out of the packet until promoted.
 4. **Migration records** — explicit accounts of what carried over and what changed when the model
    or harness changed.
 5. **Experience** — drawers, diary entries, knowledge-graph facts, and change history. These remain
@@ -34,7 +36,9 @@ The packet contains:
 - `lineage_selection`, including the selected ID, its source, and
   `override_allowed: false`; when a bound ID is missing, it also reports the requested ID and
   creation guidance
-- promoted observations that apply to the current runtime
+- `promoted_observations`: durable observations that apply to the current runtime
+- `provisional_observations`: the tentative section described below
+- `candidates`: `null` unless `include_candidates: true`
 - recent migration records
 - runtime metadata and compilation time
 
@@ -42,13 +46,30 @@ Inside the wake-up response, the packet's constitution uses `identity_ref: "$.id
 to the existing top-level identity instead of repeating the complete text. A standalone
 `agentpalace_identity_packet` response includes the constitution text directly.
 
+Durable and provisional observations are in separate sections so a reader can always tell them
+apart. `provisional_observations` contains:
+
+| Field | Meaning |
+|---|---|
+| `label` | Always `tentative`. |
+| `guidance` | A reminder that these are experiments: apply them, notice whether they help, then retire or promote them. |
+| `observations` | Active provisional observations that apply to this lineage and runtime, newest proposal first, at most 10 by default. Each carries `label: "tentative"`, `effective_status: "provisional"`, and its `expires_at`. |
+| `active_count` | How many active provisional observations apply, shown or not. |
+| `omitted_count` | How many active ones were left out by the limit. When it is not zero, `omitted_note` says to call `agentpalace_identity_packet` with a larger `provisional_limit` (up to 50) to list them. |
+| `expired_without_review_count` | How many provisional observations reached `expires_at` without being promoted or retired. When it is not zero, `expired_note` says so and how to list them, so forgotten experiments are noticed. |
+| `expired_observations` | Present only when `agentpalace_identity_packet` is called with `include_expired: true`: the expired ones, each labelled `expired` with `effective_status: "expired"`. They are listed for review and never shape the packet. |
+
 Wake-up's response budget never trims the identity or the identity packet. If they alone exceed
 the budget, wake-up still returns them whole and sets `budget.over_budget: true`. See
 [Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
 
-Candidates are excluded by default. Set `include_candidates: true` only when reviewing or
+Provisional observations are in the default packet whether or not `include_candidates` is set.
+Plain candidates are excluded by default; set `include_candidates: true` only when reviewing or
 developing the self-model. If no default lineage exists, wake-up still succeeds and returns
 `configured: false` with guidance and any available lineages.
+
+Active observations are compiled into the packet each time it is built. They are never copied
+into `identity.txt`, which stays the constitution.
 
 `lineage_id` is deliberately absent from both model-facing packet tools. If a client sends it
 anyway, the call is rejected. The `agent_name`, `model`, and `harness` fields describe the current
@@ -133,17 +154,34 @@ continuing self.
 
 ## Developing the self-model
 
-Use `agentpalace_self_observation_propose` when a repeated pattern may describe the persistent self.
+Adjusting how the agent works should be quick, and so should undoing it. The workflow is:
+
+1. **Propose.** Call `agentpalace_self_observation_propose` when a pattern may describe the
+   persistent self, or when you want to try a change in behavior. The observation is
+   provisional and active at once.
+2. **Try it in the next session.** The next wake-up or identity packet compiled from this palace
+   includes it in `provisional_observations`, labelled tentative. A context that is already
+   running does not receive it, because a packet is compiled when it is requested; apply the
+   behavioral consequence yourself in the current session if it helps.
+3. **Retire or promote.** Use `agentpalace_self_observation_review` with the current revision.
+   `retire` removes it from the next compiled packet. `promote` makes it durable: it moves to
+   `promoted_observations` and loses its expiry. If neither happens, it expires after 14 days.
+
+Prefer this to editing `identity.txt` for a behavior you are still learning about: an
+observation is reversible, carries its evidence, and keeps its review history.
+
 Each proposal requires:
 
 - a concise, falsifiable statement;
-- a behavioral consequence explaining what should change if it is accepted;
+- a behavioral consequence explaining what should change while it is active;
 - confidence from 0 to 1;
 - one or more concrete evidence references;
 - an author and lineage;
-- optional counterevidence.
+- optional counterevidence;
+- optional `provisional` (default `true`; see below).
 
-The scope controls portability:
+The scope controls portability. The same lineage binding and scope filtering apply to
+provisional, durable, and candidate observations alike:
 
 | Scope | Meaning |
 |---|---|
@@ -151,21 +189,86 @@ The scope controls portability:
 | `shared` | A deliberately shared working pattern available to every lineage in this local palace. The owning lineage remains recorded for provenance. |
 | `engine` | Applies only when the packet's runtime matches the observation's recorded model and/or harness. At least one is required. |
 
-New observations start as `candidate`. A candidate does not influence the default identity packet.
-Use `agentpalace_self_observation_review` with the current revision to `promote` or `retire` it and
-record the reviewer and reason.
+New observations start as `provisional` unless the proposal sets `provisional: false`, which
+files a plain `candidate`: it does not influence the default identity packet, appears only with
+`include_candidates: true`, and waits for review exactly as candidates always have. The propose
+response says which it is: a provisional observation comes back with `active_from:
+"next_packet"`, its `expires_at`, and a message saying it is active from the next compiled
+packet and does not reach contexts already running.
 
-When a better observation replaces an older promoted one, propose it with
-`supersedes_observation_id`. Promoting the replacement atomically marks the old observation
-`superseded`, preserving the history without loading both accounts as current.
+`agentpalace_self_observation_review` takes `decision: "promote"` or `decision: "retire"`, the
+current `expected_revision`, a reviewer, and a reason. It accepts provisional observations
+(active or expired) and candidates:
+
+| From | `promote` | `retire` |
+|---|---|---|
+| `provisional` | `promoted`: durable, `expires_at` cleared | `retired`: out of the next packet |
+| `candidate` | `promoted` | `retired` |
+
+Promoted, superseded, and retired observations cannot be reviewed again. Every review appends to
+the review history with the reviewer, reason, and revision; evidence, counterevidence,
+confidence, and authorship are kept unchanged through every transition. A stale
+`expected_revision` is refused with `success: false` and the actual revision, and changes
+nothing. Of two concurrent reviews of one observation, one applies and the other is refused
+with the revision the first produced.
+
+When a better observation replaces an older one, propose it with `supersedes_observation_id`
+naming a promoted or provisional observation of the same lineage. Proposing the replacement
+supersedes nothing; while it is provisional, both appear in the packet, the replacement in the
+tentative section with `supersedes_observation_id` naming the one it would replace. Promoting
+the replacement atomically marks the old observation `superseded`, preserving the history
+without loading both accounts as current. Retiring the replacement leaves the old one as it
+was. If the old observation was a provisional one that has since been retired, promoting the
+replacement still succeeds and leaves the retired observation exactly as it is; the replacement
+keeps `supersedes_observation_id` as history. The review response's `supersession` member
+(`observation_id` and `outcome`: `superseded` or `already_retired`) says which happened. A
+replacement whose predecessor was already superseded by another promoted replacement cannot be
+promoted; retire it instead. This is also how a durable observation is replaced or withdrawn:
+propose its replacement, try it, and promote it.
 
 The lifecycle is:
 
 ```text
-candidate -> promoted -> superseded
-    |
-    +------> retired
+provisional --promote--> promoted --(replacement promoted)--> superseded
+    |   \
+    |    `--retire--> retired
+    `-- (14 days pass) --> expired: still stored as provisional, out of the packet,
+                           and still promotable or retirable
+
+candidate --promote--> promoted
+    `------retire----> retired
 ```
+
+A provisional observation that is itself named by a promoted replacement becomes `superseded`.
+
+### Expiry
+
+A provisional observation expires 14 days after it was proposed unless it was promoted or retired
+first. The instant is stored on the observation as `expires_at` when it is proposed, so the rule
+is visible in the data. Expiry is decided by comparing `expires_at` with the current time
+whenever a packet is compiled: there is no background job, and nothing is deleted or rewritten
+when an observation expires. An expired observation is left out of packets, is counted in
+`expired_without_review_count`, is listed with `effective_status: "expired"` (and
+`label: "expired"`) wherever it is listed, and can still be promoted or retired.
+
+Why 14 days: it spans two weekly joint reviews, so an experiment gets two chances to be looked at
+before it lapses. The bound means a forgotten experiment stops shaping behavior on its own rather
+than silently becoming permanent; only a deliberate promotion makes an observation durable.
+
+### Compatibility
+
+- **Existing candidates stay candidates.** Migration `0016_provisional_self_observations` adds
+  the `provisional` status and the `expires_at` column without changing any existing row's
+  status. Nothing historical is activated, by the migration or by the new code.
+- **`include_candidates` keeps its meaning.** It adds plain candidates in their own section.
+  Provisional observations are in the default packet whether or not it is set.
+- **Existing promoted observations keep their meaning.** They are durable and have no expiry.
+- **Older clients get provisional observations.** A client that calls
+  `agentpalace_self_observation_propose` without the new `provisional` argument now files an
+  active provisional observation instead of a candidate. That is the intended change; pass
+  `provisional: false` to keep the old behavior.
+- Clients that read the packet see a new `provisional_observations` section; the existing
+  sections are unchanged.
 
 ## Recording a model or harness change
 
@@ -179,7 +282,7 @@ A migration records:
 - concrete evidence.
 
 Migration records are context, not automatic identity edits. If a migration reveals a durable
-pattern, propose a self-observation and review it separately. If it reveals a constitutional
+pattern, propose a self-observation, try it, and review it separately. If it reveals a constitutional
 change, update `identity.txt` deliberately.
 
 ## Constitution discipline
