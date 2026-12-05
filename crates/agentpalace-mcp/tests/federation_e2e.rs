@@ -312,6 +312,19 @@ where
     }
 }
 
+/// Reserve a loopback address that refuses connections, for a "down" remote.
+///
+/// Hold the port for the whole test with a bound socket that never listens, so connections are
+/// refused. Binding a listener and dropping it frees the port, and a hub spawned by a
+/// concurrently running test can be given the same port: the "down" remote then accepts and
+/// acknowledges mutations (seen in CI). Keep the returned socket alive for the whole test.
+fn reserve_dead_port() -> (tokio::net::TcpSocket, SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("create dead-port socket");
+    socket.bind("127.0.0.1:0".parse().expect("loopback address")).expect("bind dead port");
+    let addr = socket.local_addr().expect("dead-port address");
+    (socket, addr)
+}
+
 fn hub_client(hub_url: &str) -> std::sync::Arc<dyn RemoteApi> {
     std::sync::Arc::new(
         RemoteClient::new(RemoteEndpoint {
@@ -323,18 +336,6 @@ fn hub_client(hub_url: &str) -> std::sync::Arc<dyn RemoteApi> {
         })
         .unwrap(),
     )
-}
-
-/// Poll the hub directly until it holds a drawer whose content text equals `content`
-/// in the given wing/room — proof the background worker delivered the queued mutation.
-async fn wait_for_hub_drawer(hub_url: &str, content: &str, wing: &str, room: &str) {
-    let client = std::sync::Arc::clone(&hub_client(hub_url));
-    poll_until(
-        &format!("drawer `{content}` to appear on the hub"),
-        Duration::from_secs(20),
-        move || hub_has_drawer(std::sync::Arc::clone(&client), content, wing, room),
-    )
-    .await;
 }
 
 /// Whether the hub currently holds a drawer whose content text equals `content` in wing/room.
@@ -951,16 +952,14 @@ async fn different_embedding_profiles_per_side() {
 
 // ─── Test 4: remote_down_degrades_reads ──────────────────────────────────────
 
-/// When the federation remote is unreachable (port listener dropped), Combined-mode
+/// When the federation remote is unreachable (connection refused), Combined-mode
 /// search still returns local results plus a "warnings" entry. `agentpalace_status`
 /// reports the remote with "reachable": false. `agentpalace_kg_query` returns local
 /// facts plus warnings.
 #[tokio::test]
 async fn remote_down_degrades_reads() {
     // Bind a port to get a free address, then drop so nothing listens.
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -1447,15 +1446,13 @@ async fn wake_up_includes_remote_changes_from_hub() {
 
 // ─── Test 8: wake_up_with_down_remote_marks_unreachable_and_succeeds ─────────
 
-/// Point the hub config at a dropped-listener address (down remote).
+/// Point the hub config at an address that refuses connections (down remote).
 /// `agentpalace_wake_up` must still succeed (identity present) and
 /// `remote_changes.hub` must have `unreachable == true` with a non-empty error.
 #[tokio::test]
 async fn wake_up_with_down_remote_marks_unreachable_and_succeeds() {
     // Bind a port to get a free address, then drop so nothing listens.
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -2040,12 +2037,22 @@ async fn add_drawer_both_replicates_successfully() {
     // ── Verify the background worker eventually delivers to the hub ──────────
     // Combined search deduplicates the local and replicated copies and prefers
     // local, so it cannot prove the remote write occurred — poll the hub directly.
-    wait_for_hub_drawer(
-        &hub_url,
-        "dual-write e2e test drawer successful replication",
-        "wing_both",
-        "both-room",
-    )
+    // On a loaded machine the hub can take longer than the 5 s remote timeout to
+    // answer, so an attempt ends as a retryable unknown outcome and backs off
+    // (1 s, 2 s, 4 s, ... plus jitter). Expire that backoff between polls so the
+    // test asserts that the replica arrives, not that it arrives within one
+    // attempt plus backoff. The deadline is a hang guard, not a latency bound.
+    let palace_path = local_dir.path().join("palace");
+    let client = hub_client(&hub_url);
+    poll_until("the replicated drawer to appear on the hub", Duration::from_secs(60), || {
+        expire_retry_backoff(&palace_path);
+        hub_has_drawer(
+            std::sync::Arc::clone(&client),
+            "dual-write e2e test drawer successful replication",
+            "wing_both",
+            "both-room",
+        )
+    })
     .await;
 
     // The delivered operation must NOT be recorded as a terminal failure.
@@ -2299,9 +2306,7 @@ async fn add_drawer_both_duplicate_replication() {
 /// treated as an idempotent retry.
 #[tokio::test]
 async fn add_drawer_both_near_duplicate_same_wing_room_rejected() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -2771,9 +2776,7 @@ async fn add_drawer_both_retry_reuses_local_drawer_and_replicates() {
 ///    `success:false` not-found and never a fresh synchronous remote delete.
 #[tokio::test]
 async fn delete_both_retry_after_local_delete_replays_same_operation() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -2894,9 +2897,7 @@ async fn delete_both_retry_after_local_delete_replays_same_operation() {
 /// here is already `pending`/retryable and is read back verbatim.
 #[tokio::test]
 async fn delete_both_retry_after_restart_replays_same_operation() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -3022,9 +3023,7 @@ async fn delete_both_retry_after_restart_replays_same_operation() {
 /// retryable backlog entry and NO terminal failure for that operation.
 #[tokio::test]
 async fn add_drawer_both_replication_fails_with_down_remote() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -3191,9 +3190,7 @@ async fn kg_add_both_replicates_successfully() {
 /// merely-unreachable remote.
 #[tokio::test]
 async fn kg_add_both_replication_fails_with_down_remote() {
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
 
     let local_dir = TempDir::new().unwrap();
@@ -3407,13 +3404,7 @@ async fn kg_invalidate_both_replicates_successfully() {
 /// reports `status: "queued"`; the worker keeps the intent retryable, never termially failed.
 #[tokio::test]
 async fn kg_invalidate_both_replication_fails_with_down_remote() {
-    // Hold the port for the whole test with a bound socket that never listens, so connections
-    // are refused. Binding a listener and dropping it frees the port, and a hub spawned by a
-    // concurrently running test can be given the same port: the "down" remote then accepts
-    // and acknowledges both mutations and no retryable entry ever appears (seen in CI).
-    let dead_socket = tokio::net::TcpSocket::new_v4().unwrap();
-    dead_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let dead_addr = dead_socket.local_addr().unwrap();
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let dead_url = format!("http://{dead_addr}");
     let local_dir = TempDir::new().unwrap();
 
@@ -4318,9 +4309,7 @@ async fn coordination_events_fanout_with_one_remote_down_still_returns_the_healt
     let hub_url = format!("http://{hub_addr}");
 
     // A dead address for the second remote — nothing is listening.
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead_listener.local_addr().unwrap();
-    drop(dead_listener);
+    let (_dead_socket, dead_addr) = reserve_dead_port();
     let down_url = format!("http://{dead_addr}");
 
     let hub_client = RemoteClient::new(RemoteEndpoint {
