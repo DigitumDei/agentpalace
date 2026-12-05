@@ -436,11 +436,23 @@ ordering key orders it only after writes to its first target. When the remote an
 that creates a missing target: the add of that drawer, or a correction whose pinned
 replacement it is. Otherwise the operation fails permanently and is listed under
 `replication.recent_terminal_failures` in `agentpalace_status`; the local correction
-stands. Likewise, when the remote answers `target_in_another_wing` (a target was moved into
-the correction's wing locally, and that move has not reached the remote yet, because it is
-ordered under the moved drawer's ID), the worker retries while the outbox still holds an
-undelivered `drawer_move` for that remote of one of the correction's targets, and otherwise
-fails permanently. Any other refusal (for example `head_mismatch`) is also permanent.
+stands. Any other refusal (for example `head_mismatch`) is also permanent.
+
+A correction can also be claimed before a move of one of its targets that was made before
+it locally, because the move is ordered under the moved drawer's ID. So before a correction
+(not a withdrawal, which names no drawer) is sent, the worker checks the outbox. If it
+still holds an undelivered `drawer_move` for that remote of one of the correction's
+targets, queued before the correction, the correction is not sent and is retried. Sent
+first, it would hold the drawer on the remote, and the move would then be refused there for
+good, even when the move only changes the room. If the outbox cannot be checked, the
+correction is retried too. A move queued after the correction is never waited for. As a
+backstop, a `target_in_another_wing` answer is retried while such an earlier move is
+undelivered; with the check before sending, this no longer happens.
+
+Every wait between moves and corrections points at an operation queued earlier (a lower
+outbox sequence): a correction waits only for earlier moves, and a move refused with
+`drawer_in_correction` waits only for earlier corrections and withdrawals (see the move
+delivery rules below). So no two operations can wait for each other.
 
 Combined search unions both sides: when several palaces return the same drawer, its
 `replaces` lists are merged (an entry per drawer and correction, each tagged with its
@@ -544,9 +556,10 @@ when the drawer's current wing and the destination wing are stored in the same p
   creates that drawer on that remote (the corrections' target-missing rule); otherwise the
   operation fails permanently and is listed under `replication.recent_terminal_failures`
   in `agentpalace_status`. A `drawer_in_correction` answer is retried while the outbox
-  still holds an undelivered correction or withdrawal for that remote that bears on the
-  drawer: a correction naming it as a target or replacement, or the withdrawal of the
-  correction the answer names (any undelivered withdrawal when the answer names none). This
+  still holds an undelivered correction or withdrawal for that remote, queued before the
+  move, that bears on the drawer: a correction naming it as a target or replacement, or the
+  withdrawal of the correction the answer names (any undelivered withdrawal when the answer
+  names none). This
   covers a withdrawal queued under its correction's first target that has not been
   delivered yet. Otherwise, for example when the remote copy was corrected directly, it is
   permanent. Any other refusal is also permanent. The local move is never rolled
