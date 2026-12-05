@@ -25,6 +25,7 @@ use agentpalace_ingest::{
     prepare_project_batch_with_config, project_branch_source_prefix,
     project_canonical_source_prefix, project_root_relative, wing_kind_source_prefix,
 };
+use agentpalace_mcp::McpProfile;
 use agentpalace_remote::{
     OAuthConfig, RemoteApi, RemoteClient, RemoteEndpoint, RemoteError, configured_token_store,
 };
@@ -357,6 +358,12 @@ enum Commands {
             help = "Skip the embedding-model warm-up and offline startup check (e.g. air-gapped operators who stage the model cache themselves)"
         )]
         no_model_warmup: bool,
+        #[arg(
+            long = "mcp-profile",
+            value_enum,
+            help = "MCP tool profile to register (default: full). memory or coordination adds `--mcp-profile <name>` after `serve --stdio`"
+        )]
+        mcp_profile: Option<CliMcpProfile>,
     },
     /// Deferred in Rust Phase 9. See the linked decision record.
     Split {
@@ -390,6 +397,13 @@ enum Commands {
             help = "Path to the bearer token JSON file (default: ~/.agentpalace/server_tokens.json)"
         )]
         token_file: Option<PathBuf>,
+        #[arg(
+            long = "mcp-profile",
+            value_enum,
+            default_value_t = CliMcpProfile::Full,
+            help = "MCP tools this server offers: memory, coordination, or full"
+        )]
+        mcp_profile: CliMcpProfile,
     },
 }
 
@@ -429,6 +443,25 @@ impl From<CliOAuthLoginMode> for OAuthLoginMode {
             CliOAuthLoginMode::Browser => Self::Browser,
             CliOAuthLoginMode::Device => Self::Device,
             CliOAuthLoginMode::Auto => Self::Auto,
+        }
+    }
+}
+
+/// `--mcp-profile` values; mirrors [`McpProfile`].
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[value(rename_all = "snake_case")]
+enum CliMcpProfile {
+    Memory,
+    Coordination,
+    Full,
+}
+
+impl From<CliMcpProfile> for McpProfile {
+    fn from(profile: CliMcpProfile) -> Self {
+        match profile {
+            CliMcpProfile::Memory => Self::Memory,
+            CliMcpProfile::Coordination => Self::Coordination,
+            CliMcpProfile::Full => Self::Full,
         }
     }
 }
@@ -687,8 +720,13 @@ where
                 Err(err) => CliOutput::failure(1, format!("Migration aborted: {err}\n")),
             })
         }
-        Commands::Setup { dry_run, mcp_path, tools, no_model_warmup } => {
-            let report = setup::run_setup(&setup::SetupOptions { mcp_path, dry_run, only: tools });
+        Commands::Setup { dry_run, mcp_path, tools, no_model_warmup, mcp_profile } => {
+            let report = setup::run_setup(&setup::SetupOptions {
+                mcp_path,
+                dry_run,
+                only: tools,
+                mcp_profile: mcp_profile.map_or(McpProfile::Full, McpProfile::from),
+            });
             let mut text = report.render();
             if dry_run || no_model_warmup {
                 let reason = if dry_run { "dry run" } else { "--no-model-warmup" };
@@ -710,15 +748,23 @@ where
         Commands::Split { .. } => Ok(deferred_command("split")),
         Commands::Compress { .. } => Ok(deferred_command("compress")),
         Commands::Maintain => execute_maintain(cli.palace.as_deref(), context),
-        Commands::Serve { bind, token_file, stdio } => {
+        Commands::Serve { bind, token_file, stdio, mcp_profile } => {
+            let mcp_profile = McpProfile::from(mcp_profile);
             if stdio {
                 let config =
                     load_runtime_config(cli.palace.as_deref(), context).map_err(config_error)?;
                 let runtime = build_runtime(&config).map_err(runtime_error)?;
-                runtime.block_on(transport::stdio(config)).map_err(provider_error)?;
+                runtime.block_on(transport::stdio(config, mcp_profile)).map_err(provider_error)?;
                 Ok(CliOutput::success(""))
             } else {
-                execute_serve(bind, token_file, cli.palace.as_deref(), context, provider_factory)
+                execute_serve(
+                    bind,
+                    token_file,
+                    mcp_profile,
+                    cli.palace.as_deref(),
+                    context,
+                    provider_factory,
+                )
             }
         }
     }
@@ -2338,9 +2384,12 @@ where
 
     let wing_id = wing.as_deref().map(WingId::normalized).transpose().map_err(id_error)?;
     let room_id = room.as_deref().map(RoomId::new).transpose().map_err(id_error)?;
+    // Corrected drawers print as their current account with a `replaces <id> (<kind>)` line
+    // (issue #156); the swap is the same step MCP search runs.
     let rendered = runtime
-        .block_on(search.search_text(
+        .block_on(search.search_text_corrected(
             engine.drawer_store(),
+            engine.operational_store(),
             &SearchQuery {
                 text: query.to_owned(),
                 wing: wing_id,
@@ -2556,6 +2605,7 @@ where
 fn execute_serve<F, P>(
     bind_override: Option<SocketAddr>,
     token_file_override: Option<PathBuf>,
+    mcp_profile: McpProfile,
     palace_override: Option<&Path>,
     context: &CliContext,
     provider_factory: F,
@@ -2602,11 +2652,11 @@ where
     // explicit truthy value so `=0`/`=false` disable stubs rather than enabling them.
     let serve_result = if env_flag("AGENTPALACE_STUB_EMBEDDINGS") {
         let provider = DeterministicStubProvider::new(config.embedding_profile);
-        runtime.block_on(run_serve(config, provider, tokens, bind))
+        runtime.block_on(run_serve(config, provider, tokens, bind, mcp_profile))
     } else {
         let provider = provider_factory(config.embedding_profile, default_embedding_cache_dir())
             .map_err(provider_error)?;
-        runtime.block_on(run_serve(config, provider, tokens, bind))
+        runtime.block_on(run_serve(config, provider, tokens, bind, mcp_profile))
     };
 
     match serve_result {
@@ -2620,6 +2670,7 @@ async fn run_serve<P>(
     provider: P,
     tokens: TokenRegistry,
     bind: SocketAddr,
+    mcp_profile: McpProfile,
 ) -> Result<(), agentpalace_server::ServerError>
 where
     P: EmbeddingProvider + Send + Sync + 'static,
@@ -2627,7 +2678,9 @@ where
     let mcp_config = config.clone();
     let provider = transport::SharedProvider::new(provider);
     let (router, state) = build_router(config, provider.clone(), tokens).await?;
-    let mcp = transport::http_router(mcp_config, provider, state.tokens.clone()).await.map_err(
+    let mcp = transport::http_router(mcp_config, provider, state.tokens.clone(), mcp_profile)
+        .await
+        .map_err(
         |err| agentpalace_server::ServerError::Io {
             path: PathBuf::from("MCP startup"),
             source: std::io::Error::other(err.to_string()),
@@ -3770,6 +3823,66 @@ mod tests {
     }
 
     #[test]
+    fn mcp_profile_flag_parses_on_serve_and_setup_and_rejects_unknown_names() {
+        let profile_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Some(Commands::Serve { mcp_profile, .. }) => McpProfile::from(mcp_profile),
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert_eq!(profile_of(&["agentpalace", "serve", "--stdio"]), McpProfile::Full);
+        assert_eq!(
+            profile_of(&["agentpalace", "serve", "--stdio", "--mcp-profile", "memory"]),
+            McpProfile::Memory
+        );
+        assert_eq!(
+            profile_of(&["agentpalace", "serve", "--mcp-profile", "coordination"]),
+            McpProfile::Coordination
+        );
+        assert_eq!(
+            profile_of(&["agentpalace", "serve", "--bind", "127.0.0.1:0", "--mcp-profile", "full"]),
+            McpProfile::Full
+        );
+
+        for args in [
+            &["serve", "--mcp-profile", "bogus"][..],
+            &["serve", "--stdio", "--mcp-profile", "bogus"][..],
+            &["setup", "--dry-run", "--mcp-profile", "bogus"][..],
+        ] {
+            let error = run_cli(args.iter().copied(), &CliContext::production(), stub_provider)
+                .expect_err("an unknown profile is a usage error");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue, "{args:?}");
+            assert_eq!(error.exit_code(), 2);
+        }
+
+        match Cli::try_parse_from(["agentpalace", "setup", "--dry-run", "--mcp-profile", "memory"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Setup { mcp_profile, .. }) => {
+                assert_eq!(mcp_profile.map(McpProfile::from), Some(McpProfile::Memory));
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        match Cli::try_parse_from(["agentpalace", "setup", "--dry-run"]).unwrap().command {
+            Some(Commands::Setup { mcp_profile, .. }) => assert_eq!(mcp_profile, None),
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setup_dry_run_accepts_mcp_profile() {
+        let output = run_cli(
+            ["setup", "--tools", "jules", "--dry-run", "--mcp-profile", "memory"],
+            &CliContext::production(),
+            stub_provider,
+        )
+        .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert!(output.stdout.contains("(dry run — nothing was written)"));
+        let help = run_cli(["serve", "--help"], &CliContext::production(), stub_provider).unwrap();
+        assert!(help.stdout.contains("--mcp-profile"), "{}", help.stdout);
+    }
+
+    #[test]
     fn setup_dry_run_skips_model_warmup() {
         let output = run_cli(
             ["setup", "--tools", "jules", "--dry-run"],
@@ -4765,6 +4878,108 @@ mod tests {
         let output = run_cli(["search", "auth"], &context, stub_provider).unwrap();
         assert_eq!(output.exit_code, 1);
         assert!(output.stderr.contains("No palace found"));
+        fs::remove_dir_all(config_root).unwrap();
+    }
+
+    /// Issue #156: a corrected drawer prints as its current account, followed by one
+    /// `replaces <id> (<kind>)` line per matched drawer it stands for.
+    #[test]
+    fn search_prints_the_current_account_with_a_replaces_line() {
+        use agentpalace_core::{DrawerId, DrawerRecord};
+        use agentpalace_storage::{
+            BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionKind,
+            DuplicateStrategy, IngestCommitRequest, NewCorrection, ProposedReplacement,
+        };
+        use time::OffsetDateTime;
+
+        let config_root = temp_config_root("correction-search");
+        fs::create_dir_all(&config_root).unwrap();
+        let context = CliContext::for_tests(config_root.clone());
+        let palace = config_root.join("palace");
+        let dimensions = EmbeddingProfile::Balanced.metadata().dimensions;
+        let record = |id: &str, content: &str| DrawerRecord {
+            id: DrawerId::new(id).unwrap(),
+            wing: WingId::new("wing_notes").unwrap(),
+            room: RoomId::new("planning").unwrap(),
+            hall: None,
+            date: None,
+            source_file: String::new(),
+            chunk_index: 0,
+            ingest_mode: "mcp".to_owned(),
+            extract_mode: None,
+            added_by: "tester".to_owned(),
+            filed_at: OffsetDateTime::now_utc(),
+            importance: None,
+            emotional_weight: None,
+            weight: None,
+            content: content.to_owned(),
+            content_hash: agentpalace_core::hash_text(content),
+            embedding: stub_vector(content, dimensions),
+            locator: None,
+            view_metadata: None,
+            provenance: None,
+        };
+        let ingest = |drawer: &DrawerRecord| IngestCommitRequest {
+            ingest_kind: "mcp_write".to_owned(),
+            source_key: format!("mcp:{}", drawer.id),
+            source_file: String::new(),
+            content_hash: drawer.content_hash.clone(),
+            drawers: vec![drawer.clone()],
+            duplicate_strategy: DuplicateStrategy::Error,
+        };
+        let target = record("drawer_old_roadmap", "The roadmap ships in March.");
+        let replacement = record("drawer_new_roadmap", "The roadmap now ships in May.");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let engine = StorageEngine::open(&palace, EmbeddingProfile::Balanced).await.unwrap();
+            engine.commit_ingest(ingest(&target)).await.unwrap();
+            let request = NewCorrection {
+                kind: CorrectionKind::Superseded,
+                wing: target.wing.clone(),
+                targets: vec![target.id.clone()],
+                expected_heads: std::collections::BTreeMap::new(),
+                replacement: Some(ProposedReplacement {
+                    drawer_id: replacement.id.clone(),
+                    room: replacement.room.clone(),
+                    content_hash: replacement.content_hash.clone(),
+                }),
+                reason: "the date moved".to_owned(),
+                valid_to: None,
+                actor: CorrectionActor {
+                    owner: agentpalace_core::OwnerIdentity::Local,
+                    agent: None,
+                    credential: None,
+                },
+                operation_id: "cli-test".to_owned(),
+                correction_id: None,
+            };
+            let BeginCorrection::Fresh(pending) = engine.begin_correction(&request).await.unwrap()
+            else {
+                panic!("expected a fresh correction");
+            };
+            let CompleteCorrection::Committed(_) = engine
+                .complete_correction(&pending.correction_id, Some(ingest(&replacement)))
+                .await
+                .unwrap()
+            else {
+                panic!("expected a committed correction");
+            };
+        });
+
+        let output = run_cli(["search", "roadmap"], &context, stub_provider).unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        assert!(output.stdout.contains("ID:     drawer_new_roadmap"), "{}", output.stdout);
+        assert!(
+            output.stdout.contains("      replaces drawer_old_roadmap (superseded)"),
+            "{}",
+            output.stdout
+        );
+        assert!(output.stdout.contains("The roadmap now ships in May."), "{}", output.stdout);
+        assert!(
+            !output.stdout.contains("ID:     drawer_old_roadmap"),
+            "the corrected drawer is not printed as a result: {}",
+            output.stdout
+        );
         fs::remove_dir_all(config_root).unwrap();
     }
 

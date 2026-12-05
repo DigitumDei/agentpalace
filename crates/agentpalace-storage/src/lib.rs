@@ -7,6 +7,7 @@ mod engine;
 mod error;
 mod lance;
 mod maintenance;
+mod moves;
 mod outbox;
 mod receipt;
 mod replicated_ingest;
@@ -28,11 +29,12 @@ pub use corrections::{
     BeginCorrection, CORRECTABLE_INGEST_MODES, CompleteCorrection, CorrectionAction,
     CorrectionActor, CorrectionChain, CorrectionChainEnd, CorrectionHead, CorrectionHistory,
     CorrectionKind, CorrectionLink, CorrectionRecord, CorrectionRejection, CorrectionState,
-    CorrectionTarget, DrawerCorrectionStore, EVENT_DRAWER_CORRECTED,
+    CorrectionTarget, DERIVED_OPERATION_ID_PREFIX, DrawerCorrectionStore, EVENT_DRAWER_CORRECTED,
     EVENT_DRAWER_CORRECTION_WITHDRAWN, HeadMismatch, MAX_CORRECTION_CHAIN_STEPS,
     MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES, MAX_CORRECTION_TARGETS,
     NewCorrection, NewWithdrawal, NotCorrectableTarget, ProposedReplacement, TargetWing,
-    WithdrawCorrection, correction_idempotency_scope,
+    WithdrawCorrection, correction_idempotency_scope, derived_correction_operation_id,
+    derived_withdrawal_operation_id, is_valid_correction_id,
 };
 pub use delegation::{
     Checkpoint, CheckpointType, DelegationStore, NewCheckpoint, NewSpan, Span, SpanStatus,
@@ -45,6 +47,10 @@ pub use maintenance::{
     MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceRunSummary,
     MaintenanceSettings, MaintenanceSkipReason, MaintenanceTier, MaintenanceTierResult,
 };
+pub use moves::{
+    DrawerMove, EVENT_DRAWER_MOVED, MOVABLE_INGEST_MODES, MoveDrawerOutcome, MoveRejection,
+    NotMovableReason, not_movable_reason,
+};
 pub use outbox::{
     NewOutboxOperation, OUTBOX_CANCELLABLE_STATE_REQUIRED, OUTBOX_LEASE_DURATION_OUT_OF_RANGE,
     OUTBOX_LEASE_HAS_EXPIRED, OUTBOX_LEASE_HELD_BY_ANOTHER_WORKER, OUTBOX_ONLY_LEASE_OWNER,
@@ -54,8 +60,8 @@ pub use outbox::{
 };
 pub use receipt::{
     MutationReceipt, MutationReceiptStore, NewReceipt, RECEIPT_KIND_DRAWER_ADD,
-    RECEIPT_KIND_DRAWER_DELETE, RECEIPT_KIND_KG_ADD, RECEIPT_KIND_KG_INVALIDATE, ReceiptOutcome,
-    ReceiptKey, ReceiptState,
+    RECEIPT_KIND_DRAWER_DELETE, RECEIPT_KIND_DRAWER_MOVE, RECEIPT_KIND_KG_ADD,
+    RECEIPT_KIND_KG_INVALIDATE, ReceiptOutcome, ReceiptKey, ReceiptState,
 };
 pub use replicated_ingest::ReplicatedSource;
 pub use skills::{
@@ -70,8 +76,9 @@ pub use sqlite::{
 pub use types::{
     AgentLineageRecord, ConfigEntry, DrawerFilter, DrawerMatch, DrawerStore, DuplicateStrategy,
     EntityRecord, GraphDocument, IngestCommitRequest, IngestFileRecord, IngestManifestEntry,
-    IngestRun, IngestRunStatus, KnowledgeGraphFact, LineageMigrationRecord, RetryableRun,
-    RevisionedWrite, SearchRequest, SelfObservationRecord, SelfObservationScope,
+    IngestRun, IngestRunStatus, KnowledgeGraphFact, LineageMigrationRecord,
+    PROVISIONAL_OBSERVATION_TTL, RetryableRun, RevisionedWrite, RoomGraphRow, SearchRequest,
+    SelfObservationRecord, SelfObservationScope,
     SelfObservationStatus, StorageLayout, ToolStateEntry,
 };
 

@@ -385,7 +385,7 @@ impl FederationRouter {
         }
 
         // Fan out to all target remotes concurrently.
-        type RemoteSearch = (Vec<Value>, Option<bool>);
+        type RemoteSearch = (Vec<Value>, Option<bool>, Vec<Value>);
         let mut set: JoinSet<(String, Result<RemoteSearch, agentpalace_remote::RemoteError>)> =
             JoinSet::new();
         for name in remote_targets {
@@ -414,6 +414,7 @@ impl FederationRouter {
                         // The remote's palace ID comes from its cached handshake; an
                         // older remote reports none and provenance says `null`.
                         let palace_id = api.info().await.ok().and_then(|info| info.palace_id);
+                        let retracted = response.retracted;
                         let results = response
                             .results
                             .into_iter()
@@ -424,7 +425,7 @@ impl FederationRouter {
                         } else {
                             api.has_capability(SEARCH_FRESHNESS_CAPABILITY).await.ok().flatten()
                         };
-                        (name, Ok((results, supports_freshness)))
+                        (name, Ok((results, supports_freshness, retracted)))
                     }
                     Err(e) => (name.clone(), Err(e)),
                 }
@@ -433,11 +434,15 @@ impl FederationRouter {
 
         // Collect results in deterministic name order.
         let mut remote_results_by_name: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut remote_retracted_by_name: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut degradations: Vec<Value> = Vec::new();
         while let Some(res) = set.join_next().await {
             match res {
-                Ok((name, Ok((results, supports_freshness)))) => {
+                Ok((name, Ok((results, supports_freshness, retracted)))) => {
+                    if !retracted.is_empty() {
+                        remote_retracted_by_name.insert(name.clone(), retracted);
+                    }
                     if supports_freshness == Some(false) {
                         // Older servers ignore `prefer` and return semantic
                         // ranks. They are interleaved unchanged, never re-ranked
@@ -475,7 +480,117 @@ impl FederationRouter {
         }
 
         let merged = merge_search_results_nway(all_origins, limit);
-        Ok(search_payload(query, wing, room, merged, &warnings, &degradations))
+        let mut payload = search_payload(query, wing, room, merged, &warnings, &degradations);
+        // Remote `retracted` lists, each entry tagged with its origin, in name order. The
+        // caller puts the local list first with [`merge_retracted`].
+        let retracted = merge_retracted(
+            remote_retracted_by_name
+                .into_iter()
+                .map(|(name, entries)| (format_remote_origin(&name), entries))
+                .collect(),
+        );
+        if !retracted.is_empty() {
+            payload["retracted"] = Value::Array(retracted);
+        }
+        Ok(payload)
+    }
+
+    // ─── Drawer corrections (issue #156) ─────────────────────────────────────────
+
+    /// Send a correction or withdrawal to `remote_name` (`POST /v1/drawers/corrections`) and
+    /// return the remote's answer, tagged with `origin` and `applied_to`. A refusal
+    /// (`success: false`) is returned as data. A remote that does not advertise
+    /// `drawer_corrections_v1` is refused before anything is sent.
+    pub async fn correct_drawer_remote(
+        &self,
+        remote_name: &str,
+        request: agentpalace_federation::DrawerCorrectionRequest,
+    ) -> ToolResult<Value> {
+        let Some(api) = self.remotes.get(remote_name) else {
+            return Err(ToolError::InvalidParams(format!(
+                "remote `{remote_name}` is not configured; nothing was stored"
+            )));
+        };
+        let operation_id = request.operation_id.clone();
+        match api.correct_drawer(request).await {
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("origin".to_owned(), json!(remote_name));
+                    object.insert("applied_to".to_owned(), json!(format_remote_origin(remote_name)));
+                }
+                Ok(value)
+            }
+            Err(RemoteError::CapabilityMissing { .. }) => Err(ToolError::InvalidParams(format!(
+                "remote `{remote_name}` does not support drawer corrections (it does not advertise \
+                 `{}`); nothing was stored",
+                agentpalace_federation::DRAWER_CORRECTIONS_V1_CAPABILITY
+            ))),
+            Err(error) if error.is_unknown_outcome() => {
+                Ok(remote_mutation_unknown_outcome_value(&error, operation_id.as_deref()))
+            }
+            Err(error) => Err(ToolError::Internal(McpError::Federation(format!(
+                "remote `{remote_name}` drawer correction failed: {error}"
+            )))),
+        }
+    }
+
+    // ─── Drawer moves (issue #88) ────────────────────────────────────────────────
+
+    /// Send a move to `remote_name` (`POST /v1/drawers/moves`) and return the remote's answer,
+    /// tagged with `origin` and `applied_to`, as [`Self::correct_drawer_remote`] does. A
+    /// refusal (`success: false`) is returned as data. A remote that does not advertise
+    /// `drawer_moves_v1` is refused before anything is sent.
+    pub async fn move_drawer_remote(
+        &self,
+        remote_name: &str,
+        request: agentpalace_federation::DrawerMoveRequest,
+    ) -> ToolResult<Value> {
+        let Some(api) = self.remotes.get(remote_name) else {
+            return Err(ToolError::InvalidParams(format!(
+                "remote `{remote_name}` is not configured; nothing was stored"
+            )));
+        };
+        let operation_id = request.operation_id.clone();
+        match api.move_drawer(request).await {
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("origin".to_owned(), json!(remote_name));
+                    object.insert("applied_to".to_owned(), json!(format_remote_origin(remote_name)));
+                }
+                Ok(value)
+            }
+            Err(RemoteError::CapabilityMissing { .. }) => Err(ToolError::InvalidParams(format!(
+                "remote `{remote_name}` does not support drawer moves (it does not advertise \
+                 `{}`); nothing was stored",
+                agentpalace_federation::DRAWER_MOVES_V1_CAPABILITY
+            ))),
+            Err(error) if error.is_unknown_outcome() => {
+                Ok(remote_mutation_unknown_outcome_value(&error, operation_id.as_deref()))
+            }
+            Err(error) => Err(ToolError::Internal(McpError::Federation(format!(
+                "remote `{remote_name}` drawer move failed: {error}"
+            )))),
+        }
+    }
+
+    /// The palace ID `remote` reported in its handshake, if any.
+    pub async fn remote_palace_id(&self, remote: &str) -> Option<String> {
+        self.remotes.get(remote)?.info().await.ok()?.palace_id
+    }
+
+    /// Read one drawer by ID from the configured remotes, in name order, for an exact-ID read
+    /// the local palace could not answer. Returns the first remote that holds it with its
+    /// answer; remotes that fail are reported as degradations and skipped.
+    pub async fn get_drawer_from_remotes(&self, drawer_id: &str) -> (Option<(String, Value)>, Vec<Value>) {
+        let mut degradations = Vec::new();
+        for (name, api) in &self.remotes {
+            match api.get_drawer(drawer_id).await {
+                Ok(value) => return (Some((name.clone(), value)), degradations),
+                Err(RemoteError::RemoteRejected { status: 404, .. }) => {}
+                Err(error) => degradations.push(structured_degradation(name, "get_drawer", &error)),
+            }
+        }
+        (None, degradations)
     }
 
     // ─── Add drawer ──────────────────────────────────────────────────────────────
@@ -678,6 +793,7 @@ impl FederationRouter {
             drawer_id: None,
             operation_id: effective_operation_id.clone(),
             allow_near_duplicate,
+            origin_palace_id: None,
         };
         match api.add_drawer(req).await {
             Ok(resp) => {
@@ -836,6 +952,7 @@ impl FederationRouter {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         };
         match api.add_drawer(req).await {
             Ok(resp) if resp.success => {
@@ -2910,8 +3027,8 @@ fn kg_timeline_dedup_key(row: &Value) -> String {
 ///
 /// `origin` is reported as `remote:<name>`, matching the change feed and wake-up.
 /// `provenance` is always present: the remote's own object is translated to the
-/// reader's point of view and kept verbatim as `upstream` (see
-/// [`agentpalace_core::RecordProvenance::from_remote`]).
+/// reader's point of view, and kept verbatim as `upstream` unless the translation
+/// lost nothing (see [`agentpalace_core::RecordProvenance::from_remote`]).
 fn drawer_result_to_value(
     result: RemoteDrawerResult,
     remote_name: &str,
@@ -2959,7 +3076,151 @@ fn drawer_result_to_value(
     if let Some(ingest_mode) = result.ingest_mode {
         v["ingest_mode"] = json!(ingest_mode);
     }
+    // Correction members (issue #156): the remote applied its own corrections to its own
+    // drawers, and that swap is trusted as is. An older remote sends none of these and its
+    // hits pass through unchanged.
+    let origin = format_remote_origin(remote_name);
+    if !result.replaces.is_empty() {
+        v["replaces"] = Value::Array(
+            result.replaces.into_iter().map(|entry| with_origin(entry, &origin)).collect(),
+        );
+    }
+    if let Some(source) = result.similarity_source {
+        v["similarity_source"] = json!(source);
+    }
+    if let Some(correction) = result.correction {
+        v["correction"] = correction;
+    }
+    if result.replacement_missing {
+        v["replacement_missing"] = json!(true);
+        v["correction_id"] = json!(result.correction_id);
+    }
     v
+}
+
+/// Builds the value a correction member has on a drawer with no correction history.
+type UncorrectedValue = fn() -> Value;
+
+/// The correction members of an exact-ID drawer read (`agentpalace_get_drawer`,
+/// `GET /v1/drawers/{id}`), with the values an uncorrected drawer has.
+const DRAWER_CORRECTION_MEMBERS: [(&str, UncorrectedValue); 5] = [
+    ("head_correction_id", || Value::Null),
+    ("target_changed", || Value::Bool(false)),
+    ("corrections", || Value::Array(Vec::new())),
+    ("introduced_by", || Value::Null),
+    ("chain", || Value::Null),
+];
+
+/// `agentpalace_get_drawer`'s answer for a drawer read from `remote_name`
+/// (`GET /v1/drawers/{id}`): the drawer in the local tool's shape, the remote's correction
+/// members (an older remote, or an uncorrected drawer, sends none: the uncorrected values are
+/// filled in), and `origin: "remote:<name>"`.
+pub(crate) fn remote_drawer_read(
+    remote_name: &str,
+    remote_palace_id: Option<&str>,
+    mut raw: Value,
+) -> Value {
+    let mut answer = json!({"found": true, "origin": format_remote_origin(remote_name)});
+    for (member, uncorrected) in DRAWER_CORRECTION_MEMBERS {
+        let value = raw
+            .as_object_mut()
+            .and_then(|object| object.remove(member))
+            .unwrap_or_else(uncorrected);
+        answer[member] = value;
+    }
+    let text = |key: &str| raw[key].as_str().map(str::to_owned);
+    let drawer_id = text("id").or_else(|| text("drawer_id")).unwrap_or_default();
+    let facts = agentpalace_core::RemoteRowFacts {
+        filed_at: text("filed_at"),
+        ingest_mode: text("ingest_mode"),
+        source_file: text("source_file"),
+        date: text("date"),
+        stale: raw["stale"].as_bool().unwrap_or(false),
+        added_by: text("added_by"),
+    };
+    let upstream = raw.get("provenance").filter(|value| !value.is_null()).cloned();
+    let provenance = agentpalace_core::RecordProvenance::from_remote(
+        remote_name,
+        remote_palace_id,
+        &drawer_id,
+        upstream.as_ref(),
+        &facts,
+    );
+    let mut drawer = json!({
+        "drawer_id": drawer_id,
+        "wing": raw["wing"],
+        "room": raw["room"],
+        "text": raw["content"],
+        "source_file": raw["source_file"],
+        "content_hash": raw["content_hash"],
+        "filed_at": raw["filed_at"],
+        "date": raw["date"],
+        "ingest_mode": raw["ingest_mode"],
+        "added_by": raw["added_by"],
+        "provenance": provenance.to_value(),
+    });
+    if facts.stale {
+        drawer["stale"] = json!(true);
+    }
+    answer["drawer"] = drawer;
+    answer
+}
+
+/// `entry` with an `origin` member, unless it already names one.
+fn with_origin(mut entry: Value, origin: &str) -> Value {
+    if let Some(object) = entry.as_object_mut() {
+        object.entry("origin").or_insert_with(|| json!(origin));
+    }
+    entry
+}
+
+/// The `(drawer_id, correction_id)` that identifies a `replaces` or `retracted` entry across
+/// palaces: a replicated correction keeps one correction ID in both.
+fn correction_entry_key(entry: &Value) -> (String, String) {
+    (
+        entry["drawer_id"].as_str().unwrap_or_default().to_owned(),
+        entry["correction_id"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+/// Merge response-level `retracted` lists (issue #156), given in origin order (local first):
+/// each entry carries its `origin`, and an entry another origin already listed (same drawer
+/// and correction) is kept once, from the first origin.
+pub(crate) fn merge_retracted(lists: Vec<(String, Vec<Value>)>) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for (origin, entries) in lists {
+        for entry in entries {
+            if seen.insert(correction_entry_key(&entry)) {
+                merged.push(with_origin(entry, &origin));
+            }
+        }
+    }
+    merged
+}
+
+/// Add to `target`'s `replaces` every entry of `other`'s that it does not hold yet, each
+/// tagged with the origin that reported it.
+fn union_replaces(target: &mut Value, other: &Value, other_origin: &str) {
+    let Some(incoming) = other["replaces"].as_array() else { return };
+    if incoming.is_empty() {
+        return;
+    }
+    let target_origin = target["origin"].as_str().unwrap_or("local").to_owned();
+    let mut current = target["replaces"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| with_origin(entry, &target_origin))
+        .collect::<Vec<_>>();
+    let mut seen = current.iter().map(correction_entry_key).collect::<std::collections::HashSet<_>>();
+    for entry in incoming {
+        if seen.insert(correction_entry_key(entry)) {
+            current.push(with_origin(entry.clone(), other_origin));
+        }
+    }
+    target["replaces"] = Value::Array(current);
 }
 
 fn search_payload(
@@ -3019,20 +3280,36 @@ pub(crate) fn merge_search_results_nway(
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_hashes = std::collections::HashSet::new();
     let mut seen_texts = std::collections::HashSet::new();
+    // Where each kept drawer ID sits in `merged`, so a later copy of it from another origin
+    // can add the matched drawers it stands for (issue #156) to the kept result.
+    let mut index_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     let max_rank = origins.iter().map(|(_, r)| r.len()).max().unwrap_or(0);
-    'outer: for rank in 0..max_rank {
+    // The scan continues past `limit` only to union `replaces` of results already kept.
+    for rank in 0..max_rank {
         for (origin_name, results) in &origins {
-            if merged.len() >= limit {
-                break 'outer;
-            }
             if rank < results.len() {
                 let item = &results[rank];
+                let item_origin = item["origin"].as_str().unwrap_or(origin_name).to_owned();
+                if let Some(index) = item["drawer_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| index_of.get(id))
+                {
+                    union_replaces(&mut merged[*index], item, &item_origin);
+                    continue;
+                }
+                if merged.len() >= limit {
+                    continue;
+                }
                 if !is_duplicate_search_item(item, &mut seen_ids, &mut seen_hashes, &mut seen_texts)
                 {
                     let mut annotated = item.clone();
                     if annotated.get("origin").is_none() {
                         annotated["origin"] = json!(origin_name);
+                    }
+                    if let Some(id) = annotated["drawer_id"].as_str().filter(|id| !id.is_empty()) {
+                        index_of.insert(id.to_owned(), merged.len());
                     }
                     merged.push(annotated);
                 }
@@ -3759,9 +4036,13 @@ mod tests {
     struct MockRemote {
         task_list_queries: Arc<std::sync::Mutex<Vec<agentpalace_federation::CoordinationTasksQuery>>>,
         task_list_oversize: bool,
-        task_list_delay_ms: u64,
+        /// When set, every `coordination_tasks` call waits here before answering. A barrier
+        /// sized to the number of remotes only releases once all of them are in flight, so a
+        /// sequential fan-out never gets past its first call.
+        task_list_barrier: Option<Arc<tokio::sync::Barrier>>,
         info_response: Value,
         search_results: Vec<Value>,
+        search_retracted: Vec<Value>,
         add_drawer_success: bool,
         add_drawer_409: bool,
         add_drawer_409_body: String,
@@ -3824,7 +4105,7 @@ mod tests {
             Self {
                 task_list_queries: Arc::new(std::sync::Mutex::new(Vec::new())),
                 task_list_oversize: false,
-                task_list_delay_ms: 0,
+                task_list_barrier: None,
                 info_response: json!({
                     "server_version": "1.0.0-test",
                     "federation_api_version": 1,
@@ -3832,6 +4113,7 @@ mod tests {
                     "capabilities": ["drawers", "kg", "idempotent_mutations"]
                 }),
                 search_results: vec![],
+                search_retracted: vec![],
                 add_drawer_success: true,
                 add_drawer_409: false,
                 add_drawer_409_body: "duplicate: near-duplicate content".to_owned(),
@@ -3984,8 +4266,8 @@ mod tests {
             query: agentpalace_federation::CoordinationTasksQuery,
         ) -> agentpalace_remote::Result<agentpalace_federation::CoordinationTasksResponse> {
             self.task_list_queries.lock().unwrap().push(query.clone());
-            if self.task_list_delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(self.task_list_delay_ms)).await;
+            if let Some(barrier) = &self.task_list_barrier {
+                barrier.wait().await;
             }
             if self.fail_on.as_deref() == Some("tasks") {
                 return Err(RemoteError::Unreachable {
@@ -4087,9 +4369,12 @@ mod tests {
                     stale: false,
                     date: None,
                     ingest_mode: None,
+                    replaces: v["replaces"].as_array().cloned().unwrap_or_default(),
+                    similarity_source: v["similarity_source"].as_str().map(str::to_owned),
+                    ..RemoteDrawerResult::default()
                 })
                 .collect();
-            Ok(DrawerSearchResponse { results })
+            Ok(DrawerSearchResponse { results, retracted: self.search_retracted.clone() })
         }
 
         async fn check_duplicate(
@@ -4450,31 +4735,42 @@ mod tests {
 
     #[tokio::test]
     async fn task_list_fanout_reads_origins_concurrently() {
-        let delay_ms = 150;
+        // Every mock call blocks on one barrier that only opens once all three calls are in
+        // flight at the same time. A concurrent fan-out passes however slow the machine is; a
+        // sequential one never returns from its first call, which the timeout turns into a
+        // failure instead of a hang. The timeout is a hang guard, not a latency bound.
+        let names = ["a", "b", "c"];
+        let barrier = Arc::new(tokio::sync::Barrier::new(names.len()));
         let mut remotes: BTreeMap<String, Arc<dyn RemoteApi>> = BTreeMap::new();
-        for name in ["a", "b", "c"] {
+        for name in names {
             remotes.insert(
                 name.to_owned(),
-                Arc::new(MockRemote { task_list_delay_ms: delay_ms, ..Default::default() }),
+                Arc::new(MockRemote {
+                    task_list_barrier: Some(Arc::clone(&barrier)),
+                    ..Default::default()
+                }),
             );
         }
         let mut router = make_router(remotes);
-        for name in ["a", "b", "c"] {
+        for name in names {
             router.rules.coordination.insert(name.to_owned(), make_combined_route(name));
         }
 
-        let started = std::time::Instant::now();
-        let results = router
-            .coordination_tasks_fanout(Default::default(), &BTreeMap::new(), None, 64 * 1024)
-            .await
-            .unwrap();
-        let elapsed = started.elapsed();
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            router.coordination_tasks_fanout(Default::default(), &BTreeMap::new(), None, 64 * 1024),
+        )
+        .await
+        .expect("task-list remotes were not all in flight at once: fan-out is sequential")
+        .unwrap();
 
-        assert_eq!(results.len(), 3);
-        assert!(
-            elapsed < std::time::Duration::from_millis(delay_ms * 2),
-            "task-list remotes were awaited sequentially: elapsed {elapsed:?}"
-        );
+        assert_eq!(results.len(), names.len());
+        for name in names {
+            assert_eq!(
+                results[name]["tasks"][0]["task_id"], "task_0",
+                "origin {name}: {results:?}"
+            );
+        }
     }
 
     fn make_combined_route(remote_name: &str) -> ResolvedRouteRule {
@@ -6146,6 +6442,7 @@ mod tests {
             stale: false,
             date: None,
             ingest_mode: None,
+            ..RemoteDrawerResult::default()
         };
         let legacy = drawer_result_to_value(base.clone(), "alpha", None);
         for key in ["filed_at", "date", "ingest_mode"] {
@@ -6196,6 +6493,7 @@ mod tests {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         };
         assert!(serde_json::to_value(&add).unwrap().get("allow_near_duplicate").is_none());
         let response = agentpalace_federation::AddDrawerResponse {
@@ -7275,5 +7573,79 @@ mod tests {
 
         assert_eq!(results["hub"]["next_cursor"], Value::Null);
         assert_eq!(results["hub"]["resume_cursor"], "cs1:7");
+    }
+
+    #[test]
+    fn combined_search_keeps_one_result_with_the_union_of_replaces() {
+        // A `write: both` correction: both palaces hold the replacement under one ID, and
+        // each reports the matched drawers it stands for.
+        let local = vec![json!({
+            "drawer_id": "drawer_r", "text": "current", "similarity": 0.9,
+            "replaces": [{"drawer_id": "drawer_a", "correction_id": "corr_1", "similarity": 0.9}],
+        })];
+        let remote = vec![json!({
+            "drawer_id": "drawer_r", "text": "current", "similarity": 0.8,
+            "replaces": [
+                {"drawer_id": "drawer_a", "correction_id": "corr_1", "similarity": 0.8},
+                {"drawer_id": "drawer_b", "correction_id": "corr_1", "similarity": 0.7},
+            ],
+        })];
+        let merged = merge_search_results_nway(
+            vec![("local".to_owned(), local), ("remote:hub".to_owned(), remote)],
+            10,
+        );
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0]["origin"], "local");
+        let replaces = merged[0]["replaces"].as_array().unwrap();
+        assert_eq!(replaces.len(), 2, "{replaces:?}");
+        assert_eq!(replaces[0]["drawer_id"], "drawer_a");
+        assert_eq!(replaces[0]["origin"], "local");
+        assert_eq!(replaces[1]["drawer_id"], "drawer_b");
+        assert_eq!(replaces[1]["origin"], "remote:hub");
+    }
+
+    #[test]
+    fn combined_search_unions_replaces_of_a_copy_ranked_past_the_limit() {
+        let local = vec![
+            json!({"drawer_id": "drawer_x", "text": "x", "similarity": 0.9}),
+            json!({"drawer_id": "drawer_r", "text": "r", "similarity": 0.5,
+                   "replaces": [{"drawer_id": "drawer_a", "correction_id": "corr_1"}]}),
+        ];
+        let remote = vec![
+            json!({"drawer_id": "drawer_y", "text": "y", "similarity": 0.8}),
+            json!({"drawer_id": "drawer_z", "text": "z", "similarity": 0.7}),
+            json!({"drawer_id": "drawer_r", "text": "r", "similarity": 0.4,
+                   "replaces": [{"drawer_id": "drawer_c", "correction_id": "corr_2"}]}),
+        ];
+        let merged = merge_search_results_nway(
+            vec![("local".to_owned(), local), ("remote:hub".to_owned(), remote)],
+            3,
+        );
+        let ids = merged.iter().map(|item| item["drawer_id"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids, ["drawer_x", "drawer_y", "drawer_r"]);
+        let replaces = merged[2]["replaces"].as_array().unwrap();
+        assert_eq!(replaces.len(), 2, "{replaces:?}");
+        assert_eq!(replaces[1]["origin"], "remote:hub");
+    }
+
+    #[test]
+    fn retracted_lists_merge_local_first_with_origin() {
+        let merged = merge_retracted(vec![
+            (
+                "local".to_owned(),
+                vec![json!({"drawer_id": "drawer_a", "correction_id": "corr_1"})],
+            ),
+            (
+                "remote:hub".to_owned(),
+                vec![
+                    json!({"drawer_id": "drawer_a", "correction_id": "corr_1"}),
+                    json!({"drawer_id": "drawer_b", "correction_id": "corr_2"}),
+                ],
+            ),
+        ]);
+        assert_eq!(merged.len(), 2, "{merged:?}");
+        assert_eq!(merged[0]["origin"], "local");
+        assert_eq!(merged[1]["drawer_id"], "drawer_b");
+        assert_eq!(merged[1]["origin"], "remote:hub");
     }
 }

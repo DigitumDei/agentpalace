@@ -26,7 +26,7 @@ It provides:
 
 - Semantic search via local embeddings (no external API calls)
 - A knowledge graph for structured facts, relationships, and timelines
-- An MCP server (`agentpalace serve --stdio`) for agent integration (69 tools)
+- An MCP server (`agentpalace serve --stdio`) for agent integration (75 tools)
 - Durable task coordination for agent workflows: tasks, messages, artifacts, results, leases, and audit events, available locally and optionally through the federation API
 - Provider-neutral agent lineages and reviewed identity packets that preserve a coherent self
   across model and harness changes
@@ -77,6 +77,12 @@ ONNXRuntime-NOTICES.txt
 Use `agentpalace serve` for HTTP MCP at `/mcp` and federation REST on the same port.
 Use `agentpalace serve --stdio` for local MCP clients. Regular commands such as `mine`
 and `search` use the same executable. See [HTTP MCP setup](docs/Federation.md#http-mcp-endpoint).
+
+Both forms take `--mcp-profile <memory|coordination|full>`. The default, `full`, offers all
+75 tools. `memory` offers the 34 memory tools and `coordination` the 44 coordination tools;
+three tools (`agentpalace_status` and the two remote sign-in tools) are in both.
+`agentpalace setup --mcp-profile <name>` registers `serve --stdio --mcp-profile <name>`.
+See [MCP capability profiles](docs/Release-Scope.md#mcp-capability-profiles).
 
 ## Crates
 
@@ -162,9 +168,9 @@ Full index: [docs/README.md](docs/README.md).
 - [Operator guide](docs/Operator-Standard.md) — deployment, maintenance, troubleshooting, storage recovery
 - [CLI surface](docs/CLI-Surface.md) — all commands and flags
 - [Config schema](docs/Config-Schema.md) — `~/.agentpalace/config.json`
-- [Release scope](docs/Release-Scope.md) — what ships, what's deferred, the 69 MCP tools
-- [Self-continuity](docs/Self-Continuity.md) — lineages, reviewed self-observations, identity
-  packets, and model/harness migrations
+- [Release scope](docs/Release-Scope.md) — what ships, what's deferred, the 75 MCP tools
+- [Self-continuity](docs/Self-Continuity.md) — lineages, provisional and durable self-observations,
+  identity packets, and model/harness migrations
 - [Low-CPU mode](docs/Operator-Low-CPU.md) — constrained environments
 - [Cloud environment](docs/Cloud-Environment.md) — building and testing in a cloud sandbox or CI runner
 - [Mined storage](docs/Mined-Storage.md) — locator model, repository views, stale semantics, discovery rules

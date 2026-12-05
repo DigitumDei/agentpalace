@@ -137,6 +137,7 @@ async fn round_trip_drawers_and_changes() {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         })
         .await
         .unwrap();
@@ -286,6 +287,7 @@ async fn duplicate_add_is_remote_rejected_409() {
         drawer_id: None,
         operation_id: None,
         allow_near_duplicate: false,
+        origin_palace_id: None,
     };
 
     // First add — must succeed
@@ -329,6 +331,7 @@ async fn diary_write_is_remote_rejected() {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         })
         .await;
 
@@ -436,10 +439,12 @@ async fn version_skew_is_hard_error() {
 
 #[tokio::test]
 async fn unreachable_remote_is_degradable() {
-    // Bind a listener to get a free port, then drop it so nothing is listening.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // Hold the port for the whole test with a bound socket that never listens, so connections
+    // are refused. Binding a listener and dropping it frees the port, and a server spawned by a
+    // concurrently running test can be given the same port and answer.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
 
     let client = client_for(addr, Some(TEST_TOKEN));
 
@@ -448,8 +453,9 @@ async fn unreachable_remote_is_degradable() {
         Err(ref err @ RemoteError::Unreachable { .. }) => {
             assert!(err.is_degradable(), "Unreachable must be degradable");
         }
-        other => panic!("expected Unreachable for dropped listener, got: {other:?}"),
+        other => panic!("expected Unreachable for refused connection, got: {other:?}"),
     }
+    drop(socket);
 }
 
 // ─── Test 9: ingest_batch_round_trip ─────────────────────────────────────────
@@ -710,6 +716,234 @@ async fn coordination_capability_gate_rejects_unsupported_remote() {
         matches!(get_result, Err(RemoteError::CapabilityMissing { .. })),
         "expected CapabilityMissing, got: {get_result:?}"
     );
+}
+
+#[tokio::test]
+async fn correct_drawer_refuses_a_remote_without_the_capability() {
+    // A stub that counts requests to the correction route: the client must refuse before
+    // sending anything, so the counter stays at zero.
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/info",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"server_version":"old","federation_api_version":1,
+                    "embedding_profile":"balanced","capabilities":["drawers","coordination"]}))
+            }),
+        )
+        .route(
+            "/v1/drawers/corrections",
+            axum::routing::post(move || {
+                let route_hits = route_hits.clone();
+                async move {
+                    route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"success": true}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let result = client_for(addr, None)
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            reason: "wrong".to_owned(),
+            kind: Some("retracted".to_owned()),
+            targets: vec!["d1".to_owned()],
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(&result, Err(RemoteError::CapabilityMissing { capability, .. })
+            if capability == "drawer_corrections_v1"),
+        "expected CapabilityMissing(drawer_corrections_v1), got: {result:?}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn correct_drawer_round_trip_and_corrected_search() {
+    let tempdir = TempDir::new().unwrap();
+    let token_file = write_token_file(&tempdir);
+    let addr = spawn_server(test_config(&tempdir), token_file).await;
+    let client = client_for(addr, Some(TEST_TOKEN));
+    assert_eq!(client.has_capability("drawer_corrections_v1").await.unwrap(), Some(true));
+
+    let added = client
+        .add_drawer(AddDrawerRequest {
+            wing: "wing_test".to_owned(),
+            room: "facts".to_owned(),
+            content: "rust fact that changed".to_owned(),
+            source_file: None,
+            added_by: Some("e2e-agent".to_owned()),
+            drawer_id: None,
+            operation_id: None,
+            allow_near_duplicate: false,
+            origin_palace_id: None,
+            source_author: None,
+            source_refs: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let target = added.drawer_id.unwrap();
+
+    let filed = client
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            reason: "it changed".to_owned(),
+            kind: Some("superseded".to_owned()),
+            targets: vec![target.clone()],
+            content: Some("auth fact as it is now".to_owned()),
+            operation_id: Some("e2e-correct-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(filed["success"], true, "{filed}");
+    let replacement = filed["replacement_drawer_id"].as_str().unwrap().to_owned();
+
+    // A refusal is data, not an error.
+    let refused = client
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            reason: "r".to_owned(),
+            kind: Some("retracted".to_owned()),
+            targets: vec!["drawer_absent".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused["reason"], "targets_missing", "{refused}");
+
+    let page = client
+        .search_drawers(agentpalace_federation::DrawerSearchRequest {
+            query: "rust".to_owned(),
+            wing: None,
+            room: None,
+            view: None,
+            limit: Some(2),
+            prefer: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.results[0].drawer_id, replacement);
+    assert_eq!(page.results[0].replaces[0]["drawer_id"], target.as_str());
+    assert_eq!(page.results[0].similarity_source.as_deref(), Some("replaced"));
+
+    let withdrawn = client
+        .correct_drawer(agentpalace_federation::DrawerCorrectionRequest {
+            action: Some("withdraw".to_owned()),
+            reason: "it had not changed".to_owned(),
+            correction_id: filed["correction_id"].as_str().map(str::to_owned),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(withdrawn["success"], true, "{withdrawn}");
+    let drawer = client.get_drawer(&target).await.unwrap();
+    assert!(drawer["corrections"][0]["withdrawn"].is_object(), "{drawer}");
+}
+
+#[tokio::test]
+async fn move_drawer_refuses_a_remote_without_the_capability() {
+    // As for corrections: a remote without `drawer_moves_v1` gets no request at all.
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/info",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"server_version":"old","federation_api_version":1,
+                    "embedding_profile":"balanced",
+                    "capabilities":["drawers","coordination","drawer_corrections_v1"]}))
+            }),
+        )
+        .route(
+            "/v1/drawers/moves",
+            axum::routing::post(move || {
+                let route_hits = route_hits.clone();
+                async move {
+                    route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"success": true}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let result = client_for(addr, None)
+        .move_drawer(agentpalace_federation::DrawerMoveRequest {
+            drawer_id: "d1".to_owned(),
+            wing: "wing_b".to_owned(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(&result, Err(RemoteError::CapabilityMissing { capability, .. })
+            if capability == "drawer_moves_v1"),
+        "expected CapabilityMissing(drawer_moves_v1), got: {result:?}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn move_drawer_round_trip() {
+    let tempdir = TempDir::new().unwrap();
+    let token_file = write_token_file(&tempdir);
+    let addr = spawn_server(test_config(&tempdir), token_file).await;
+    let client = client_for(addr, Some(TEST_TOKEN));
+    assert_eq!(client.has_capability("drawer_moves_v1").await.unwrap(), Some(true));
+
+    let added = client
+        .add_drawer(AddDrawerRequest {
+            wing: "wing_test".to_owned(),
+            room: "facts".to_owned(),
+            content: "rust fact filed in the wrong wing".to_owned(),
+            source_file: None,
+            added_by: Some("e2e-agent".to_owned()),
+            drawer_id: None,
+            operation_id: None,
+            allow_near_duplicate: false,
+            source_author: None,
+            source_refs: Vec::new(),
+            origin_palace_id: None,
+        })
+        .await
+        .unwrap();
+    let id = added.drawer_id.unwrap();
+
+    let request = agentpalace_federation::DrawerMoveRequest {
+        drawer_id: id.clone(),
+        wing: "wing_other".to_owned(),
+        room: Some("archive".to_owned()),
+        moved_by: Some("e2e-agent".to_owned()),
+        operation_id: Some("e2e-move-1".to_owned()),
+    };
+    let moved = client.move_drawer(request.clone()).await.unwrap();
+    assert_eq!(moved["success"], true, "{moved}");
+    assert_eq!(moved["moved"], true, "{moved}");
+    assert_eq!(moved["from_wing"], "wing_test", "{moved}");
+    let drawer = client.get_drawer(&id).await.unwrap();
+    assert_eq!((drawer["wing"].as_str(), drawer["room"].as_str()), (Some("wing_other"), Some("archive")));
+
+    // A replay with the same operation ID returns the original answer and moves nothing; the
+    // same move without one finds the drawer already in place. A refusal is data, not an error.
+    let replay = client.move_drawer(request.clone()).await.unwrap();
+    assert_eq!(replay, moved, "{replay}");
+    let unkeyed = agentpalace_federation::DrawerMoveRequest { operation_id: None, ..request };
+    let again = client.move_drawer(unkeyed).await.unwrap();
+    assert_eq!(again["moved"], false, "{again}");
+    let refused = client
+        .move_drawer(agentpalace_federation::DrawerMoveRequest {
+            drawer_id: "drawer_absent".to_owned(),
+            wing: "wing_other".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused["reason"], "not_found", "{refused}");
 }
 
 #[tokio::test]
@@ -1042,6 +1276,7 @@ async fn replication_wire_fields_accepted_by_server() {
             drawer_id: Some("stable-local-drawer-id-e2e".to_owned()),
             operation_id: Some("op-add-e2e-1".to_owned()),
             allow_near_duplicate: false,
+            origin_palace_id: None,
         })
         .await
         .unwrap();
@@ -1063,6 +1298,7 @@ async fn replication_wire_fields_accepted_by_server() {
         drawer_id: None,
         operation_id: None,
         allow_near_duplicate: false,
+        origin_palace_id: None,
     });
     let second = again.await.unwrap();
     assert!(second.success);

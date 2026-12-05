@@ -131,3 +131,99 @@ async fn single_executable_serves_mcp_and_rest_with_authentication() {
     let payload = agentpalace_mcp::decode_tool_payload(&search).unwrap();
     assert!(payload["results"].as_array().unwrap().is_empty(), "{search}");
 }
+
+async fn post_mcp(client: &reqwest::Client, base: &str, body: Value) -> Value {
+    client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("owner-secret")
+        .header("accept", "application/json, text/event-stream")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+}
+
+/// `serve --mcp-profile coordination`: HTTP `/mcp` lists only the coordination tools, answers
+/// a memory tool exactly as an unknown name, and still serves coordination tools and status.
+#[tokio::test]
+async fn http_mcp_honours_the_mcp_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let tokens = temp.path().join("tokens.json");
+    std::fs::write(
+        &tokens,
+        json!([{"name":"owner","token":"owner-secret","enabled":true}]).to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_agentpalace"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--mcp-profile", "coordination", "--token-file"])
+            .arg(&tokens)
+            .env("AGENTPALACE_CONFIG_DIR", temp.path())
+            .env("AGENTPALACE_PALACE_PATH", temp.path().join("palace"))
+            .env("AGENTPALACE_STUB_EMBEDDINGS", "1")
+            .env_remove("AGENTPALACE_LINEAGE_ID")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = server.0.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(url) = line.strip_prefix("Listening on ") {
+                let _ = tx.send(url.to_owned());
+            }
+        }
+    });
+    let base = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+    let call = |body: Value| post_mcp(&client, &base, body);
+
+    let tools = call(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+    let names = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(names, agentpalace_mcp::McpProfile::Coordination.tool_names());
+
+    let disabled = call(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"agentpalace_add_drawer","arguments":{
+            "wing":"wing_profile","room":"general","content":"must not be stored","added_by":"t"}
+    }}))
+    .await;
+    let unknown = call(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"agentpalace_not_a_real_tool","arguments":{
+            "wing":"wing_profile","room":"general","content":"must not be stored","added_by":"t"}
+    }}))
+    .await;
+    assert_eq!(
+        disabled.to_string(),
+        unknown.to_string().replace("agentpalace_not_a_real_tool", "agentpalace_add_drawer")
+    );
+    assert_eq!(disabled["error"]["code"], -32601, "{disabled}");
+
+    let status = call(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"agentpalace_status","arguments":{}}}))
+    .await;
+    assert_eq!(agentpalace_mcp::decode_tool_payload(&status).unwrap()["total_drawers"], 0);
+    let created = call(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"agentpalace_task_create","arguments":{
+            "title":"profiled","description":"over http","created_by":"http-test",
+            "idempotency_key":"http-profile"}}}))
+    .await;
+    assert!(
+        agentpalace_mcp::decode_tool_payload(&created).unwrap()["task_id"].is_string(),
+        "{created}"
+    );
+}

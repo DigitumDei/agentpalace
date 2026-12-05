@@ -59,6 +59,8 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const RECEIPT_KIND_DRAWER_ADD: &str = "drawer_add";
 /// Operation kind for a drawer-delete mutation.
 pub const RECEIPT_KIND_DRAWER_DELETE: &str = "drawer_delete";
+/// Operation kind for a drawer-move mutation (issue #88).
+pub const RECEIPT_KIND_DRAWER_MOVE: &str = "drawer_move";
 /// Operation kind for a knowledge-graph fact-add mutation.
 pub const RECEIPT_KIND_KG_ADD: &str = "kg_add";
 /// Operation kind for a knowledge-graph fact-invalidate mutation.

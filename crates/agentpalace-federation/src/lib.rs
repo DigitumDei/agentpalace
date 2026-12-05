@@ -126,6 +126,12 @@ pub const SEARCH_FRESHNESS_CAPABILITY: &str = "search_freshness";
 /// advertise it, because older servers silently ignore unknown request fields.
 pub const PROVENANCE_V1_CAPABILITY: &str = "provenance_v1";
 
+/// `/v1/info` capability (issue #212): the server honours
+/// `AddDrawerRequest.origin_palace_id` and `DrawerCorrectionRequest.origin_palace_id`,
+/// recording a replicated drawer as first filed on the named palace. Replication sends the
+/// member only to servers that advertise it; an older server gets the request without it.
+pub const REPLICA_ORIGIN_V1_CAPABILITY: &str = "replica_origin_v1";
+
 /// `/v1/info` capability: the server classifies duplicate matches
 /// (`exact` / `series_update` / `near_duplicate`), accepts series updates, and
 /// honours `AddDrawerRequest.allow_near_duplicate`.
@@ -136,6 +142,18 @@ pub const DUPLICATE_SERIES_CAPABILITY: &str = "duplicate_series";
 /// event that commits later with an earlier timestamp, and every response
 /// carries [`ChangesResponse::resume_cursor`].
 pub const CHANGES_COMMIT_ORDER_CAPABILITY: &str = "changes_commit_order";
+
+/// `/v1/info` capability (issue #156): the server accepts `POST /v1/drawers/corrections`,
+/// swaps corrected hits on `POST /v1/drawers/search` (results may carry `replaces`,
+/// `similarity_source`, `correction`, `replacement_missing`; the response may carry
+/// `retracted`), attaches `correction` to duplicate matches, and adds the correction members
+/// to `GET /v1/drawers/{id}`. Clients send corrections only to servers that advertise it.
+pub const DRAWER_CORRECTIONS_V1_CAPABILITY: &str = "drawer_corrections_v1";
+
+/// `/v1/info` capability (issue #88): the server accepts `POST /v1/drawers/moves`, which moves
+/// one drawer to another wing and/or room with the rules of the local
+/// `agentpalace_move_drawer` tool. Clients send moves only to servers that advertise it.
+pub const DRAWER_MOVES_V1_CAPABILITY: &str = "drawer_moves_v1";
 
 // ─── Drawer search ────────────────────────────────────────────────────────────
 
@@ -169,6 +187,13 @@ pub struct DrawerSearchRequest {
 pub struct DrawerSearchResponse {
     /// Ranked list of matching drawers.
     pub results: Vec<RemoteDrawerResult>,
+    /// Matched drawers dropped because their correction chain ends in a retraction (issue
+    /// #156), best rank first, each without its body: `drawer_id`, `wing`, `room`, `kind`,
+    /// `reason`, `recorded_at`, `by`, `correction_id`, and `chain_end_id` when the retraction
+    /// is not the drawer's own head. Omitted when empty and from servers without
+    /// [`DRAWER_CORRECTIONS_V1_CAPABILITY`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retracted: Vec<Value>,
 }
 
 /// A single drawer hit returned by the federation search endpoint.
@@ -176,7 +201,7 @@ pub struct DrawerSearchResponse {
 /// `rank` is mandatory because similarity scores are not comparable across
 /// embedding profiles; clients that merge results from multiple servers must
 /// merge by rank rather than by raw score.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteDrawerResult {
     /// Stable drawer identifier.
     pub drawer_id: String,
@@ -218,6 +243,118 @@ pub struct RemoteDrawerResult {
     /// servers/clients wire-compatible.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// When this result is a current account shown in place of corrected hits (issue #156):
+    /// one entry per matched drawer it stands for (`drawer_id`, `similarity`, `kind`,
+    /// `reason`, `valid_to`, `recorded_at`, `by`, `correction_id`). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<Value>,
+    /// `"replaced"` when `score` is the best score among `replaces` rather than this
+    /// drawer's own. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_source: Option<String>,
+    /// Set when the hit is returned as itself although it has a correction, because its body
+    /// changed after the correction pinned it (`kind`, `reason`, `recorded_at`, `by`,
+    /// `correction_id`, `current_drawer_id`, `target_changed`). Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<Value>,
+    /// True when the hit's correction chain reaches a replacement that no longer exists; the
+    /// hit is then returned unswapped and `correction_id` names that correction. Omitted
+    /// unless true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replacement_missing: bool,
+    /// With `replacement_missing`, the correction whose replacement is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_id: Option<String>,
+}
+
+// ─── Drawer corrections ───────────────────────────────────────────────────────
+
+/// Request body for `POST /v1/drawers/corrections` (issue #156): file a correction of one or
+/// more drawers (`action: "correct"`, the default) or withdraw one (`action: "withdraw"`).
+///
+/// The members mirror the `agentpalace_correct_drawer` MCP tool. Sent only to servers that
+/// advertise [`DRAWER_CORRECTIONS_V1_CAPABILITY`]. The response is the tool's result object:
+/// `success: true` with the stored record's members, or `success: false` with a `reason`
+/// (`reason: "targets_missing"` is the "target missing" answer). Invalid input is HTTP 400.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DrawerCorrectionRequest {
+    /// `"correct"` (default when absent) or `"withdraw"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Why; required.
+    pub reason: String,
+    /// `correct`: `superseded`, `corrected` or `retracted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `correct`: 1 to 32 drawer IDs in one wing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    /// `correct`: the replacement's text; required unless `kind` is `retracted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// `correct`, `superseded` only: when the old account stopped being true (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    /// `correct`: target ID → the correction ID the caller believes is its head.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub expected_heads: std::collections::BTreeMap<String, String>,
+    /// `withdraw`: the correction to withdraw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_id: Option<String>,
+    /// The wing the caller writes to. Optional: derived from the first target (`correct`) or
+    /// the withdrawn correction (`withdraw`) when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wing: Option<String>,
+    /// Client-declared agent name, recorded as the caller-asserted agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
+    /// Idempotency key within the authenticated owner's scope. Absent: derived from the
+    /// request, so an identical retry replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// Replication only (`write: both`): the ID to store the new correction or withdrawal row
+    /// under, so both palaces share it. `corr_` followed by 32 lowercase hex digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+    /// Replication only: the drawer ID to file the replacement under, so both palaces share
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_drawer_id: Option<String>,
+    /// Replication only (`write: both`, issue #212): the palace ID of the palace where the
+    /// replacement was first filed. Applies only to a correction with `content`. Asserted by
+    /// the caller, not authenticated. Sent only to servers that advertise
+    /// [`REPLICA_ORIGIN_V1_CAPABILITY`]; omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_palace_id: Option<String>,
+}
+
+// ─── Drawer moves ─────────────────────────────────────────────────────────────
+
+/// Request body for `POST /v1/drawers/moves` (issue #88): move one drawer to another wing
+/// and/or room, keeping its ID.
+///
+/// The members mirror the `agentpalace_move_drawer` MCP tool. Sent only to servers that
+/// advertise [`DRAWER_MOVES_V1_CAPABILITY`]. The response is the tool's result object:
+/// `success: true` with `moved`, `drawer_id`, `wing`, `room`, `from_wing` and `from_room`, or
+/// `success: false` with a `reason` (`not_found`, `target_not_movable`,
+/// `drawer_in_correction`). Invalid input is HTTP 400.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DrawerMoveRequest {
+    /// The drawer to move.
+    pub drawer_id: String,
+    /// The destination wing.
+    pub wing: String,
+    /// The destination room; absent keeps the drawer's room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    /// Client-declared agent name, recorded as the caller-asserted actor of the change events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_by: Option<String>,
+    /// Caller's operation identity (a replicated move sends its outbox operation ID). With it,
+    /// the hub keeps a receipt, so a retry of a committed move replays its answer and never
+    /// moves the drawer back; the same ID with a different request is refused with 409.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 // ─── Add drawer ───────────────────────────────────────────────────────────────
@@ -277,6 +414,13 @@ pub struct AddDrawerRequest {
     /// from the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<String>,
+    /// Replication only (`write: both`, issue #212): the palace ID of the palace where the
+    /// content was first filed. Asserted by the caller, not authenticated.
+    ///
+    /// Only sent to servers advertising [`REPLICA_ORIGIN_V1_CAPABILITY`]; omitted from the
+    /// wire when `None` so old servers see no new field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_palace_id: Option<String>,
 }
 
 /// Response body for `POST /drawers`.
@@ -1265,11 +1409,84 @@ mod tests {
                 stale: false,
                 date: None,
                 ingest_mode: None,
+                ..RemoteDrawerResult::default()
             }],
+            retracted: Vec::new(),
         };
         let json = serde_json::to_string(&original).unwrap();
+        // No correction member is written when none applies, so older clients see the
+        // shape they know.
+        for member in ["replaces", "similarity_source", "correction", "replacement_missing", "correction_id", "retracted"] {
+            assert!(!json.contains(member), "{member} leaked into {json}");
+        }
         let decoded: DrawerSearchResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(original, decoded);
+    }
+
+    #[test]
+    fn drawer_search_response_carries_correction_members_and_accepts_the_old_shape() {
+        let swapped = serde_json::json!({
+            "results": [{
+                "drawer_id": "r", "wing": "w", "room": "n", "rank": 1, "score": 0.9,
+                "content": "now", "similarity_source": "replaced",
+                "replaces": [{"drawer_id": "a", "correction_id": "corr_1"}],
+            }, {
+                "drawer_id": "m", "wing": "w", "room": "n", "rank": 2, "score": 0.5,
+                "content": "old", "replacement_missing": true, "correction_id": "corr_2",
+            }],
+            "retracted": [{"drawer_id": "x", "kind": "retracted"}],
+        });
+        let decoded: DrawerSearchResponse = serde_json::from_value(swapped).unwrap();
+        assert_eq!(decoded.results[0].replaces.len(), 1);
+        assert_eq!(decoded.results[0].similarity_source.as_deref(), Some("replaced"));
+        assert!(decoded.results[1].replacement_missing);
+        assert_eq!(decoded.results[1].correction_id.as_deref(), Some("corr_2"));
+        assert_eq!(decoded.retracted.len(), 1);
+
+        let old: DrawerSearchResponse = serde_json::from_value(serde_json::json!({
+            "results": [{"drawer_id": "a", "wing": "w", "room": "n", "rank": 1, "score": 0.9, "content": "c"}],
+        }))
+        .unwrap();
+        assert!(old.retracted.is_empty() && old.results[0].replaces.is_empty());
+    }
+
+    #[test]
+    fn drawer_correction_request_omits_absent_members() {
+        let request = DrawerCorrectionRequest {
+            reason: "why".to_owned(),
+            action: Some("withdraw".to_owned()),
+            correction_id: Some("corr_1".to_owned()),
+            ..DrawerCorrectionRequest::default()
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"action": "withdraw", "reason": "why", "correction_id": "corr_1"})
+        );
+        let decoded: DrawerCorrectionRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn drawer_move_request_omits_absent_members_and_round_trips() {
+        let sparse = DrawerMoveRequest {
+            drawer_id: "drawer_a".to_owned(),
+            wing: "wing_b".to_owned(),
+            ..DrawerMoveRequest::default()
+        };
+        let value = serde_json::to_value(&sparse).unwrap();
+        assert_eq!(value, serde_json::json!({"drawer_id": "drawer_a", "wing": "wing_b"}));
+        assert_eq!(serde_json::from_value::<DrawerMoveRequest>(value).unwrap(), sparse);
+
+        let full = DrawerMoveRequest {
+            room: Some("archive".to_owned()),
+            moved_by: Some("tidier".to_owned()),
+            operation_id: Some("op-1".to_owned()),
+            ..sparse
+        };
+        let decoded: DrawerMoveRequest =
+            serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(decoded, full);
     }
 
     #[test]
@@ -1296,6 +1513,7 @@ mod tests {
             drawer_id: Some("drw_stable_local_id".to_owned()),
             operation_id: Some("op-add-42".to_owned()),
             allow_near_duplicate: false,
+            origin_palace_id: None,
         };
         let json = serde_json::to_string(&original).unwrap();
         assert!(json.contains("drw_stable_local_id"), "drawer_id must serialize: {json}");
@@ -1319,10 +1537,39 @@ mod tests {
             drawer_id: None,
             operation_id: None,
             allow_near_duplicate: false,
+            origin_palace_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("drawer_id"), "None drawer_id must be omitted: {json}");
         assert!(!json.contains("operation_id"), "None operation_id must be omitted: {json}");
+        assert!(!json.contains("origin_palace_id"), "None origin_palace_id must be omitted: {json}");
+    }
+
+    #[test]
+    fn replica_origin_member_round_trips_and_is_optional() {
+        // Issue #212: the member travels when set and is absent (not `null`) otherwise, and a
+        // payload written before it existed still deserialises.
+        let mut add: AddDrawerRequest =
+            serde_json::from_str(r#"{"wing":"w","room":"r","content":"c"}"#).unwrap();
+        assert_eq!(add.origin_palace_id, None);
+        add.origin_palace_id = Some("palace-a".to_owned());
+        let value = serde_json::to_value(&add).unwrap();
+        assert_eq!(value["origin_palace_id"], "palace-a");
+        assert_eq!(serde_json::from_value::<AddDrawerRequest>(value).unwrap(), add);
+
+        let correction = DrawerCorrectionRequest {
+            reason: "why".to_owned(),
+            content: Some("new".to_owned()),
+            origin_palace_id: Some("palace-a".to_owned()),
+            ..DrawerCorrectionRequest::default()
+        };
+        let value = serde_json::to_value(&correction).unwrap();
+        assert_eq!(value["origin_palace_id"], "palace-a");
+        assert_eq!(serde_json::from_value::<DrawerCorrectionRequest>(value).unwrap(), correction);
+        let without = DrawerCorrectionRequest { origin_palace_id: None, ..correction };
+        let value = serde_json::to_value(&without).unwrap();
+        assert!(value.get("origin_palace_id").is_none(), "{value}");
+        assert_eq!(REPLICA_ORIGIN_V1_CAPABILITY, "replica_origin_v1");
     }
 
     #[test]

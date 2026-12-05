@@ -205,7 +205,11 @@ pub struct ToolStateEntry {
 pub enum SelfObservationStatus {
     /// Proposed but not yet accepted into the compiled identity packet.
     Candidate,
-    /// Reviewed and accepted as current self-model context.
+    /// Active as tentative guidance in compiled packets until it is promoted, retired, or its
+    /// `expires_at` passes. Expiry is evaluated when a packet is compiled; the stored status
+    /// does not change when it lapses.
+    Provisional,
+    /// Reviewed and accepted as durable self-model context, with no expiry.
     Promoted,
     /// Replaced by a newer promoted observation.
     Superseded,
@@ -218,6 +222,7 @@ impl SelfObservationStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Candidate => "candidate",
+            Self::Provisional => "provisional",
             Self::Promoted => "promoted",
             Self::Superseded => "superseded",
             Self::Retired => "retired",
@@ -228,6 +233,7 @@ impl SelfObservationStatus {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "candidate" => Some(Self::Candidate),
+            "provisional" => Some(Self::Provisional),
             "promoted" => Some(Self::Promoted),
             "superseded" => Some(Self::Superseded),
             "retired" => Some(Self::Retired),
@@ -235,6 +241,12 @@ impl SelfObservationStatus {
         }
     }
 }
+
+/// How long a provisional self-observation stays active without review: 14 days.
+///
+/// Two weeks spans two weekly joint reviews, so an experiment gets two chances to be looked
+/// at before it lapses.
+pub const PROVISIONAL_OBSERVATION_TTL: time::Duration = time::Duration::days(14);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -315,7 +327,7 @@ pub struct SelfObservationRecord {
     pub evidence: Vec<String>,
     /// Known contradictory or limiting evidence.
     pub counterevidence: Vec<String>,
-    /// Older promoted observation replaced when this one is promoted.
+    /// Older promoted or provisional observation replaced when this one is promoted.
     pub supersedes_observation_id: Option<String>,
     /// Optimistic-concurrency revision, starting at one.
     pub revision: i64,
@@ -323,6 +335,33 @@ pub struct SelfObservationRecord {
     pub created_at: OffsetDateTime,
     /// Last review or lifecycle transition time.
     pub updated_at: OffsetDateTime,
+    /// Instant a provisional observation stops shaping compiled packets unless it was promoted
+    /// or retired first. Always set while provisional, cleared on promotion, and absent for
+    /// candidates and for observations that predate the provisional state.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+impl SelfObservationRecord {
+    /// Whether this observation is provisional and its expiry has passed at `now`.
+    ///
+    /// An expired observation keeps its stored `provisional` status: it is excluded from
+    /// compiled packets but can still be promoted or retired.
+    pub fn is_expired_at(&self, now: OffsetDateTime) -> bool {
+        self.status == SelfObservationStatus::Provisional
+            && self.expires_at.is_some_and(|expires_at| now >= expires_at)
+    }
+
+    /// Whether this observation is provisional and still active at `now`.
+    pub fn is_active_provisional_at(&self, now: OffsetDateTime) -> bool {
+        self.status == SelfObservationStatus::Provisional && !self.is_expired_at(now)
+    }
+
+    /// The lifecycle state as a listing should show it at `now`: the stored status, except
+    /// `expired` for a provisional observation whose expiry has passed.
+    pub fn effective_status_at(&self, now: OffsetDateTime) -> &'static str {
+        if self.is_expired_at(now) { "expired" } else { self.status.as_str() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,9 +405,60 @@ pub enum RevisionedWrite<T> {
     },
 }
 
+/// The drawer columns the palace room graph is derived from (issue #132).
+///
+/// Borrowed from the store's current batch; bodies, embeddings and locators are never read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomGraphRow<'a> {
+    /// Drawer wing.
+    pub wing: &'a str,
+    /// Drawer room.
+    pub room: &'a str,
+    /// Drawer hall, when recorded.
+    pub hall: Option<&'a str>,
+    /// Authored or event date, when recorded.
+    pub date: Option<Date>,
+    /// How the drawer was written (`mcp`, `diary`, `projects`, `convos`, ...).
+    pub ingest_mode: &'a str,
+}
+
 #[async_trait]
 pub trait DrawerStore: Send + Sync {
     async fn ensure_schema(&self) -> Result<()>;
+
+    /// An opaque token naming the committed state of the drawer data, or `None` when this store
+    /// cannot tell.
+    ///
+    /// Two equal tokens read from the same palace mean the drawer rows are identical, so a value
+    /// derived from the rows may be reused while the token is unchanged. Every committed write
+    /// (add, delete, replace, mining) must produce a token never returned before for this
+    /// palace. Maintenance that rewrites storage without changing rows may also change it. The
+    /// default is `None` ("unknown"): callers then re-derive every time.
+    async fn data_version(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Call `visit` once per drawer matching `filter` (ignoring `filter.limit`) with only the
+    /// columns the room graph needs. Implementations should stream projected metadata rather
+    /// than materialize drawer bodies or embeddings.
+    async fn visit_room_graph_rows(
+        &self,
+        filter: &DrawerFilter,
+        visit: &mut (dyn for<'r> FnMut(RoomGraphRow<'r>) + Send),
+    ) -> Result<()> {
+        let mut filter = filter.clone();
+        filter.limit = None;
+        for drawer in self.list_drawers(&filter).await? {
+            visit(RoomGraphRow {
+                wing: drawer.wing.as_str(),
+                room: drawer.room.as_str(),
+                hall: drawer.hall.as_deref(),
+                date: drawer.date,
+                ingest_mode: &drawer.ingest_mode,
+            });
+        }
+        Ok(())
+    }
     async fn put_drawers(
         &self,
         drawers: &[DrawerRecord],

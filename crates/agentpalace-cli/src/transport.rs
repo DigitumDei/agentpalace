@@ -11,8 +11,8 @@ use axum::{
 use agentpalace_config::AgentPalaceConfig;
 use agentpalace_embeddings::{EmbeddingProvider, env_flag};
 use agentpalace_mcp::{
-    DeterministicStubProvider, McpServer, configured_lineage_id_from_env, default_provider,
-    serve_transport,
+    DeterministicStubProvider, McpProfile, McpServer, configured_lineage_id_from_env,
+    default_provider, serve_transport,
 };
 use agentpalace_server::TokenRegistry;
 use serde_json::Value;
@@ -69,16 +69,20 @@ impl<P: EmbeddingProvider> EmbeddingProvider for SharedProvider<P> {
     }
 }
 
-pub async fn stdio(config: AgentPalaceConfig) -> Result<(), Error> {
+pub async fn stdio(config: AgentPalaceConfig, profile: McpProfile) -> Result<(), Error> {
     let lineage = configured_lineage_id_from_env()?;
     if env_flag("AGENTPALACE_STUB_EMBEDDINGS") {
         let provider = DeterministicStubProvider::new(config.embedding_profile);
-        let server = McpServer::from_parts_with_lineage(config, provider, lineage).await?;
+        let server = McpServer::from_parts_with_lineage(config, provider, lineage)
+            .await?
+            .with_profile(profile);
         serve_transport(&server, tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout())
             .await
     } else {
         let provider = default_provider(config.embedding_profile)?;
-        let server = McpServer::from_parts_with_lineage(config, provider, lineage).await?;
+        let server = McpServer::from_parts_with_lineage(config, provider, lineage)
+            .await?
+            .with_profile(profile);
         serve_transport(&server, tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::stdout())
             .await
     }
@@ -88,9 +92,12 @@ pub async fn http_router<P: EmbeddingProvider + Send + Sync + 'static>(
     config: AgentPalaceConfig,
     provider: P,
     tokens: Arc<TokenRegistry>,
+    profile: McpProfile,
 ) -> Result<Router, Error> {
     let lineage = configured_lineage_id_from_env()?;
-    Ok(router(McpServer::from_parts_with_lineage(config, provider, lineage).await?, tokens))
+    let server =
+        McpServer::from_parts_with_lineage(config, provider, lineage).await?.with_profile(profile);
+    Ok(router(server, tokens))
 }
 
 struct HttpState<P> {

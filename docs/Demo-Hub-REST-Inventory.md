@@ -144,6 +144,22 @@ table (including each listed HEAD operation) is not demo-enabled, even if an int
 for it; the gateway and server must fail closed rather than forward it (normally
 `404 Not Found`; unsupported methods may surface as `405 Method Not Allowed`).
 
+**Registered after this audit (not demo-enabled):** `POST /v1/drawers/corrections` (issue #156,
+`write` on the targets' wing; see [Federation.md](Federation.md#drawer-corrections-drawer_corrections_v1))
+is a 35th production registration in `build_router`. It is not in the table above, so under the
+fail-closed rule the demo gateway rejects it. The gateway still forwards `GET /v1/info`, which
+advertises `drawer_corrections_v1`, so a client of a demo hub sees the capability but gets
+`404 Not Found` from the route. Adding it to the allowlist needs the same contract review as the
+other rows.
+
+`POST /v1/drawers/moves` (issue #88, `write` on the drawer's current wing and on the destination
+wing; see [Federation.md](Federation.md#drawer-moves-drawer_moves_v1)) is a 36th production
+registration in `build_router`, in the same position: not in the table, so the demo gateway
+rejects it, while `GET /v1/info` advertises `drawer_moves_v1`. A client of a demo hub sees the
+capability but gets `404 Not Found` from the route; a `write: both` move to a demo hub is
+therefore moved locally and its outbox operation fails permanently (a dead letter in
+`agentpalace_status`). Adding it to the allowlist needs the same contract review as the other rows.
+
 Each numbered route specification below preserves the same contract fields:
 operation privilege and scope authorization, request and retrieval surfaces,
 durable store, receipt/idempotency behavior, crash/recovery invariant, and the
@@ -271,7 +287,7 @@ delegation/telemetry surfaces remain excluded.
   - `server_version`: string (e.g., `"0.2.0"`)
   - `federation_api_version`: u32 (`1`)
   - `embedding_profile`: string (e.g., `"balanced"`)
-  - `capabilities`: array of strings (`["drawers", "kg", "changes", "taxonomy", "ingest", "coordination", "coordination_task_list", "idempotent_mutations", "resumable_ingest", "ingest_preflight"]`)
+  - `capabilities`: array of strings (`["drawers", "kg", "changes", "taxonomy", "ingest", "coordination", "coordination_task_list", "idempotent_mutations", "resumable_ingest", "ingest_preflight"]` at this audit; the current server also advertises `search_freshness`, `duplicate_series`, `provenance_v1`, `replica_origin_v1`, `changes_commit_order` and `drawer_corrections_v1`, see [Federation.md](Federation.md))
   - `maintenance_enabled`: bool
   - `maintenance_background_enabled`: bool
   - `maintenance_idle_secs`: u64
@@ -339,6 +355,7 @@ delegation/telemetry surfaces remain excluded.
   - `added_by`: Option<string> (caller-asserted agent name)
   - `drawer_id`: Option<string> (optional client-pinned drawer ID for replication)
   - `operation_id`: Option<string> (idempotency key)
+  - `origin_palace_id`: Option<string> (added after this audit, issue #212: replication only, the palace that first filed the content; caller-asserted, not part of the receipt hash; see [Federation.md](Federation.md#replica-origin-replica_origin_v1))
 - **Retrieval Surface:** `200 OK`, JSON `AddDrawerResponse` (`success`, `drawer_id`, `wing`, `room`).
   - Errors: `409 Conflict` on near-duplicate content; `409 Conflict` on reused `operation_id` with differing payload; `403 Forbidden`; `422 Unprocessable Entity`.
 - **Durable Store:** LanceDB (vector embeddings + drawer content record), SQLite (`receipts` table, `changes` table, operational metadata).

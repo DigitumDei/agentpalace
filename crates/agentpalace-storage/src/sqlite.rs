@@ -7,8 +7,8 @@ use crate::error::{Result, StorageError};
 use crate::types::{
     AgentLineageRecord, ConfigEntry, EntityRecord, GraphDocument, IngestFileRecord,
     IngestManifestEntry, IngestRun, IngestRunStatus, KnowledgeGraphFact, LineageMigrationRecord,
-    RetryableRun, RevisionedWrite, SelfObservationRecord, SelfObservationScope,
-    SelfObservationStatus, ToolStateEntry,
+    PROVISIONAL_OBSERVATION_TTL, RetryableRun, RevisionedWrite, SelfObservationRecord,
+    SelfObservationScope, SelfObservationStatus, ToolStateEntry,
 };
 use agentpalace_core::{
     DIARY_SUMMARY_MAX_CHARS, DrawerId, OwnerIdentity, PersistedProvenance, ProvenanceAction,
@@ -396,6 +396,133 @@ BEGIN
 END;
         "#,
     ),
+    (
+        // Rewrite every `change_log.occurred_at` into the form `encode_change_time` writes:
+        // UTC, a fixed nine-digit fraction, `Z` (issue #215). Older rows hold RFC 3339 with a
+        // variable-width fraction (none, or trailing zeros trimmed), whose text order is not
+        // time order, and the change-log queries compare and sort this column as text.
+        //
+        // The fraction digits are kept as written and right-padded with zeros, so the instant is
+        // unchanged. `strftime` only normalises the whole-second part to UTC, which matters only
+        // for a value with a `+HH:MM`/`-HH:MM` offset; for a `Z` value it returns its input.
+        // Rows already in the fixed form are skipped, so the statement is idempotent. A value
+        // that is not RFC 3339 of the shape the encoder writes (more than nine fraction digits,
+        // unparseable) is left as it is rather than guessed at. One `UPDATE`, in the same
+        // transaction as every other pending migration.
+        "0015_change_log_fixed_width_occurred_at",
+        r#"
+UPDATE change_log
+SET occurred_at = canonical.value
+FROM (
+    SELECT seq,
+           strftime('%Y-%m-%dT%H:%M:%S', substr(occurred_at, 1, 19) || tail)
+               || '.' || substr(fraction || '000000000', 1, 9) || 'Z' AS value
+    FROM (
+        SELECT seq,
+               occurred_at,
+               CASE WHEN substr(occurred_at, 20, 1) = '.'
+                    THEN substr(occurred_at, 21,
+                                length(occurred_at) - 20
+                                    - length(ltrim(substr(occurred_at, 21), '0123456789')))
+                    ELSE '' END AS fraction,
+               CASE WHEN substr(occurred_at, 20, 1) = '.'
+                    THEN ltrim(substr(occurred_at, 21), '0123456789')
+                    ELSE substr(occurred_at, 20) END AS tail
+        FROM change_log
+        WHERE occurred_at GLOB
+                  '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
+          AND NOT occurred_at GLOB
+                  '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]Z'
+    )
+    WHERE (tail = 'Z' OR tail GLOB '[+-][0-9][0-9]:[0-9][0-9]')
+      AND length(fraction) <= 9
+      AND (substr(occurred_at, 20, 1) <> '.' OR fraction <> '')
+) AS canonical
+WHERE change_log.seq = canonical.seq
+  AND canonical.value IS NOT NULL;
+        "#,
+    ),
+    (
+        // Provisional self-observations (#155): allow status `provisional` and store each
+        // provisional observation's expiry instant in `expires_at`. SQLite cannot alter a CHECK
+        // constraint, so both observation tables are rebuilt. Every existing row is copied with
+        // its status, revision and timestamps unchanged and `expires_at` NULL: no historical
+        // candidate is activated. The old observation table is renamed first, which repoints
+        // the review table's foreign key at it; the review table is then rebuilt against the
+        // new observation table, and both old tables are dropped. All in the migration
+        // transaction, with foreign keys enforced throughout.
+        "0016_provisional_self_observations",
+        r#"
+DROP INDEX IF EXISTS idx_self_observations_lineage_status;
+
+ALTER TABLE self_observations RENAME TO self_observations_pre_0016;
+
+CREATE TABLE self_observations (
+    observation_id             TEXT PRIMARY KEY,
+    lineage_id                 TEXT NOT NULL,
+    status                     TEXT NOT NULL CHECK(status IN ('candidate', 'provisional', 'promoted', 'superseded', 'retired')),
+    scope                      TEXT NOT NULL CHECK(scope IN ('lineage', 'shared', 'engine')),
+    statement                  TEXT NOT NULL,
+    behavioral_consequence     TEXT NOT NULL,
+    confidence                 REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
+    author                     TEXT NOT NULL,
+    model                      TEXT,
+    harness                    TEXT,
+    evidence_json              TEXT NOT NULL,
+    counterevidence_json       TEXT NOT NULL,
+    supersedes_observation_id  TEXT,
+    revision                   INTEGER NOT NULL CHECK(revision >= 1),
+    created_at                 TEXT NOT NULL,
+    updated_at                 TEXT NOT NULL,
+    expires_at                 TEXT,
+    CHECK(
+        (status = 'provisional' AND expires_at IS NOT NULL)
+        OR (status IN ('candidate', 'promoted') AND expires_at IS NULL)
+        OR status IN ('superseded', 'retired')
+    ),
+    FOREIGN KEY (lineage_id) REFERENCES agent_lineages(lineage_id),
+    FOREIGN KEY (supersedes_observation_id) REFERENCES self_observations(observation_id)
+);
+
+INSERT INTO self_observations (
+    observation_id, lineage_id, status, scope, statement, behavioral_consequence,
+    confidence, author, model, harness, evidence_json, counterevidence_json,
+    supersedes_observation_id, revision, created_at, updated_at, expires_at
+)
+SELECT observation_id, lineage_id, status, scope, statement, behavioral_consequence,
+       confidence, author, model, harness, evidence_json, counterevidence_json,
+       supersedes_observation_id, revision, created_at, updated_at, NULL
+FROM self_observations_pre_0016;
+
+CREATE INDEX IF NOT EXISTS idx_self_observations_lineage_status
+ON self_observations(lineage_id, status, updated_at DESC);
+
+ALTER TABLE self_observation_reviews RENAME TO self_observation_reviews_pre_0016;
+
+CREATE TABLE self_observation_reviews (
+    review_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    observation_id  TEXT NOT NULL,
+    revision        INTEGER NOT NULL,
+    prior_status    TEXT NOT NULL,
+    new_status      TEXT NOT NULL,
+    reviewer        TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    reviewed_at     TEXT NOT NULL,
+    FOREIGN KEY (observation_id) REFERENCES self_observations(observation_id)
+);
+
+INSERT INTO self_observation_reviews (
+    review_id, observation_id, revision, prior_status, new_status, reviewer, reason, reviewed_at
+)
+SELECT review_id, observation_id, revision, prior_status, new_status, reviewer, reason, reviewed_at
+FROM self_observation_reviews_pre_0016
+ORDER BY review_id ASC;
+
+DROP TABLE self_observation_reviews_pre_0016;
+
+DROP TABLE self_observations_pre_0016;
+        "#,
+    ),
 ];
 
 pub trait IngestManifestStore {
@@ -724,6 +851,8 @@ impl SqliteOperationalStore {
             "0012_diary_summary_last_updated_at",
             "0013_change_log_commit_sequence",
             "0014_drawer_corrections",
+            "0015_change_log_fixed_width_occurred_at",
+            "0016_provisional_self_observations",
         ]
     }
 
@@ -2101,8 +2230,8 @@ impl SelfModelStore for SqliteOperationalStore {
             "INSERT INTO self_observations (
                  observation_id, lineage_id, status, scope, statement, behavioral_consequence,
                  confidence, author, model, harness, evidence_json, counterevidence_json,
-                 supersedes_observation_id, revision, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 supersedes_observation_id, revision, created_at, updated_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 observation.observation_id,
                 observation.lineage_id,
@@ -2120,6 +2249,7 @@ impl SelfModelStore for SqliteOperationalStore {
                 observation.revision,
                 encode_time(observation.created_at),
                 encode_time(observation.updated_at),
+                observation.expires_at.map(encode_time),
             ],
         )?;
         Ok(())
@@ -2132,11 +2262,9 @@ impl SelfModelStore for SqliteOperationalStore {
         let connection = self.open_connection()?;
         connection
             .query_row(
-                "SELECT observation_id, lineage_id, status, scope, statement,
-                        behavioral_consequence, confidence, author, model, harness,
-                        evidence_json, counterevidence_json, supersedes_observation_id,
-                        revision, created_at, updated_at
-                 FROM self_observations WHERE observation_id = ?1",
+                &format!(
+                    "SELECT {SELF_OBSERVATION_COLUMNS} FROM self_observations WHERE observation_id = ?1"
+                ),
                 [observation_id],
                 decode_self_observation_row,
             )
@@ -2161,15 +2289,12 @@ impl SelfModelStore for SqliteOperationalStore {
         limit: usize,
     ) -> Result<Vec<SelfObservationRecord>> {
         let connection = self.open_connection()?;
-        let mut statement = connection.prepare(
-            "SELECT observation_id, lineage_id, status, scope, statement,
-                    behavioral_consequence, confidence, author, model, harness,
-                     evidence_json, counterevidence_json, supersedes_observation_id,
-                     revision, created_at, updated_at
+        let mut statement = connection.prepare(&format!(
+            "SELECT {SELF_OBSERVATION_COLUMNS}
              FROM self_observations
              WHERE lineage_id = ?1 AND (?2 IS NULL OR scope = ?2)
-             ORDER BY updated_at DESC, observation_id ASC",
-        )?;
+             ORDER BY updated_at DESC, observation_id ASC"
+        ))?;
         let records = statement
             .query_map(
                 params![lineage_id, scope.map(|scope| scope.as_str())],
@@ -2193,14 +2318,16 @@ impl SelfModelStore for SqliteOperationalStore {
         now: OffsetDateTime,
     ) -> Result<RevisionedWrite<SelfObservationRecord>> {
         let mut connection = self.open_connection()?;
-        let transaction = connection.transaction()?;
+        // Take the write lock before reading, so two concurrent reviews of one observation are
+        // serialised: the second waits for the first to commit, then reads the new revision and
+        // is refused with it, rather than failing to upgrade a stale read snapshot.
+        connection.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = transaction
             .query_row(
-                "SELECT observation_id, lineage_id, status, scope, statement,
-                        behavioral_consequence, confidence, author, model, harness,
-                        evidence_json, counterevidence_json, supersedes_observation_id,
-                        revision, created_at, updated_at
-                 FROM self_observations WHERE observation_id = ?1",
+                &format!(
+                    "SELECT {SELF_OBSERVATION_COLUMNS} FROM self_observations WHERE observation_id = ?1"
+                ),
                 [observation_id],
                 decode_self_observation_row,
             )
@@ -2218,9 +2345,20 @@ impl SelfModelStore for SqliteOperationalStore {
         current.status = new_status;
         current.revision += 1;
         current.updated_at = now;
-        transaction.execute(
+        // Promotion makes an observation durable: it loses any provisional expiry. A retired or
+        // superseded observation keeps its expiry as a record of the trial it was on.
+        current.expires_at = match new_status {
+            SelfObservationStatus::Promoted | SelfObservationStatus::Candidate => None,
+            SelfObservationStatus::Provisional => {
+                Some(current.expires_at.unwrap_or(now + PROVISIONAL_OBSERVATION_TTL))
+            }
+            SelfObservationStatus::Superseded | SelfObservationStatus::Retired => {
+                current.expires_at
+            }
+        };
+        let updated = transaction.execute(
             "UPDATE self_observations
-             SET status = ?2, revision = ?3, updated_at = ?4
+             SET status = ?2, revision = ?3, updated_at = ?4, expires_at = ?6
              WHERE observation_id = ?1 AND revision = ?5",
             params![
                 observation_id,
@@ -2228,8 +2366,14 @@ impl SelfModelStore for SqliteOperationalStore {
                 current.revision,
                 encode_time(now),
                 expected_revision,
+                current.expires_at.map(encode_time),
             ],
         )?;
+        if updated != 1 {
+            return Err(StorageError::Invariant(format!(
+                "observation `{observation_id}` changed during its review"
+            )));
+        }
         insert_self_observation_review(
             &transaction,
             observation_id,
@@ -2246,11 +2390,9 @@ impl SelfModelStore for SqliteOperationalStore {
         {
             let superseded = transaction
                 .query_row(
-                    "SELECT observation_id, lineage_id, status, scope, statement,
-                            behavioral_consequence, confidence, author, model, harness,
-                            evidence_json, counterevidence_json, supersedes_observation_id,
-                            revision, created_at, updated_at
-                     FROM self_observations WHERE observation_id = ?1",
+                    &format!(
+                        "SELECT {SELF_OBSERVATION_COLUMNS} FROM self_observations WHERE observation_id = ?1"
+                    ),
                     [superseded_id],
                     decode_self_observation_row,
                 )
@@ -2265,33 +2407,43 @@ impl SelfModelStore for SqliteOperationalStore {
                     "superseded observation `{superseded_id}` belongs to another lineage"
                 )));
             }
-            if superseded.status != SelfObservationStatus::Promoted {
-                return Err(StorageError::Invariant(format!(
-                    "superseded observation `{superseded_id}` must currently be promoted"
-                )));
+            // A provisional predecessor can be retired on its own before its replacement is
+            // promoted. Its influence has already ended, so the promotion goes ahead and the
+            // retired row is left exactly as it is; the replacement keeps
+            // `supersedes_observation_id` as history.
+            if superseded.status != SelfObservationStatus::Retired {
+                if !matches!(
+                    superseded.status,
+                    SelfObservationStatus::Promoted | SelfObservationStatus::Provisional
+                ) {
+                    return Err(StorageError::Invariant(format!(
+                        "superseded observation `{superseded_id}` must currently be promoted or provisional"
+                    )));
+                }
+                let next_revision = superseded.revision + 1;
+                let updated = transaction.execute(
+                    "UPDATE self_observations
+                     SET status = 'superseded', revision = ?2, updated_at = ?3
+                     WHERE observation_id = ?1 AND status IN ('promoted', 'provisional')
+                       AND revision = ?4",
+                    params![superseded_id, next_revision, encode_time(now), superseded.revision],
+                )?;
+                if updated != 1 {
+                    return Err(StorageError::Invariant(format!(
+                        "superseded observation `{superseded_id}` changed before it could be superseded"
+                    )));
+                }
+                insert_self_observation_review(
+                    &transaction,
+                    superseded_id,
+                    next_revision,
+                    superseded.status,
+                    SelfObservationStatus::Superseded,
+                    reviewer,
+                    &format!("superseded by `{observation_id}`: {reason}"),
+                    now,
+                )?;
             }
-            let next_revision = superseded.revision + 1;
-            let updated = transaction.execute(
-                "UPDATE self_observations
-                 SET status = 'superseded', revision = ?2, updated_at = ?3
-                 WHERE observation_id = ?1 AND status = 'promoted' AND revision = ?4",
-                params![superseded_id, next_revision, encode_time(now), superseded.revision],
-            )?;
-            if updated != 1 {
-                return Err(StorageError::Invariant(format!(
-                    "superseded observation `{superseded_id}` changed before it could be superseded"
-                )));
-            }
-            insert_self_observation_review(
-                &transaction,
-                superseded_id,
-                next_revision,
-                superseded.status,
-                SelfObservationStatus::Superseded,
-                reviewer,
-                &format!("superseded by `{observation_id}`: {reason}"),
-                now,
-            )?;
         }
 
         transaction.commit()?;
@@ -2387,7 +2539,7 @@ impl ChangeLogStore for SqliteOperationalStore {
              LIMIT ?2",
         )?;
         statement
-            .query_map(params![encode_time(since), limit as i64], |row| {
+            .query_map(params![encode_change_time(since), limit as i64], |row| {
                 Ok(ChangeEvent {
                     event_type: row.get(0)?,
                     occurred_at: decode_time(row.get(1)?).map_err(|err| {
@@ -2444,7 +2596,7 @@ impl ChangeLogStore for SqliteOperationalStore {
     ) -> Result<ChangePage> {
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let after_seq = cursor.map_or(i64::MIN, |c| c.seq);
-        let since_ts = since.map(encode_time);
+        let since_ts = since.map(encode_change_time);
 
         let mut connection = self.open_connection()?;
         // One read transaction so the rows and `MAX(seq)` come from the same
@@ -2536,7 +2688,7 @@ pub(crate) fn append_event_in(
         params![
             change_id,
             event.event_type,
-            encode_time(event.occurred_at),
+            encode_change_time(event.occurred_at),
             event.entity_id,
             event.actor,
             event.details_json,
@@ -2597,7 +2749,7 @@ fn append_event_if_absent_inner(
         params![
             change_id,
             event.event_type,
-            encode_time(event.occurred_at),
+            encode_change_time(event.occurred_at),
             event.entity_id,
             event.actor,
             event.details_json,
@@ -2905,6 +3057,15 @@ pub(crate) fn encode_lease_time(value: OffsetDateTime) -> String {
         .unwrap_or_else(|_| encode_time(value))
 }
 
+/// Encode a `change_log.occurred_at` value, and every bound compared with that column, as
+/// UTC with a fixed nine-digit fraction (`2026-06-01T10:00:00.500000000Z`). The change-log
+/// queries compare and sort `occurred_at` as text, which is time order only when every value
+/// has the same width and offset. Migration `0015_change_log_fixed_width_occurred_at` rewrites
+/// older rows into this form. [`decode_time`] reads it, as it always has.
+fn encode_change_time(value: OffsetDateTime) -> String {
+    encode_lease_time(value.to_offset(time::UtcOffset::UTC))
+}
+
 pub(crate) fn decode_time(raw: String) -> Result<OffsetDateTime> {
     OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
         .map_err(|err| StorageError::Invariant(err.to_string()))
@@ -3003,6 +3164,12 @@ fn decode_lineage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentLineageR
     })
 }
 
+/// Column list every self-observation query selects, in the order
+/// [`decode_self_observation_row`] reads them.
+const SELF_OBSERVATION_COLUMNS: &str = "observation_id, lineage_id, status, scope, statement, \
+     behavioral_consequence, confidence, author, model, harness, evidence_json, \
+     counterevidence_json, supersedes_observation_id, revision, created_at, updated_at, expires_at";
+
 fn decode_self_observation_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<SelfObservationRecord> {
@@ -3055,6 +3222,17 @@ fn decode_self_observation_row(
                 Box::new(err),
             )
         })?,
+        expires_at: row
+            .get::<_, Option<String>>(16)?
+            .map(decode_time)
+            .transpose()
+            .map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    16,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?,
     })
 }
 
@@ -3136,12 +3314,14 @@ mod tests {
     use super::{
         ChangeCursor, ChangeEvent, ChangeLogStore, ChangePage, DiaryStore, EntityRegistryStore,
         GraphStore, IngestManifestStore, KnowledgeGraphStore, MIGRATIONS, MaintenanceLeaseStore,
-        SelfModelStore, SqliteOperationalStore, ToolStateStore, encode_lease_time,
+        SELF_OBSERVATION_COLUMNS, SelfModelStore, SqliteOperationalStore, ToolStateStore,
+        decode_time, encode_change_time,
+        encode_lease_time,
     };
     use crate::types::{
         ConfigEntry, EntityRecord, GraphDocument, IngestManifestEntry, IngestRunStatus,
-        KnowledgeGraphFact, LineageMigrationRecord, RevisionedWrite, SelfObservationRecord,
-        SelfObservationScope, SelfObservationStatus, ToolStateEntry,
+        KnowledgeGraphFact, LineageMigrationRecord, PROVISIONAL_OBSERVATION_TTL, RevisionedWrite,
+        SelfObservationRecord, SelfObservationScope, SelfObservationStatus, ToolStateEntry,
     };
     use agentpalace_core::{
         AuthenticatedOwner, DIARY_SUMMARY_MAX_CHARS, DrawerId, OwnerIdentity, PersistedProvenance,
@@ -4029,6 +4209,7 @@ mod tests {
             revision: 1,
             created_at: now,
             updated_at: now,
+            expires_at: None,
         };
         store.propose_self_observation(&first).unwrap();
         assert!(matches!(
@@ -4135,6 +4316,7 @@ mod tests {
             revision: 1,
             created_at: now,
             updated_at: now,
+            expires_at: None,
         };
         store.propose_self_observation(&first).unwrap();
         store
@@ -4196,6 +4378,634 @@ mod tests {
                 .status,
             SelfObservationStatus::Candidate
         );
+    }
+
+    fn provisional_test_store(now: OffsetDateTime) -> (tempfile::TempDir, SqliteOperationalStore) {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+        store
+            .set_lineage(
+                "dion-companion",
+                "Dion Companion",
+                "Provider-neutral collaborator",
+                true,
+                Some(0),
+                now,
+            )
+            .unwrap();
+        (tempdir, store)
+    }
+
+    fn provisional_observation(id: &str, proposed_at: OffsetDateTime) -> SelfObservationRecord {
+        SelfObservationRecord {
+            observation_id: id.to_owned(),
+            lineage_id: "dion-companion".to_owned(),
+            status: SelfObservationStatus::Provisional,
+            scope: SelfObservationScope::Lineage,
+            statement: format!("Provisional observation {id}."),
+            behavioral_consequence: "Try it in the next session.".to_owned(),
+            confidence: 0.6,
+            author: "codex".to_owned(),
+            model: None,
+            harness: None,
+            evidence: vec![format!("test:{id}")],
+            counterevidence: vec!["test:counter".to_owned()],
+            supersedes_observation_id: None,
+            revision: 1,
+            created_at: proposed_at,
+            updated_at: proposed_at,
+            expires_at: Some(proposed_at + PROVISIONAL_OBSERVATION_TTL),
+        }
+    }
+
+    fn review_history(
+        store: &SqliteOperationalStore,
+        observation_id: &str,
+    ) -> Vec<(i64, String, String)> {
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        conn.prepare(
+            "SELECT revision, prior_status, new_status FROM self_observation_reviews
+             WHERE observation_id = ?1 ORDER BY review_id",
+        )
+        .unwrap()
+        .query_map([observation_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn provisional_observations_store_expiry_and_lose_it_on_promotion() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+        assert_eq!(PROVISIONAL_OBSERVATION_TTL, Duration::days(14));
+
+        let trial = provisional_observation("selfobs-trial", now);
+        store.propose_self_observation(&trial).unwrap();
+        let stored = store.get_self_observation("selfobs-trial").unwrap().unwrap();
+        assert_eq!(stored, trial, "every field, including evidence and expiry, round-trips");
+        assert_eq!(stored.expires_at, Some(datetime!(2026-12-15 09:00:00 UTC)));
+        assert!(stored.is_active_provisional_at(now + Duration::days(13)));
+        assert!(!stored.is_expired_at(datetime!(2026-12-15 08:59:59 UTC)));
+        assert!(stored.is_expired_at(datetime!(2026-12-15 09:00:00 UTC)));
+        assert_eq!(stored.effective_status_at(now), "provisional");
+        assert_eq!(stored.effective_status_at(now + Duration::days(15)), "expired");
+
+        // A stale revision is refused and changes nothing.
+        assert_eq!(
+            store
+                .review_self_observation(
+                    "selfobs-trial",
+                    2,
+                    SelfObservationStatus::Promoted,
+                    "dion",
+                    "stale",
+                    now + Duration::hours(1),
+                )
+                .unwrap(),
+            RevisionedWrite::Conflict { actual_revision: Some(1) }
+        );
+        assert_eq!(store.get_self_observation("selfobs-trial").unwrap().unwrap(), trial);
+
+        let RevisionedWrite::Applied(promoted) = store
+            .review_self_observation(
+                "selfobs-trial",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "it helped",
+                now + Duration::hours(1),
+            )
+            .unwrap()
+        else {
+            panic!("promotion must apply");
+        };
+        assert_eq!(promoted.status, SelfObservationStatus::Promoted);
+        assert_eq!(promoted.expires_at, None, "durable observations have no expiry");
+        assert_eq!(promoted.revision, 2);
+        let reread = store.get_self_observation("selfobs-trial").unwrap().unwrap();
+        assert_eq!(reread, promoted);
+        assert_eq!(reread.evidence, trial.evidence);
+        assert_eq!(reread.counterevidence, trial.counterevidence);
+        assert_eq!(reread.author, trial.author);
+        assert!(!reread.is_expired_at(now + Duration::days(400)));
+        assert_eq!(
+            review_history(&store, "selfobs-trial"),
+            vec![(2, "provisional".to_owned(), "promoted".to_owned())]
+        );
+
+        // Retiring keeps the expiry as a record of the trial.
+        let other = provisional_observation("selfobs-retire", now);
+        store.propose_self_observation(&other).unwrap();
+        let RevisionedWrite::Applied(retired) = store
+            .review_self_observation(
+                "selfobs-retire",
+                1,
+                SelfObservationStatus::Retired,
+                "dion",
+                "did not help",
+                now + Duration::hours(2),
+            )
+            .unwrap()
+        else {
+            panic!("retirement must apply");
+        };
+        assert_eq!(retired.status, SelfObservationStatus::Retired);
+        assert_eq!(retired.expires_at, other.expires_at);
+        assert!(!retired.is_expired_at(now + Duration::days(30)), "only provisional rows expire");
+    }
+
+    #[test]
+    fn provisional_status_requires_an_expiry_and_durable_status_forbids_one() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+        let missing_expiry =
+            SelfObservationRecord { expires_at: None, ..provisional_observation("selfobs-a", now) };
+        assert!(store.propose_self_observation(&missing_expiry).is_err());
+        let promoted_with_expiry = SelfObservationRecord {
+            status: SelfObservationStatus::Promoted,
+            ..provisional_observation("selfobs-b", now)
+        };
+        assert!(store.propose_self_observation(&promoted_with_expiry).is_err());
+        let candidate_with_expiry = SelfObservationRecord {
+            status: SelfObservationStatus::Candidate,
+            ..provisional_observation("selfobs-c", now)
+        };
+        assert!(store.propose_self_observation(&candidate_with_expiry).is_err());
+    }
+
+    #[test]
+    fn expired_provisional_observations_keep_their_row_and_can_still_be_reviewed() {
+        let proposed_at = datetime!(2026-11-01 09:00:00 UTC);
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(proposed_at);
+        for id in ["selfobs-expired-promote", "selfobs-expired-retire"] {
+            store.propose_self_observation(&provisional_observation(id, proposed_at)).unwrap();
+        }
+        let expired = store.get_self_observation("selfobs-expired-promote").unwrap().unwrap();
+        assert_eq!(expired.status, SelfObservationStatus::Provisional, "expiry rewrites nothing");
+        assert!(expired.is_expired_at(now));
+        assert_eq!(expired.effective_status_at(now), "expired");
+
+        let RevisionedWrite::Applied(promoted) = store
+            .review_self_observation(
+                "selfobs-expired-promote",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "worth keeping after all",
+                now,
+            )
+            .unwrap()
+        else {
+            panic!("an expired observation can be promoted");
+        };
+        assert_eq!(promoted.expires_at, None);
+        assert_eq!(promoted.effective_status_at(now), "promoted");
+
+        let RevisionedWrite::Applied(retired) = store
+            .review_self_observation(
+                "selfobs-expired-retire",
+                1,
+                SelfObservationStatus::Retired,
+                "dion",
+                "lapsed experiment",
+                now,
+            )
+            .unwrap()
+        else {
+            panic!("an expired observation can be retired");
+        };
+        assert_eq!(retired.effective_status_at(now), "retired");
+    }
+
+    #[test]
+    fn concurrent_reviews_of_one_provisional_observation_have_one_winner() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+        for round in 0..5 {
+            let id = format!("selfobs-race-{round}");
+            store.propose_self_observation(&provisional_observation(&id, now)).unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles = [SelfObservationStatus::Promoted, SelfObservationStatus::Retired]
+                .into_iter()
+                .map(|status| {
+                    let store = store.clone();
+                    let barrier = barrier.clone();
+                    let id = id.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        store
+                            .review_self_observation(
+                                &id,
+                                1,
+                                status,
+                                "racer",
+                                "concurrent review",
+                                now + Duration::minutes(1),
+                            )
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let results =
+                handles.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>();
+            let applied = results
+                .iter()
+                .filter_map(|result| match result {
+                    RevisionedWrite::Applied(record) => Some(record.clone()),
+                    RevisionedWrite::Conflict { .. } => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(applied.len(), 1, "exactly one review wins: {results:?}");
+            assert!(
+                results.iter().any(
+                    |result| *result == RevisionedWrite::Conflict { actual_revision: Some(2) }
+                ),
+                "the loser is refused with the current revision: {results:?}"
+            );
+            let stored = store.get_self_observation(&id).unwrap().unwrap();
+            assert_eq!(stored.status, applied[0].status);
+            assert_eq!(stored.revision, 2);
+            assert_eq!(review_history(&store, &id).len(), 1);
+        }
+    }
+
+    #[test]
+    fn promoting_a_replacement_supersedes_a_provisional_or_a_durable_observation() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+
+        // Replacement of a provisional observation.
+        store.propose_self_observation(&provisional_observation("selfobs-p", now)).unwrap();
+        store
+            .propose_self_observation(&SelfObservationRecord {
+                supersedes_observation_id: Some("selfobs-p".to_owned()),
+                ..provisional_observation("selfobs-p2", now + Duration::minutes(1))
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_self_observation("selfobs-p").unwrap().unwrap().status,
+            SelfObservationStatus::Provisional,
+            "proposing a replacement supersedes nothing until it is promoted"
+        );
+        store
+            .review_self_observation(
+                "selfobs-p2",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "revised wording",
+                now + Duration::minutes(2),
+            )
+            .unwrap();
+        let replaced = store.get_self_observation("selfobs-p").unwrap().unwrap();
+        assert_eq!(replaced.status, SelfObservationStatus::Superseded);
+        assert_eq!(replaced.revision, 2);
+        assert_eq!(
+            review_history(&store, "selfobs-p"),
+            vec![(2, "provisional".to_owned(), "superseded".to_owned())]
+        );
+
+        // Replacement of a durable observation, by a provisional replacement.
+        store
+            .propose_self_observation(&SelfObservationRecord {
+                supersedes_observation_id: Some("selfobs-p2".to_owned()),
+                ..provisional_observation("selfobs-p3", now + Duration::minutes(3))
+            })
+            .unwrap();
+        store
+            .review_self_observation(
+                "selfobs-p3",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "more precise again",
+                now + Duration::minutes(4),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_self_observation("selfobs-p2").unwrap().unwrap().status,
+            SelfObservationStatus::Superseded
+        );
+        let durable = store
+            .list_self_observations("dion-companion", &[SelfObservationStatus::Promoted], 10)
+            .unwrap();
+        assert_eq!(
+            durable.iter().map(|record| record.observation_id.as_str()).collect::<Vec<_>>(),
+            vec!["selfobs-p3"]
+        );
+
+        // Retiring a provisional replacement leaves the durable observation in place.
+        store
+            .propose_self_observation(&SelfObservationRecord {
+                supersedes_observation_id: Some("selfobs-p3".to_owned()),
+                ..provisional_observation("selfobs-p4", now + Duration::minutes(5))
+            })
+            .unwrap();
+        store
+            .review_self_observation(
+                "selfobs-p4",
+                1,
+                SelfObservationStatus::Retired,
+                "dion",
+                "the old wording was better",
+                now + Duration::minutes(6),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_self_observation("selfobs-p3").unwrap().unwrap().status,
+            SelfObservationStatus::Promoted
+        );
+    }
+
+    fn rendered_rows(conn: &rusqlite::Connection, sql: &str, columns: usize) -> Vec<Vec<String>> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|index| {
+                        row.get::<_, rusqlite::types::Value>(index)
+                            .map(|value| format!("{value:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A provisional predecessor retired on its own must not block promotion of the observation
+    /// that names it: the replacement is promoted and the retired row is left untouched.
+    #[test]
+    fn promoting_a_replacement_of_a_retired_provisional_leaves_the_predecessor_untouched() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+        store.propose_self_observation(&provisional_observation("selfobs-a", now)).unwrap();
+        store
+            .propose_self_observation(&SelfObservationRecord {
+                supersedes_observation_id: Some("selfobs-a".to_owned()),
+                ..provisional_observation("selfobs-b", now + Duration::minutes(1))
+            })
+            .unwrap();
+        store
+            .review_self_observation(
+                "selfobs-a",
+                1,
+                SelfObservationStatus::Retired,
+                "dion",
+                "the first experiment did not help",
+                now + Duration::minutes(2),
+            )
+            .unwrap();
+
+        let snapshot = |store: &SqliteOperationalStore| {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            let row = rendered_rows(
+                &conn,
+                &format!(
+                    "SELECT {SELF_OBSERVATION_COLUMNS} FROM self_observations
+                     WHERE observation_id = 'selfobs-a'"
+                ),
+                17,
+            );
+            let reviews = rendered_rows(
+                &conn,
+                "SELECT review_id, observation_id, revision, prior_status, new_status, reviewer,
+                        reason, reviewed_at
+                 FROM self_observation_reviews WHERE observation_id = 'selfobs-a'
+                 ORDER BY review_id",
+                8,
+            );
+            (row, reviews)
+        };
+        let before = snapshot(&store);
+        assert_eq!(before.1.len(), 1);
+
+        let RevisionedWrite::Applied(promoted) = store
+            .review_self_observation(
+                "selfobs-b",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "the revised experiment helped",
+                now + Duration::minutes(3),
+            )
+            .unwrap()
+        else {
+            panic!("promotion must apply");
+        };
+        assert_eq!(promoted.status, SelfObservationStatus::Promoted);
+        assert_eq!(promoted.expires_at, None);
+        assert_eq!(promoted.supersedes_observation_id.as_deref(), Some("selfobs-a"));
+        assert_eq!(snapshot(&store), before, "the retired predecessor is left exactly as it is");
+        let retired = store.get_self_observation("selfobs-a").unwrap().unwrap();
+        assert_eq!(retired.status, SelfObservationStatus::Retired);
+        assert_eq!(retired.revision, 2);
+        assert_eq!(
+            review_history(&store, "selfobs-b"),
+            vec![(2, "provisional".to_owned(), "promoted".to_owned())]
+        );
+    }
+
+    /// Today's behaviour, kept on purpose: a replacement whose predecessor was already
+    /// superseded by another promoted replacement cannot be promoted, and nothing changes.
+    #[test]
+    fn promoting_a_second_replacement_of_an_already_superseded_observation_is_refused() {
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        let (_tempdir, store) = provisional_test_store(now);
+        store.propose_self_observation(&provisional_observation("selfobs-a", now)).unwrap();
+        for id in ["selfobs-b", "selfobs-c"] {
+            store
+                .propose_self_observation(&SelfObservationRecord {
+                    supersedes_observation_id: Some("selfobs-a".to_owned()),
+                    ..provisional_observation(id, now + Duration::minutes(1))
+                })
+                .unwrap();
+        }
+        store
+            .review_self_observation(
+                "selfobs-b",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "first replacement",
+                now + Duration::minutes(2),
+            )
+            .unwrap();
+        let error = store
+            .review_self_observation(
+                "selfobs-c",
+                1,
+                SelfObservationStatus::Promoted,
+                "dion",
+                "second replacement",
+                now + Duration::minutes(3),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::Invariant(message) if message.contains("must currently be promoted or provisional")
+        ));
+        let second = store.get_self_observation("selfobs-c").unwrap().unwrap();
+        assert_eq!(second.status, SelfObservationStatus::Provisional);
+        assert_eq!(second.revision, 1);
+        assert!(review_history(&store, "selfobs-c").is_empty());
+    }
+
+    /// 0016 rebuilds both observation tables: existing candidate, promoted, superseded and
+    /// retired rows and their review history are copied unchanged, nothing is activated, and
+    /// foreign keys still hold.
+    #[test]
+    fn provisional_observation_migration_leaves_existing_rows_unchanged() {
+        const OBSERVATIONS: &str = "SELECT observation_id, lineage_id, status, scope, statement,
+                behavioral_consequence, confidence, author, model, harness, evidence_json,
+                counterevidence_json, supersedes_observation_id, revision, created_at, updated_at
+            FROM self_observations ORDER BY observation_id";
+        const REVIEWS: &str = "SELECT review_id, observation_id, revision, prior_status,
+                new_status, reviewer, reason, reviewed_at
+            FROM self_observation_reviews ORDER BY review_id";
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        let pre = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0016_provisional_self_observations")
+            .unwrap();
+        store.ensure_schema_with_migrations(&MIGRATIONS[..pre]).unwrap();
+
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute(
+            "INSERT INTO agent_lineages
+                 (lineage_id, display_name, description, revision, is_default, created_at, updated_at)
+             VALUES ('old-lineage', 'Old', 'Before 0016', 1, 1,
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        for (id, status, supersedes, revision) in [
+            ("obs-old-durable", "superseded", None, 3),
+            ("obs-candidate", "candidate", None, 1),
+            ("obs-promoted", "promoted", Some("obs-old-durable"), 2),
+            ("obs-retired", "retired", None, 2),
+        ] {
+            conn.execute(
+                "INSERT INTO self_observations (
+                     observation_id, lineage_id, status, scope, statement, behavioral_consequence,
+                     confidence, author, model, harness, evidence_json, counterevidence_json,
+                     supersedes_observation_id, revision, created_at, updated_at
+                 ) VALUES (?1, 'old-lineage', ?2, 'lineage', 'statement ' || ?1, 'consequence',
+                           0.7, 'codex', 'model-a', NULL, '[\"e1\"]', '[\"c1\"]', ?3, ?4,
+                           '2026-01-02T00:00:00Z', '2026-01-03T00:00:00.5Z')",
+                rusqlite::params![id, status, supersedes, revision],
+            )
+            .unwrap();
+        }
+        for (id, revision, prior, new) in [
+            ("obs-old-durable", 2, "candidate", "promoted"),
+            ("obs-promoted", 2, "candidate", "promoted"),
+            ("obs-old-durable", 3, "promoted", "superseded"),
+            ("obs-retired", 2, "candidate", "retired"),
+        ] {
+            conn.execute(
+                "INSERT INTO self_observation_reviews
+                     (observation_id, revision, prior_status, new_status, reviewer, reason, reviewed_at)
+                 VALUES (?1, ?2, ?3, ?4, 'dion', 'historic', '2026-01-03T00:00:00Z')",
+                rusqlite::params![id, revision, prior, new],
+            )
+            .unwrap();
+        }
+        let observations_before = rendered_rows(&conn, OBSERVATIONS, 16);
+        let reviews_before = rendered_rows(&conn, REVIEWS, 8);
+        assert_eq!(observations_before.len(), 4);
+        assert_eq!(reviews_before.len(), 4);
+        drop(conn);
+
+        store.ensure_schema().unwrap();
+
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        assert_eq!(rendered_rows(&conn, OBSERVATIONS, 16), observations_before);
+        assert_eq!(rendered_rows(&conn, REVIEWS, 8), reviews_before);
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM self_observations WHERE expires_at IS NOT NULL"),
+            0,
+            "no existing row gains an expiry"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM self_observations WHERE status = 'provisional'"),
+            0,
+            "nothing historical is activated"
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN
+                     ('self_observations_pre_0016', 'self_observation_reviews_pre_0016')"
+            ),
+            0,
+            "the old tables are dropped"
+        );
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_self_observations_lineage_status'
+                   AND tbl_name = 'self_observations'"
+            ),
+            1
+        );
+        // The review table's foreign key points at the rebuilt observation table.
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO self_observation_reviews
+                     (observation_id, revision, prior_status, new_status, reviewer, reason, reviewed_at)
+                 VALUES ('missing', 1, 'candidate', 'retired', 'x', 'x', '2026-01-04T00:00:00Z')",
+                [],
+            )
+            .is_err()
+        );
+        drop(conn);
+
+        // The store reads the old rows with their states intact.
+        let read = |id: &str| store.get_self_observation(id).unwrap().unwrap();
+        assert_eq!(read("obs-candidate").status, SelfObservationStatus::Candidate);
+        assert_eq!(read("obs-promoted").status, SelfObservationStatus::Promoted);
+        assert_eq!(read("obs-promoted").expires_at, None);
+        assert_eq!(read("obs-old-durable").status, SelfObservationStatus::Superseded);
+        assert_eq!(read("obs-retired").status, SelfObservationStatus::Retired);
+
+        // A pre-migration candidate still reviews as before, and new review ids follow the old.
+        let now = datetime!(2026-12-01 09:00:00 UTC);
+        assert!(matches!(
+            store
+                .review_self_observation(
+                    "obs-candidate",
+                    1,
+                    SelfObservationStatus::Promoted,
+                    "dion",
+                    "after the upgrade",
+                    now,
+                )
+                .unwrap(),
+            RevisionedWrite::Applied(_)
+        ));
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        let max_review_id: i64 = conn
+            .query_row("SELECT MAX(review_id) FROM self_observation_reviews", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(max_review_id, 5);
+        drop(conn);
+
+        // And the upgraded palace accepts provisional observations.
+        store
+            .propose_self_observation(&SelfObservationRecord {
+                lineage_id: "old-lineage".to_owned(),
+                ..provisional_observation("obs-new-provisional", now)
+            })
+            .unwrap();
+        assert_eq!(read("obs-new-provisional").status, SelfObservationStatus::Provisional);
     }
 
     #[test]
@@ -5022,5 +5832,164 @@ INSERT INTO diary_summaries (entry_id, summary) VALUES ('diary/long', 'x' || 'y'
             .unwrap();
         assert_eq!(recorded, 1);
         assert_eq!(store.get_recent_changes(10).unwrap().len(), 1);
+    }
+
+    fn occurred_at_values(store: &SqliteOperationalStore) -> Vec<(i64, String)> {
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        conn.prepare("SELECT seq, occurred_at FROM change_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The fixed-width form is UTC with nine fraction digits, whatever the input's offset or
+    /// precision, and the RFC 3339 decoder (unchanged since the first release, so also the one
+    /// an older binary uses) reads it back to the same instant.
+    #[test]
+    fn change_time_encoding_is_fixed_width_utc_and_decodes_to_the_same_instant() {
+        for (value, encoded) in [
+            (datetime!(2026-06-01 10:00:00 UTC), "2026-06-01T10:00:00.000000000Z"),
+            (datetime!(2026-06-01 10:00:00.5 UTC), "2026-06-01T10:00:00.500000000Z"),
+            (datetime!(2026-06-01 10:00:00.123456789 UTC), "2026-06-01T10:00:00.123456789Z"),
+            (datetime!(2026-06-01 12:00:00.25 +02:00), "2026-06-01T10:00:00.250000000Z"),
+            (datetime!(2026-06-01 00:30:00 +01:00), "2026-05-31T23:30:00.000000000Z"),
+        ] {
+            assert_eq!(encode_change_time(value), encoded);
+            assert_eq!(decode_time(encoded.to_owned()).unwrap(), value);
+        }
+    }
+
+    /// Issue #215: a whole-second `since` must not drop an event stamped later in that same
+    /// second. As text, `…10:00:00.5Z` sorts below `…10:00:00Z`.
+    #[test]
+    fn whole_second_since_returns_later_fractional_event_in_the_same_second() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+        store.append_event(&change_event("before", datetime!(2026-06-01 09:59:59.9 UTC))).unwrap();
+        store.append_event(&change_event("exact", datetime!(2026-06-01 10:00:00 UTC))).unwrap();
+        store.append_event(&change_event("half", datetime!(2026-06-01 10:00:00.5 UTC))).unwrap();
+
+        let since = datetime!(2026-06-01 10:00:00 UTC);
+        let ids =
+            |events: &[ChangeEvent]| events.iter().map(|e| e.entity_id.clone()).collect::<Vec<_>>();
+
+        // `get_changes_since` is strict (`>`).
+        assert_eq!(ids(&store.get_changes_since(since, 50).unwrap()), vec!["entity_half"]);
+        // `get_changes_page` is inclusive (`>=`).
+        let page = store.get_changes_page(Some(since), None, 50).unwrap();
+        assert_eq!(ids(&page.events), vec!["entity_exact", "entity_half"]);
+
+        // The same instant spelled with another offset is the same bound.
+        let offset_since = datetime!(2026-06-01 12:00:00 +02:00);
+        assert_eq!(ids(&store.get_changes_since(offset_since, 50).unwrap()), vec!["entity_half"]);
+        let page = store.get_changes_page(Some(offset_since), None, 50).unwrap();
+        assert_eq!(ids(&page.events), vec!["entity_exact", "entity_half"]);
+    }
+
+    /// Issue #215: events within one second whose fractions have different widths come back
+    /// in time order from both timestamp-ordered queries, whatever their commit order.
+    #[test]
+    fn events_within_one_second_with_different_fraction_widths_sort_in_time_order() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        store.ensure_schema().unwrap();
+        // Commit order deliberately differs from time order.
+        for (name, at) in [
+            ("d7", datetime!(2026-06-01 10:00:00.1234567 UTC)),
+            ("d0", datetime!(2026-06-01 10:00:00 UTC)),
+            ("d9", datetime!(2026-06-01 10:00:00.123456789 UTC)),
+            ("d1", datetime!(2026-06-01 10:00:00.1 UTC)),
+            ("d6", datetime!(2026-06-01 10:00:00.123456 UTC)),
+        ] {
+            store.append_event(&change_event(name, at)).unwrap();
+        }
+        let time_order = vec!["entity_d0", "entity_d1", "entity_d6", "entity_d7", "entity_d9"];
+        let ids =
+            |events: &[ChangeEvent]| events.iter().map(|e| e.entity_id.clone()).collect::<Vec<_>>();
+
+        let since = store.get_changes_since(datetime!(2026-06-01 09:00:00 UTC), 50).unwrap();
+        assert_eq!(ids(&since), time_order);
+        // A limit keeps the earliest events.
+        let since = store.get_changes_since(datetime!(2026-06-01 09:00:00 UTC), 2).unwrap();
+        assert_eq!(ids(&since), time_order[..2]);
+
+        assert_eq!(ids(&store.get_recent_changes(50).unwrap()), time_order);
+        // A limit keeps the latest events.
+        assert_eq!(ids(&store.get_recent_changes(2).unwrap()), time_order[3..]);
+    }
+
+    /// Migration 0015 rewrites every variable-width `occurred_at` to the fixed-width form,
+    /// keeps each instant, leaves other columns and `seq` alone, and is a no-op when run again.
+    #[test]
+    fn fixed_width_occurred_at_migration_rewrites_every_variable_width_form() {
+        let tempdir = tempdir().unwrap();
+        let store = SqliteOperationalStore::new(tempdir.path().join("storage.sqlite3"));
+        let pre = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0015_change_log_fixed_width_occurred_at")
+            .unwrap();
+        store.ensure_schema_with_migrations(&MIGRATIONS[..pre]).unwrap();
+
+        let rows = [
+            ("2026-06-01T10:00:00Z", "2026-06-01T10:00:00.000000000Z"),
+            ("2026-06-01T10:00:00.5Z", "2026-06-01T10:00:00.500000000Z"),
+            ("2026-06-01T10:00:00.123456Z", "2026-06-01T10:00:00.123456000Z"),
+            ("2026-06-01T10:00:00.1234567Z", "2026-06-01T10:00:00.123456700Z"),
+            ("2026-06-01T10:00:00.123456789Z", "2026-06-01T10:00:00.123456789Z"),
+            // Not written by any AgentPalace encoder, but valid RFC 3339: normalised to UTC.
+            ("2026-06-01T00:30:00.25+01:00", "2026-05-31T23:30:00.250000000Z"),
+            // Not RFC 3339: left untouched rather than guessed at.
+            ("1780308000", "1780308000"),
+        ];
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        for (index, (stored, _)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO change_log (change_id, event_type, occurred_at, entity_id, actor)
+                 VALUES (?1, 'drawer_added', ?2, ?1, 'alice')",
+                rusqlite::params![format!("c{index}"), stored],
+            )
+            .unwrap();
+        }
+        let before = occurred_at_values(&store);
+        drop(conn);
+
+        store.ensure_schema().unwrap();
+
+        let after = occurred_at_values(&store);
+        assert_eq!(after.len(), rows.len());
+        for (((seq_before, stored), (seq_after, rewritten)), (_, expected)) in
+            before.iter().zip(&after).zip(&rows)
+        {
+            assert_eq!(seq_before, seq_after, "seq is unchanged");
+            assert_eq!(rewritten, expected, "rewrite of {stored}");
+            if let Ok(instant) = decode_time(stored.clone()) {
+                assert_eq!(decode_time(rewritten.clone()).unwrap(), instant, "{stored}");
+            }
+        }
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        let actors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM change_log WHERE actor = 'alice'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(actors, rows.len() as i64, "other columns are kept");
+
+        // Running the migration's SQL again changes nothing.
+        let (_, sql) = MIGRATIONS[pre];
+        conn.execute_batch(sql).unwrap();
+        assert_eq!(conn.changes(), 0, "re-running the rewrite updates no row");
+        assert_eq!(occurred_at_values(&store), after);
+
+        // The queries see the rewritten rows in time order. The undecodable row is removed
+        // first: it fails to decode before and after the migration alike.
+        conn.execute("DELETE FROM change_log WHERE change_id = 'c6'", []).unwrap();
+        drop(conn);
+        let recent = store.get_recent_changes(50).unwrap();
+        let ids: Vec<&str> = recent.iter().map(|e| e.entity_id.as_str()).collect();
+        // c5 is 23:30 the day before; then .0, .123456, .1234567, .123456789, .5.
+        assert_eq!(ids, vec!["c5", "c0", "c2", "c3", "c4", "c1"]);
     }
 }
