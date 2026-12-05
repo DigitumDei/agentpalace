@@ -1,6 +1,6 @@
 {
   "mempalace_add_drawer": {
-    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in mempalace_check_duplicate. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
+    "description": "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in mempalace_check_duplicate. When an exact copy is a local drawer in another wing, the refusal's `hint` says to move that drawer with mempalace_move_drawer instead. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
     "input_schema": {
       "properties": {
         "added_by": {
@@ -177,9 +177,13 @@
     }
   },
   "mempalace_find_tunnels": {
-    "description": "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Local palace only; not federated in v1.",
+    "description": "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Each tunnel carries `origin` (`mined` when every drawer in the room was written by repository mining, otherwise `curated`). Ordered curated before mined, then by number of wings descending, drawer count descending, and room name. Local palace only; not federated in v1.",
     "input_schema": {
       "properties": {
+        "include_mined": {
+          "description": "Include mined directory-room tunnels, listed after curated ones (default: true)",
+          "type": "boolean"
+        },
         "wing_a": {
           "description": "First wing (optional)",
           "type": "string"
@@ -230,14 +234,19 @@
     }
   },
   "mempalace_graph_stats": {
-    "description": "Palace graph overview: total rooms, tunnel connections, edges between wings. Local palace only; not federated in v1.",
+    "description": "Palace graph overview: total rooms, tunnel connections, edges between wings. `top_tunnels` lists up to 10 curated tunnels by default (most wings first); pass `include_mined: true` to rank mined directory-room tunnels too, after the curated ones. `mined_rooms` and `mined_tunnel_rooms` count the rooms whose drawers were all written by repository mining; `total_rooms`, `tunnel_rooms` and `total_edges` always count every room. Local palace only; not federated in v1.",
     "input_schema": {
-      "properties": {},
+      "properties": {
+        "include_mined": {
+          "description": "Let mined directory-room tunnels appear in `top_tunnels`, after curated ones (default: false)",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     }
   },
   "mempalace_identity_packet": {
-    "description": "Compile the identity constitution, stable lineage, reviewed self-observations, and recent model/harness migrations into a portable identity packet. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
+    "description": "Compile the identity constitution, stable lineage, durable (promoted) self-observations, provisional self-observations, and recent model/harness migrations into a portable identity packet. Provisional observations are in their own section, each labelled tentative with its expires_at, newest first and at most provisional_limit of them; the section reports how many active ones were omitted and how many expired without review. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
     "input_schema": {
       "properties": {
         "agent_name": {
@@ -249,7 +258,11 @@
           "type": "string"
         },
         "include_candidates": {
-          "description": "Include unreviewed candidates in a separate section (default false)",
+          "description": "Include unreviewed candidates in a separate section (default false). Provisional observations are included either way",
+          "type": "boolean"
+        },
+        "include_expired": {
+          "description": "Also list expired provisional observations, labelled expired, so they can be promoted or retired (default false). They never shape the packet",
           "type": "boolean"
         },
         "migration_limit": {
@@ -262,6 +275,10 @@
         },
         "observation_limit": {
           "description": "Max promoted observations and, separately, candidates before runtime filtering (default 20, max 50)",
+          "type": "integer"
+        },
+        "provisional_limit": {
+          "description": "Max active provisional observations shown, newest first (default 10, max 50)",
           "type": "integer"
         }
       },
@@ -579,7 +596,7 @@
     }
   },
   "mempalace_self_observation_propose": {
-    "description": "Propose an evidence-backed candidate observation about a persistent agent lineage. Candidates do not shape the compiled identity packet until promoted through explicit review. Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
+    "description": "Propose an evidence-backed observation about a persistent agent lineage. By default the observation is provisional: it is active as tentative guidance in the next identity packet and wake-up compiled from this palace, without a separate promotion, until it is retired, promoted, or expires 14 days after it was proposed. It does not reach contexts that are already running; apply it yourself in the current session if it helps. Review it with mempalace_self_observation_review: retire to stop its influence, promote to make it durable. Pass provisional: false to file a plain candidate that stays out of the default packet until promoted (older clients that omit the argument now get a provisional observation). Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
     "input_schema": {
       "properties": {
         "author": {
@@ -587,7 +604,7 @@
           "type": "string"
         },
         "behavioral_consequence": {
-          "description": "How this should change future behavior if promoted",
+          "description": "How this should change future behavior while it is active",
           "type": "string"
         },
         "confidence": {
@@ -623,6 +640,10 @@
           "description": "Model associated with the observation (required with engine scope unless harness is provided)",
           "type": "string"
         },
+        "provisional": {
+          "description": "true (default): active as tentative guidance from the next packet until retired, promoted, or 14 days pass. false: a plain candidate, excluded from the default packet until promoted",
+          "type": "boolean"
+        },
         "scope": {
           "description": "Applicability scope (default lineage)",
           "enum": [
@@ -637,7 +658,7 @@
           "type": "string"
         },
         "supersedes_observation_id": {
-          "description": "Older observation to supersede if this candidate is promoted",
+          "description": "Promoted or provisional observation of the same lineage that this one replaces; it is marked superseded when this observation is promoted, and stays as it is until then",
           "type": "string"
         }
       },
@@ -653,11 +674,11 @@
     }
   },
   "mempalace_self_observation_review": {
-    "description": "Review a candidate self-observation and either promote it into the compiled identity packet or retire it. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another.",
+    "description": "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction; if that observation was already retired it is left as it is. The response's supersession member reports the outcome (superseded or already_retired). retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
     "input_schema": {
       "properties": {
         "decision": {
-          "description": "Review outcome",
+          "description": "promote: make it durable (no expiry). retire: stop its influence from the next packet",
           "enum": [
             "promote",
             "retire"
@@ -670,7 +691,7 @@
           "type": "integer"
         },
         "observation_id": {
-          "description": "Candidate observation to review",
+          "description": "Provisional (active or expired) or candidate observation to review",
           "type": "string"
         },
         "reason": {
@@ -705,9 +726,17 @@
     }
   },
   "mempalace_traverse": {
-    "description": "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Local palace only; not federated in v1.",
+    "description": "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Returns an array of steps; the first is the start room (hop 0). Each step carries `origin`: `mined` when every drawer in the room was written by repository mining (a directory-room), otherwise `curated`. Within each hop, curated rooms come before mined ones, then rooms sharing more wings with the room they were reached from (`connected_via`), then rooms spanning more wings, then larger drawer counts, then name. At most `limit` steps are returned, the start room included; when steps are cut, the start step carries `omitted` with how many. Local palace only; not federated in v1.",
     "input_schema": {
       "properties": {
+        "include_mined": {
+          "description": "List and walk through mined directory-rooms, after curated rooms within each hop (default: true). When false, only curated rooms are listed and walked; the start room is always listed.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum steps returned, the start room included (default: 50, clamped to 1-200)",
+          "type": "integer"
+        },
         "max_hops": {
           "description": "How many connections to follow (default: 2)",
           "type": "integer"

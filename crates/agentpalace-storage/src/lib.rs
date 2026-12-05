@@ -7,6 +7,7 @@ mod engine;
 mod error;
 mod lance;
 mod maintenance;
+mod moves;
 mod outbox;
 mod receipt;
 mod replicated_ingest;
@@ -46,6 +47,10 @@ pub use maintenance::{
     MaintenanceAbortReason, MaintenanceOutcome, MaintenanceRunStatus, MaintenanceRunSummary,
     MaintenanceSettings, MaintenanceSkipReason, MaintenanceTier, MaintenanceTierResult,
 };
+pub use moves::{
+    DrawerMove, EVENT_DRAWER_MOVED, MOVABLE_INGEST_MODES, MoveDrawerOutcome, MoveRejection,
+    NotMovableReason, not_movable_reason,
+};
 pub use outbox::{
     NewOutboxOperation, OUTBOX_CANCELLABLE_STATE_REQUIRED, OUTBOX_LEASE_DURATION_OUT_OF_RANGE,
     OUTBOX_LEASE_HAS_EXPIRED, OUTBOX_LEASE_HELD_BY_ANOTHER_WORKER, OUTBOX_ONLY_LEASE_OWNER,
@@ -71,8 +76,9 @@ pub use sqlite::{
 pub use types::{
     AgentLineageRecord, ConfigEntry, DrawerFilter, DrawerMatch, DrawerStore, DuplicateStrategy,
     EntityRecord, GraphDocument, IngestCommitRequest, IngestFileRecord, IngestManifestEntry,
-    IngestRun, IngestRunStatus, KnowledgeGraphFact, LineageMigrationRecord, RetryableRun,
-    RevisionedWrite, SearchRequest, SelfObservationRecord, SelfObservationScope,
+    IngestRun, IngestRunStatus, KnowledgeGraphFact, LineageMigrationRecord,
+    PROVISIONAL_OBSERVATION_TTL, RetryableRun, RevisionedWrite, RoomGraphRow, SearchRequest,
+    SelfObservationRecord, SelfObservationScope,
     SelfObservationStatus, StorageLayout, ToolStateEntry,
 };
 

@@ -11,12 +11,13 @@
 //! The per-tool config mechanisms (paths, schemas, CLI commands) were verified
 //! against each tool's official documentation; see the PR for sources.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use agentpalace_mcp::McpProfile;
 use serde_json::{Value, json};
 
 /// All tool keys handled by `setup`, in display order.
@@ -32,6 +33,86 @@ pub struct SetupOptions {
     pub dry_run: bool,
     /// Restrict to these tool keys (case-insensitive). `None` = all.
     pub only: Option<Vec<String>>,
+    /// MCP profile to register. `Full` writes today's `serve --stdio` registration; any other
+    /// profile appends `--mcp-profile <name>` to it.
+    pub mcp_profile: McpProfile,
+}
+
+/// The command a harness launches: the executable plus `serve --stdio`, and
+/// `--mcp-profile <name>` when the profile is not `full`.
+#[derive(Debug, Clone)]
+struct Launch {
+    mcp: String,
+    profile: McpProfile,
+}
+
+impl Launch {
+    fn new(mcp: impl Into<String>, profile: McpProfile) -> Self {
+        Self { mcp: mcp.into(), profile }
+    }
+
+    /// Whether a non-default profile adds arguments to the registration.
+    fn restricted(&self) -> bool {
+        self.profile != McpProfile::Full
+    }
+
+    /// Arguments after the executable.
+    fn args(&self) -> Vec<&'static str> {
+        let mut args = vec!["serve", "--stdio"];
+        if self.restricted() {
+            args.extend(["--mcp-profile", self.profile.as_str()]);
+        }
+        args
+    }
+
+    /// Executable and arguments as one display line, for dry-run text.
+    fn command_line(&self) -> String {
+        std::iter::once(self.mcp.as_str()).chain(self.args()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// `<harness> mcp add ... -- <exe> <args>` argument vector.
+    fn add_args<'a>(&'a self, prefix: &[&'a str]) -> Vec<&'a str> {
+        let mut args = prefix.to_vec();
+        args.push("--");
+        args.push(self.mcp.as_str());
+        args.extend(self.args());
+        args
+    }
+}
+
+/// Where `setup` looks for harnesses and their config files. Read from the process
+/// environment in production; tests supply a temporary home.
+#[derive(Debug, Clone)]
+struct SetupEnv {
+    home: Option<PathBuf>,
+    config_home: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+    path: Option<OsString>,
+    wsl_root: Option<PathBuf>,
+    /// Whether to probe machine-wide install locations (Antigravity under
+    /// `/Applications` or `%LOCALAPPDATA%`). Off in tests.
+    system_probes: bool,
+}
+
+impl SetupEnv {
+    fn from_process() -> Self {
+        let home = dirs::home_dir();
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|xdg| !xdg.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")));
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|p| p.join(".codex")));
+        Self {
+            home,
+            config_home,
+            codex_home,
+            path: std::env::var_os("PATH"),
+            wsl_root: wsl_automount_root(),
+            system_probes: true,
+        }
+    }
 }
 
 /// Outcome of attempting to configure a single tool.
@@ -69,6 +150,10 @@ pub struct SetupReport {
 
 /// Run setup across the selected tools and return a structured report.
 pub fn run_setup(opts: &SetupOptions) -> SetupReport {
+    run_setup_in(opts, &SetupEnv::from_process())
+}
+
+fn run_setup_in(opts: &SetupOptions, env: &SetupEnv) -> SetupReport {
     let mcp_path = resolve_mcp_binary(opts.mcp_path.as_deref());
     let mcp_present = mcp_path.as_ref().map(|p| p.is_file()).unwrap_or(false);
     let mcp_str = mcp_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -82,8 +167,9 @@ pub fn run_setup(opts: &SetupOptions) -> SetupReport {
         None => ALL_TOOLS.to_vec(),
     };
 
+    let launch = Launch::new(mcp_str, opts.mcp_profile);
     let outcomes =
-        selected.into_iter().map(|key| handle_tool(key, &mcp_str, opts.dry_run)).collect();
+        selected.into_iter().map(|key| handle_tool(key, &launch, opts.dry_run, env)).collect();
 
     SetupReport {
         mcp_path: mcp_path.unwrap_or_default(),
@@ -131,8 +217,8 @@ impl SetupReport {
     }
 }
 
-fn handle_tool(key: &'static str, mcp: &str, dry_run: bool) -> ToolOutcome {
-    if mcp.is_empty() {
+fn handle_tool(key: &'static str, launch: &Launch, dry_run: bool, env: &SetupEnv) -> ToolOutcome {
+    if launch.mcp.is_empty() {
         return outcome(
             key,
             Status::Failed,
@@ -143,7 +229,7 @@ fn handle_tool(key: &'static str, mcp: &str, dry_run: bool) -> ToolOutcome {
         "jules" => {
             // Jules is a cloud agent; it only supports a curated set of remote
             // SaaS MCP integrations configured in its web UI. No local stdio.
-            if find_on_path("jules").is_some() {
+            if env.find_on_path("jules").is_some() {
                 outcome(
                     key,
                     Status::Unsupported,
@@ -156,35 +242,35 @@ fn handle_tool(key: &'static str, mcp: &str, dry_run: bool) -> ToolOutcome {
         // CLI-driven tools need the binary on PATH (we run its `mcp add`); the
         // resolved path is invoked directly so npm `.cmd` shims work without a
         // `cmd /C` layer (which would mangle `^`/`%` in the MCP path on Windows).
-        "claude" => match find_on_path("claude") {
-            Some(bin) => configure_claude(&bin, mcp, dry_run),
+        "claude" => match env.find_on_path("claude") {
+            Some(bin) => configure_claude(&bin, launch, dry_run, env),
             None => not_installed(key),
         },
-        "codex" => match find_on_path("codex") {
-            Some(bin) => configure_codex(&bin, mcp, dry_run),
+        "codex" => match env.find_on_path("codex") {
+            Some(bin) => configure_codex(&bin, launch, dry_run, env),
             None => not_installed(key),
         },
-        "gemini" => match find_on_path("gemini") {
-            Some(bin) => configure_gemini(&bin, mcp, dry_run),
+        "gemini" => match env.find_on_path("gemini") {
+            Some(bin) => configure_gemini(&bin, launch, dry_run, env),
             None => not_installed(key),
         },
         "opencode" => {
-            if find_on_path("opencode").is_none() {
+            if env.find_on_path("opencode").is_none() {
                 return not_installed(key);
             }
-            configure_opencode(mcp, dry_run)
+            configure_opencode(launch, dry_run, env)
         }
         "copilot" => {
-            if find_on_path("copilot").is_none() && !home_subdir_exists(".copilot") {
+            if env.find_on_path("copilot").is_none() && !env.home_subdir_exists(".copilot") {
                 return not_installed(key);
             }
-            configure_copilot(mcp, dry_run)
+            configure_copilot(launch, dry_run, env)
         }
         "antigravity" => {
-            if !detect_antigravity() {
+            if !env.detect_antigravity() {
                 return not_installed(key);
             }
-            configure_antigravity(mcp, dry_run)
+            configure_antigravity(launch, dry_run, env)
         }
         other => outcome(other, Status::Failed, "unknown tool"),
     }
@@ -192,17 +278,23 @@ fn handle_tool(key: &'static str, mcp: &str, dry_run: bool) -> ToolOutcome {
 
 // ─── CLI-based tools ─────────────────────────────────────────────────────────
 
-fn configure_claude(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
-    if let Some(result) =
-        migrate_json_launcher("claude", home_dir().map(|p| p.join(".claude.json")), mcp, dry_run)
-    {
+fn configure_claude(bin: &Path, launch: &Launch, dry_run: bool, env: &SetupEnv) -> ToolOutcome {
+    if let Some(result) = migrate_json_launcher(
+        "claude",
+        env.home.as_ref().map(|p| p.join(".claude.json")),
+        launch,
+        dry_run,
+    ) {
         return result;
     }
     if dry_run {
         return outcome(
             "claude",
             Status::WouldConfigure,
-            format!("would run: claude mcp add --scope user agentpalace -- {mcp} serve --stdio"),
+            format!(
+                "would run: claude mcp add --scope user agentpalace -- {}",
+                launch.command_line()
+            ),
         );
     }
     // `claude mcp get` exits non-zero when the server is absent.
@@ -213,7 +305,7 @@ fn configure_claude(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
     }
     match run_add_with_config(
         bin,
-        &["mcp", "add", "--scope", "user", "agentpalace", "--", mcp, "serve", "--stdio"],
+        &launch.add_args(&["mcp", "add", "--scope", "user", "agentpalace"]),
     ) {
         Ok(out) if out.status.success() => {
             outcome("claude", Status::Configured, "registered via `claude mcp add --scope user`")
@@ -227,15 +319,15 @@ fn configure_claude(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
     }
 }
 
-fn configure_codex(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
-    if let Some(result) = migrate_codex_launcher(mcp, dry_run) {
+fn configure_codex(bin: &Path, launch: &Launch, dry_run: bool, env: &SetupEnv) -> ToolOutcome {
+    if let Some(result) = migrate_codex_launcher(launch, dry_run, env) {
         return result;
     }
     if dry_run {
         return outcome(
             "codex",
             Status::WouldConfigure,
-            format!("would run: codex mcp add agentpalace -- {mcp} serve --stdio"),
+            format!("would run: codex mcp add agentpalace -- {}", launch.command_line()),
         );
     }
     if let Ok(out) = run_tool(bin, &["mcp", "get", "agentpalace"]) {
@@ -247,7 +339,7 @@ fn configure_codex(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
             );
         }
     }
-    match run_add_with_config(bin, &["mcp", "add", "agentpalace", "--", mcp, "serve", "--stdio"]) {
+    match run_add_with_config(bin, &launch.add_args(&["mcp", "add", "agentpalace"])) {
         Ok(out) if out.status.success() => {
             outcome("codex", Status::Configured, "registered via `codex mcp add`")
         }
@@ -260,21 +352,24 @@ fn configure_codex(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
     }
 }
 
-fn configure_gemini(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
+fn configure_gemini(bin: &Path, launch: &Launch, dry_run: bool, env: &SetupEnv) -> ToolOutcome {
     if let Some(result) = migrate_json_launcher(
         "gemini",
-        home_dir().map(|p| p.join(".gemini/settings.json")),
-        mcp,
+        env.home.as_ref().map(|p| p.join(".gemini/settings.json")),
+        launch,
         dry_run,
     ) {
         return result;
     }
     if dry_run {
-        return outcome(
-            "gemini",
-            Status::WouldConfigure,
-            format!("would run: gemini mcp add -s user agentpalace \"{mcp}\""),
-        );
+        // The `full` text is kept byte-for-byte from earlier releases; a profile shows the
+        // whole command that would run.
+        let detail = if launch.restricted() {
+            format!("would run: gemini mcp add -s user agentpalace -- {}", launch.command_line())
+        } else {
+            format!("would run: gemini mcp add -s user agentpalace \"{}\"", launch.mcp)
+        };
+        return outcome("gemini", Status::WouldConfigure, detail);
     }
     // `gemini mcp add` errors on a duplicate name, so check the list first.
     // Match the name as a token on its own line — a bare substring would
@@ -286,7 +381,7 @@ fn configure_gemini(bin: &Path, mcp: &str, dry_run: bool) -> ToolOutcome {
             return outcome("gemini", Status::AlreadyConfigured, "already registered (user scope)");
         }
     }
-    match run_add_with_config(bin, &["mcp", "add", "-s", "user", "agentpalace", "--", mcp, "serve", "--stdio"]) {
+    match run_add_with_config(bin, &launch.add_args(&["mcp", "add", "-s", "user", "agentpalace"])) {
         Ok(out) if out.status.success() => {
             outcome("gemini", Status::Configured, "registered via `gemini mcp add -s user`")
         }
@@ -335,8 +430,8 @@ fn add_args_with_config(args: &[&str], config_dir: Option<&str>) -> Vec<String> 
 
 // ─── Config-file tools ───────────────────────────────────────────────────────
 
-fn configure_opencode(mcp: &str, dry_run: bool) -> ToolOutcome {
-    let Some(path) = opencode_config_path() else {
+fn configure_opencode(launch: &Launch, dry_run: bool, env: &SetupEnv) -> ToolOutcome {
+    let Some(path) = env.opencode_config_path() else {
         return outcome(
             "opencode",
             Status::Failed,
@@ -345,29 +440,31 @@ fn configure_opencode(mcp: &str, dry_run: bool) -> ToolOutcome {
     };
     // opencode: top-level "mcp", stdio server is type "local" with command as
     // a single [exe, ...args] array.
-    let entry = json!({ "type": "local", "command": [mcp, "serve", "--stdio"], "enabled": true });
-    apply_json("opencode", &path, "mcp", entry, dry_run)
+    let mut command = vec![launch.mcp.as_str()];
+    command.extend(launch.args());
+    let entry = json!({ "type": "local", "command": command, "enabled": true });
+    apply_json_for(launch, "opencode", &path, "mcp", entry, dry_run)
 }
 
-fn configure_copilot(mcp: &str, dry_run: bool) -> ToolOutcome {
-    let Some(path) = home_dir().map(|h| h.join(".copilot").join("mcp-config.json")) else {
+fn configure_copilot(launch: &Launch, dry_run: bool, env: &SetupEnv) -> ToolOutcome {
+    let Some(path) = env.home.as_ref().map(|h| h.join(".copilot").join("mcp-config.json")) else {
         return outcome("copilot", Status::Failed, "could not resolve the home directory");
     };
     let entry = json!({
         "type": "local",
-        "command": mcp,
-        "args": ["serve", "--stdio"],
+        "command": launch.mcp,
+        "args": launch.args(),
         "env": {},
         "tools": ["*"],
     });
-    apply_json("copilot", &path, "mcpServers", entry, dry_run)
+    apply_json_for(launch, "copilot", &path, "mcpServers", entry, dry_run)
 }
 
-fn configure_antigravity(mcp: &str, dry_run: bool) -> ToolOutcome {
-    let Some(gemini) = home_dir().map(|h| h.join(".gemini")) else {
+fn configure_antigravity(launch: &Launch, dry_run: bool, env: &SetupEnv) -> ToolOutcome {
+    let Some(gemini) = env.home.as_ref().map(|h| h.join(".gemini")) else {
         return outcome("antigravity", Status::Failed, "could not resolve the home directory");
     };
-    let entry = json!({ "command": mcp, "args": ["serve", "--stdio"] });
+    let entry = json!({ "command": launch.mcp, "args": launch.args() });
     // Antigravity's MCP config location has shifted across versions: the shared
     // "central" config at ~/.gemini/config/mcp_config.json and the CLI's own
     // ~/.gemini/antigravity-cli/mcp_config.json. Write both — an extra inert
@@ -380,8 +477,27 @@ fn configure_antigravity(mcp: &str, dry_run: bool) -> ToolOutcome {
         "antigravity",
         targets
             .iter()
-            .map(|path| apply_json("antigravity", path, "mcpServers", entry.clone(), dry_run)),
+            .map(|path| {
+                apply_json_for(launch, "antigravity", path, "mcpServers", entry.clone(), dry_run)
+            }),
     )
+}
+
+/// [`apply_json`], with the launched command added to the dry-run text when a profile adds
+/// arguments. Under `full` the text is unchanged from earlier releases.
+fn apply_json_for(
+    launch: &Launch,
+    key: &'static str,
+    path: &Path,
+    top_key: &str,
+    entry: Value,
+    dry_run: bool,
+) -> ToolOutcome {
+    let mut result = apply_json(key, path, top_key, entry, dry_run);
+    if result.status == Status::WouldConfigure && launch.restricted() {
+        result.detail = format!("{} (command: {})", result.detail, launch.command_line());
+    }
+    result
 }
 
 /// Fold several per-file outcomes (one tool writing multiple config files) into
@@ -549,7 +665,7 @@ fn legacy_launcher(command: &str) -> bool {
 fn migrate_json_launcher(
     key: &'static str,
     path: Option<PathBuf>,
-    mcp: &str,
+    launch: &Launch,
     dry_run: bool,
 ) -> Option<ToolOutcome> {
     let path = path?;
@@ -558,10 +674,10 @@ fn migrate_json_launcher(
     if !legacy_launcher(entry.get("command")?.as_str()?) {
         return None;
     }
-    entry["command"] = json!(mcp);
-    entry["args"] = json!(["serve", "--stdio"]);
+    entry["command"] = json!(launch.mcp);
+    entry["args"] = json!(launch.args());
     if dry_run {
-        return Some(outcome(key, Status::WouldConfigure, "would migrate existing MCP launcher"));
+        return Some(outcome(key, Status::WouldConfigure, migrate_dry_run_detail(launch)));
     }
     Some(match write_json(&path, &document) {
         Ok(()) => outcome(
@@ -575,30 +691,32 @@ fn migrate_json_launcher(
     })
 }
 
-fn migrate_codex_launcher(mcp: &str, dry_run: bool) -> Option<ToolOutcome> {
-    let base = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|p| p.join(".codex")))?;
-    let path = base.join("config.toml");
-    migrate_codex_at_path(path, mcp, dry_run)
+/// Dry-run text for a legacy-launcher migration. Under `full` it is unchanged from earlier
+/// releases; a profile adds the command the migrated entry will launch.
+fn migrate_dry_run_detail(launch: &Launch) -> String {
+    if launch.restricted() {
+        format!("would migrate existing MCP launcher to `{}`", launch.command_line())
+    } else {
+        "would migrate existing MCP launcher".to_owned()
+    }
 }
 
-fn migrate_codex_at_path(path: PathBuf, mcp: &str, dry_run: bool) -> Option<ToolOutcome> {
+fn migrate_codex_launcher(launch: &Launch, dry_run: bool, env: &SetupEnv) -> Option<ToolOutcome> {
+    let path = env.codex_home.as_ref()?.join("config.toml");
+    migrate_codex_at_path(path, launch, dry_run)
+}
+
+fn migrate_codex_at_path(path: PathBuf, launch: &Launch, dry_run: bool) -> Option<ToolOutcome> {
     let source = fs::read_to_string(&path).ok()?;
     let mut document = source.parse::<toml_edit::DocumentMut>().ok()?;
     let entry = document.get_mut("mcp_servers")?.get_mut("agentpalace")?;
     if !legacy_launcher(entry.get("command")?.as_str()?) {
         return None;
     }
-    entry["command"] = toml_edit::value(mcp);
-    entry["args"] =
-        toml_edit::value(["serve", "--stdio"].into_iter().collect::<toml_edit::Array>());
+    entry["command"] = toml_edit::value(launch.mcp.as_str());
+    entry["args"] = toml_edit::value(launch.args().into_iter().collect::<toml_edit::Array>());
     if dry_run {
-        return Some(outcome(
-            "codex",
-            Status::WouldConfigure,
-            "would migrate existing MCP launcher",
-        ));
+        return Some(outcome("codex", Status::WouldConfigure, migrate_dry_run_detail(launch)));
     }
     let temporary = path.with_extension("agentpalace-tmp");
     Some(
@@ -619,21 +737,42 @@ fn migrate_codex_at_path(path: PathBuf, mcp: &str, dry_run: bool) -> Option<Tool
     )
 }
 
-fn detect_antigravity() -> bool {
-    if find_on_path("antigravity").is_some() {
-        return true;
-    }
-    if cfg!(target_os = "macos") && Path::new("/Applications/Antigravity.app").exists() {
-        return true;
-    }
-    if cfg!(windows) {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            if Path::new(&local).join("Programs").join("Antigravity").exists() {
+impl SetupEnv {
+    fn detect_antigravity(&self) -> bool {
+        if self.find_on_path("antigravity").is_some() {
+            return true;
+        }
+        if self.system_probes {
+            if cfg!(target_os = "macos") && Path::new("/Applications/Antigravity.app").exists() {
                 return true;
             }
+            if cfg!(windows) {
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    if Path::new(&local).join("Programs").join("Antigravity").exists() {
+                        return true;
+                    }
+                }
+            }
         }
+        self.home.as_deref().map(antigravity_home_marker).unwrap_or(false)
     }
-    home_dir().map(|h| antigravity_home_marker(&h)).unwrap_or(false)
+
+    fn opencode_config_path(&self) -> Option<PathBuf> {
+        // opencode uses XDG even on Windows (home/.config/opencode). opencode loads
+        // both opencode.json and opencode.jsonc; we only ever touch the strict-JSON
+        // opencode.json so our serde_json parser and the file format always agree —
+        // a hand-authored .jsonc with comments could not round-trip through it.
+        Some(self.config_home.as_ref()?.join("opencode").join("opencode.json"))
+    }
+
+    fn home_subdir_exists(&self, name: &str) -> bool {
+        self.home.as_ref().map(|h| h.join(name).exists()).unwrap_or(false)
+    }
+
+    /// Locate an executable named `name` on `PATH`.
+    fn find_on_path(&self, name: &str) -> Option<PathBuf> {
+        lookup_in_paths(name, self.path.as_deref()?, cfg!(windows), self.wsl_root.as_deref())
+    }
 }
 
 /// Antigravity-owned signal under `~/.gemini`. We key on `antigravity-cli/`,
@@ -643,43 +782,11 @@ fn antigravity_home_marker(home: &Path) -> bool {
     home.join(".gemini").join("antigravity-cli").exists()
 }
 
-fn opencode_config_path() -> Option<PathBuf> {
-    // opencode uses XDG even on Windows (home/.config/opencode). opencode loads
-    // both opencode.json and opencode.jsonc; we only ever touch the strict-JSON
-    // opencode.json so our serde_json parser and the file format always agree —
-    // a hand-authored .jsonc with comments could not round-trip through it.
-    Some(config_home()?.join("opencode").join("opencode.json"))
-}
-
-fn config_home() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg));
-        }
-    }
-    home_dir().map(|h| h.join(".config"))
-}
-
-fn home_dir() -> Option<PathBuf> {
-    dirs::home_dir()
-}
-
-fn home_subdir_exists(name: &str) -> bool {
-    home_dir().map(|h| h.join(name).exists()).unwrap_or(false)
-}
-
 fn resolve_mcp_binary(override_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = override_path {
         return Some(p.to_path_buf());
     }
     std::env::current_exe().ok()
-}
-
-/// Locate an executable named `name` on `PATH`.
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let wsl_root = wsl_automount_root();
-    lookup_in_paths(name, &path, cfg!(windows), wsl_root.as_deref())
 }
 
 #[cfg(target_os = "linux")]
@@ -829,14 +936,14 @@ mod tests {
         let source = "# keep this comment\n[mcp_servers.agentpalace]\ncommand = 'C:/bin/agentpalace-mcp.exe'\n[mcp_servers.agentpalace.env]\nAGENTPALACE_LINEAGE_ID = 'default'\n";
         std::fs::write(&path, source).unwrap();
         assert_eq!(
-            super::migrate_codex_at_path(path.clone(), "C:/bin/agentpalace.exe", true)
+            super::migrate_codex_at_path(path.clone(), &full("C:/bin/agentpalace.exe"), true)
                 .unwrap()
                 .status,
             super::Status::WouldConfigure
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         assert_eq!(
-            super::migrate_codex_at_path(path.clone(), "C:/bin/agentpalace.exe", false)
+            super::migrate_codex_at_path(path.clone(), &full("C:/bin/agentpalace.exe"), false)
                 .unwrap()
                 .status,
             super::Status::Configured
@@ -849,11 +956,11 @@ mod tests {
             Some("default")
         );
         assert_eq!(doc["mcp_servers"]["agentpalace"]["args"][0].as_str(), Some("serve"));
-        assert!(super::migrate_codex_at_path(path, "C:/bin/agentpalace.exe", false).is_none());
+        assert!(super::migrate_codex_at_path(path, &full("C:/bin/agentpalace.exe"), false).is_none());
 
         let path = temp.path().join("claude.json");
         std::fs::write(&path, r#"{"mcpServers":{"agentpalace":{"command":"/bin/agentpalace-mcp","env":{"AGENTPALACE_LINEAGE_ID":"default"}}},"theme":"dark"}"#).unwrap();
-        super::migrate_json_launcher("claude", Some(path.clone()), "/bin/agentpalace", false)
+        super::migrate_json_launcher("claude", Some(path.clone()), &full("/bin/agentpalace"), false)
             .unwrap();
         let doc: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -864,6 +971,11 @@ mod tests {
 
     use super::*;
     use std::ffi::OsString;
+
+    /// Today's registration (`full` profile) for `mcp`.
+    fn full(mcp: &str) -> Launch {
+        Launch::new(mcp, McpProfile::Full)
+    }
 
     #[test]
     fn upsert_creates_top_key_and_entry() {
@@ -1099,13 +1211,13 @@ mod tests {
     #[test]
     fn jules_is_never_configured() {
         // Whether or not `jules` is on PATH, it must never be Configured.
-        let res = handle_tool("jules", "/home/u/.agentpalace/bin/agentpalace", false);
+        let res = handle_tool("jules", &full("/home/u/.agentpalace/bin/agentpalace"), false, &SetupEnv::from_process());
         assert!(matches!(res.status, Status::Unsupported | Status::NotInstalled));
     }
 
     #[test]
     fn empty_mcp_path_fails_cleanly() {
-        let res = handle_tool("claude", "", false);
+        let res = handle_tool("claude", &full(""), false, &SetupEnv::from_process());
         assert_eq!(res.status, Status::Failed);
     }
 
@@ -1125,5 +1237,231 @@ mod tests {
         assert!(text.contains("binary not found"));
         assert!(text.contains("claude"));
         assert!(text.contains("dry run"));
+    }
+
+    // ─── MCP profiles (#115) ────────────────────────────────────────────────
+
+    const HARNESSES: [&str; 6] = ["claude", "codex", "gemini", "opencode", "copilot", "antigravity"];
+
+    /// A temporary home with every supported harness on a private PATH. Nothing outside the
+    /// temporary directory is read or written, and machine-wide probes are off.
+    struct FakeHarnesses {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        mcp: PathBuf,
+        env: SetupEnv,
+    }
+
+    fn fake_harnesses() -> FakeHarnesses {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let ext = if cfg!(windows) { ".cmd" } else { "" };
+        for name in HARNESSES {
+            fs::write(bin.join(format!("{name}{ext}")), b"fake harness; never executed\n").unwrap();
+        }
+        let env = SetupEnv {
+            home: Some(home.clone()),
+            config_home: Some(home.join(".config")),
+            codex_home: Some(home.join(".codex")),
+            path: Some(bin.clone().into_os_string()),
+            wsl_root: None,
+            system_probes: false,
+        };
+        FakeHarnesses { mcp: bin.join("agentpalace"), _dir: dir, home, env }
+    }
+
+    fn options(
+        fake: &FakeHarnesses,
+        dry_run: bool,
+        profile: McpProfile,
+        only: Option<&[&str]>,
+    ) -> SetupOptions {
+        SetupOptions {
+            mcp_path: Some(fake.mcp.clone()),
+            dry_run,
+            only: only.map(|keys| keys.iter().map(|key| (*key).to_owned()).collect()),
+            mcp_profile: profile,
+        }
+    }
+
+    fn detail<'a>(report: &'a SetupReport, key: &str) -> &'a ToolOutcome {
+        report.outcomes.iter().find(|outcome| outcome.key == key).unwrap()
+    }
+
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(files_under(&path));
+            } else {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn launch_arguments_follow_the_profile() {
+        assert_eq!(full("/bin/ap").args(), ["serve", "--stdio"]);
+        assert_eq!(
+            Launch::new("/bin/ap", McpProfile::Memory).args(),
+            ["serve", "--stdio", "--mcp-profile", "memory"]
+        );
+        assert_eq!(
+            Launch::new("/bin/ap", McpProfile::Coordination)
+                .add_args(&["mcp", "add", "--scope", "user", "agentpalace"]),
+            [
+                "mcp", "add", "--scope", "user", "agentpalace", "--", "/bin/ap", "serve", "--stdio",
+                "--mcp-profile", "coordination"
+            ]
+        );
+        assert_eq!(
+            full("/bin/ap").add_args(&["mcp", "add", "-s", "user", "agentpalace"]),
+            ["mcp", "add", "-s", "user", "agentpalace", "--", "/bin/ap", "serve", "--stdio"]
+        );
+    }
+
+    #[test]
+    fn dry_run_with_a_profile_shows_its_arguments_for_every_harness() {
+        let fake = fake_harnesses();
+        for profile in [McpProfile::Memory, McpProfile::Coordination] {
+            let report = run_setup_in(&options(&fake, true, profile, None), &fake.env);
+            let expected = format!("serve --stdio --mcp-profile {profile}");
+            let rendered = report.render();
+            for key in HARNESSES {
+                let outcome = detail(&report, key);
+                assert_eq!(outcome.status, Status::WouldConfigure, "{key}: {}", outcome.detail);
+                assert!(outcome.detail.contains(&expected), "{key}: {}", outcome.detail);
+                assert!(rendered.contains(&outcome.detail));
+            }
+            // Antigravity writes two files; both carry the command.
+            assert_eq!(detail(&report, "antigravity").detail.matches(&expected).count(), 2);
+            assert_eq!(detail(&report, "jules").status, Status::NotInstalled);
+        }
+        assert!(files_under(&fake.home).is_empty(), "a dry run must write nothing");
+    }
+
+    /// Without a profile (or with `full`) the dry-run text is exactly what earlier releases
+    /// printed.
+    #[test]
+    fn dry_run_without_a_profile_is_unchanged() {
+        let fake = fake_harnesses();
+        let report = run_setup_in(&options(&fake, true, McpProfile::Full, None), &fake.env);
+        let mcp = fake.mcp.to_string_lossy();
+        let config = fake.home.join(".config").join("opencode").join("opencode.json");
+        let copilot = fake.home.join(".copilot").join("mcp-config.json");
+        let gemini = fake.home.join(".gemini");
+        let expected = [
+            (
+                "claude",
+                format!("would run: claude mcp add --scope user agentpalace -- {mcp} serve --stdio"),
+            ),
+            ("codex", format!("would run: codex mcp add agentpalace -- {mcp} serve --stdio")),
+            ("gemini", format!("would run: gemini mcp add -s user agentpalace \"{mcp}\"")),
+            ("opencode", format!("would write {}", config.display())),
+            ("copilot", format!("would write {}", copilot.display())),
+            (
+                "antigravity",
+                format!(
+                    "would write {}; would write {}",
+                    gemini.join("config").join("mcp_config.json").display(),
+                    gemini.join("antigravity-cli").join("mcp_config.json").display()
+                ),
+            ),
+        ];
+        for (key, text) in expected {
+            assert_eq!(detail(&report, key).detail, text, "{key}");
+        }
+        assert!(files_under(&fake.home).is_empty());
+    }
+
+    /// Config-file harnesses get the profile arguments, and a rerun with a different profile
+    /// keeps the existing registration (existing `args` are never overwritten).
+    #[test]
+    fn json_registrations_carry_the_profile_and_reruns_keep_the_existing_entry() {
+        let fake = fake_harnesses();
+        let only: &[&str] = &["opencode", "copilot", "antigravity"];
+        let report =
+            run_setup_in(&options(&fake, false, McpProfile::Memory, Some(only)), &fake.env);
+        for key in only {
+            assert_eq!(detail(&report, key).status, Status::Configured, "{key}");
+        }
+        let mcp = fake.mcp.to_string_lossy().into_owned();
+        let read = |path: &Path| -> Value {
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let opencode_path = fake.home.join(".config").join("opencode").join("opencode.json");
+        let copilot_path = fake.home.join(".copilot").join("mcp-config.json");
+        let antigravity_paths = [
+            fake.home.join(".gemini").join("config").join("mcp_config.json"),
+            fake.home.join(".gemini").join("antigravity-cli").join("mcp_config.json"),
+        ];
+        assert_eq!(
+            read(&opencode_path)["mcp"]["agentpalace"]["command"],
+            json!([mcp, "serve", "--stdio", "--mcp-profile", "memory"])
+        );
+        assert_eq!(
+            read(&copilot_path)["mcpServers"]["agentpalace"]["args"],
+            json!(["serve", "--stdio", "--mcp-profile", "memory"])
+        );
+        for path in &antigravity_paths {
+            assert_eq!(
+                read(path)["mcpServers"]["agentpalace"]["args"],
+                json!(["serve", "--stdio", "--mcp-profile", "memory"])
+            );
+        }
+
+        let mut all_paths = vec![opencode_path, copilot_path];
+        all_paths.extend(antigravity_paths);
+        let snapshot = |paths: &[PathBuf]| {
+            paths.iter().map(|path| fs::read_to_string(path).unwrap()).collect::<Vec<_>>()
+        };
+        let before = snapshot(&all_paths);
+        for profile in [McpProfile::Coordination, McpProfile::Full] {
+            let rerun = run_setup_in(&options(&fake, false, profile, Some(only)), &fake.env);
+            for key in only {
+                assert_eq!(detail(&rerun, key).status, Status::AlreadyConfigured, "{key}");
+            }
+            assert_eq!(snapshot(&all_paths), before, "a rerun must keep the existing entry");
+        }
+    }
+
+    #[test]
+    fn legacy_launcher_migration_writes_the_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let memory = Launch::new("/bin/agentpalace", McpProfile::Memory);
+
+        let path = temp.path().join("claude.json");
+        fs::write(&path, r#"{"mcpServers":{"agentpalace":{"command":"/bin/agentpalace-mcp"}}}"#)
+            .unwrap();
+        let dry = migrate_json_launcher("claude", Some(path.clone()), &memory, true).unwrap();
+        assert_eq!(
+            dry.detail,
+            "would migrate existing MCP launcher to `/bin/agentpalace serve --stdio --mcp-profile memory`"
+        );
+        migrate_json_launcher("claude", Some(path.clone()), &memory, false).unwrap();
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            doc["mcpServers"]["agentpalace"]["args"],
+            json!(["serve", "--stdio", "--mcp-profile", "memory"])
+        );
+
+        let path = temp.path().join("config.toml");
+        fs::write(&path, "[mcp_servers.agentpalace]\ncommand = '/bin/agentpalace-mcp'\n").unwrap();
+        let dry = migrate_codex_at_path(path.clone(), &memory, true).unwrap();
+        assert!(dry.detail.contains("--mcp-profile memory"), "{}", dry.detail);
+        migrate_codex_at_path(path.clone(), &memory, false).unwrap();
+        let doc = fs::read_to_string(&path).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        let args = doc["mcp_servers"]["agentpalace"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args, ["serve", "--stdio", "--mcp-profile", "memory"]);
     }
 }

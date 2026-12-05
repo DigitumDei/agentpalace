@@ -815,6 +815,54 @@ impl DrawerStore for LanceDrawerStore {
         Ok(counts)
     }
 
+    async fn data_version(&self) -> Result<Option<String>> {
+        // A freshly opened table reads the latest committed manifest, so writes made by other
+        // processes are seen. The version number alone is not enough: a table that is dropped
+        // and recreated (for example after an operator rebuilds `lancedb/`) restarts its
+        // numbering, so the commit timestamp of that version is part of the token.
+        let table = self.table().await?;
+        let Some(native) = table.as_native() else {
+            return Ok(None);
+        };
+        let manifest = native.manifest().await?;
+        Ok(Some(format!("lance:v{}:t{}", manifest.version, manifest.timestamp_nanos)))
+    }
+
+    async fn visit_room_graph_rows(
+        &self,
+        filter: &DrawerFilter,
+        visit: &mut (dyn for<'r> FnMut(crate::types::RoomGraphRow<'r>) + Send),
+    ) -> Result<()> {
+        let table = self.table().await?;
+        let mut query =
+            table.query().select(Select::columns(&["wing", "room", "hall", "date", "ingest_mode"]));
+        let predicate = compile_filter(filter);
+        if !predicate.is_empty() {
+            query = query.only_if(predicate);
+        }
+        let mut stream = query.execute().await?;
+        // Never collect batches: memory stays bounded by one batch, not drawer count.
+        while let Some(batch) = stream.try_next().await? {
+            let wings = batch.column(0).as_string::<i32>();
+            let rooms = batch.column(1).as_string::<i32>();
+            let halls = batch.column(2).as_string::<i32>();
+            let dates = batch.column(3).as_primitive::<arrow_array::types::Date32Type>();
+            let modes = batch.column(4).as_string::<i32>();
+            for row in 0..batch.num_rows() {
+                let date =
+                    if dates.is_null(row) { None } else { Some(days_to_date(dates.value(row))?) };
+                visit(crate::types::RoomGraphRow {
+                    wing: wings.value(row),
+                    room: rooms.value(row),
+                    hall: (!halls.is_null(row)).then(|| halls.value(row)),
+                    date,
+                    ingest_mode: modes.value(row),
+                });
+            }
+        }
+        Ok(())
+    }
+
     async fn list_layer_drawers(
         &self,
         filter: &DrawerFilter,
@@ -1756,6 +1804,119 @@ mod tests {
         assert_eq!(store.count_by_wing_room(&all, true).await.unwrap()["alpha"]["branch"], 1);
         store.delete_drawers(&[drawers[0].id.clone()]).await.unwrap();
         assert!(store.count_by_wing_room(&scoped, true).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn room_graph_rows_project_metadata_and_honour_views() {
+        let tempdir = tempdir().unwrap();
+        let store = LanceDrawerStore::new(tempdir.path().join("lance"), EmbeddingProfile::Balanced);
+        store.ensure_schema().await.unwrap();
+        let mut drawers = vec![
+            record("a", "alpha", "shared", "a", [0.0; 4]),
+            record("b", "beta", "shared", "b", [0.0; 4]),
+            record("c", "alpha", "branch", "c", [0.0; 4]),
+        ];
+        drawers[1].hall = None;
+        drawers[1].date = None;
+        drawers[1].ingest_mode = "mcp".to_owned();
+        drawers[2].ingest_mode = "projects-branch".to_owned();
+        store.put_drawers(&drawers, DuplicateStrategy::Error).await.unwrap();
+
+        let collect = |filter: DrawerFilter| {
+            let store = &store;
+            async move {
+                let mut rows = Vec::new();
+                store
+                    .visit_room_graph_rows(&filter, &mut |row| {
+                        rows.push((
+                            row.wing.to_owned(),
+                            row.room.to_owned(),
+                            row.hall.map(str::to_owned),
+                            row.date,
+                            row.ingest_mode.to_owned(),
+                        ));
+                    })
+                    .await
+                    .unwrap();
+                rows.sort();
+                rows
+            }
+        };
+
+        // The canonical (default) view excludes branch rows, exactly as `list_drawers` does.
+        let rows = collect(DrawerFilter { limit: Some(1), ..DrawerFilter::default() }).await;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "alpha".to_owned(),
+                    "shared".to_owned(),
+                    Some("facts".to_owned()),
+                    Some(date!(2026 - 04 - 11)),
+                    "projects".to_owned()
+                ),
+                ("beta".to_owned(), "shared".to_owned(), None, None, "mcp".to_owned()),
+            ]
+        );
+        let all = collect(DrawerFilter { include_all_views: true, ..DrawerFilter::default() }).await;
+        assert_eq!(all.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn data_version_changes_on_every_committed_write_and_not_on_reads() {
+        let tempdir = tempdir().unwrap();
+        let store = LanceDrawerStore::new(tempdir.path().join("lance"), EmbeddingProfile::Balanced);
+        store.ensure_schema().await.unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let empty = store.data_version().await.unwrap().unwrap();
+        assert!(seen.insert(empty.clone()));
+
+        let mut drawer = record("a", "alpha", "shared", "a", [0.0; 4]);
+        store.put_drawers(&[drawer.clone()], DuplicateStrategy::Error).await.unwrap();
+        let added = store.data_version().await.unwrap().unwrap();
+        assert!(seen.insert(added.clone()), "an add must change the data version");
+
+        // Reads never change it.
+        store.list_drawers(&DrawerFilter::default()).await.unwrap();
+        store.count_by_wing_room(&DrawerFilter::default(), false).await.unwrap();
+        store.visit_room_graph_rows(&DrawerFilter::default(), &mut |_| {}).await.unwrap();
+        assert_eq!(store.data_version().await.unwrap().unwrap(), added);
+
+        // A second handle on the same palace (another process) sees the same token.
+        let other = LanceDrawerStore::new(tempdir.path().join("lance"), EmbeddingProfile::Balanced);
+        assert_eq!(other.data_version().await.unwrap().unwrap(), added);
+
+        drawer.room = agentpalace_core::RoomId::new("moved").unwrap();
+        assert!(store.replace_drawer(&drawer).await.unwrap());
+        let moved = other.data_version().await.unwrap().unwrap();
+        assert!(seen.insert(moved), "a move must change the data version");
+
+        store.delete_drawers(&[drawer.id.clone()]).await.unwrap();
+        let deleted = other.data_version().await.unwrap().unwrap();
+        assert!(seen.insert(deleted), "a delete must change the data version");
+    }
+
+    #[tokio::test]
+    async fn data_version_differs_for_a_recreated_table_at_the_same_version_number() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path().join("lance");
+        let store = LanceDrawerStore::new(root.clone(), EmbeddingProfile::Balanced);
+        store.ensure_schema().await.unwrap();
+        store
+            .put_drawers(&[record("a", "alpha", "shared", "a", [0.0; 4])], DuplicateStrategy::Error)
+            .await
+            .unwrap();
+        let before = store.data_version().await.unwrap().unwrap();
+
+        std::fs::remove_dir_all(&root).unwrap();
+        let rebuilt = LanceDrawerStore::new(root, EmbeddingProfile::Balanced);
+        rebuilt.ensure_schema().await.unwrap();
+        rebuilt
+            .put_drawers(&[record("b", "beta", "other", "b", [0.0; 4])], DuplicateStrategy::Error)
+            .await
+            .unwrap();
+        let after = rebuilt.data_version().await.unwrap().unwrap();
+        assert_ne!(before, after, "a rebuilt table must not reuse an old token");
     }
 
     #[tokio::test]

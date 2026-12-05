@@ -4,8 +4,11 @@ mod auth;
 mod federation;
 mod maintenance;
 mod metrics;
+mod profiles;
 mod replication;
 mod wake_up_budget;
+
+pub use profiles::{McpProfile, UnknownMcpProfile};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -41,8 +44,9 @@ use agentpalace_federation::{
     NewTaskResultRequest as WireNewTaskResultRequest, TaskLeaseRequest, TransitionTaskRequest,
 };
 use agentpalace_graph::{
-    AddFactRequest, EntityKind, KnowledgeGraphRuntime, PalaceGraphSnapshot, QueryDirection,
-    derive_palace_graph_from_store, find_tunnels, traverse_graph,
+    AddFactRequest, EntityKind, KnowledgeGraphRuntime, PalaceGraphCache, PalaceGraphSnapshot,
+    QueryDirection, TraverseOptions, clamp_traverse_limit, find_tunnels, palace_graph_stats,
+    traverse_graph,
 };
 use agentpalace_mcp_tasks::{
     CreateTaskResult, McpTaskStatus, McpTasksError, NewTaskInputs as McpTasksNewTaskInputs,
@@ -60,15 +64,16 @@ use agentpalace_storage::{
     MAX_CORRECTION_TARGETS, NewCorrection, NewWithdrawal, ProposedReplacement,
     WithdrawCorrection, derived_correction_operation_id, derived_withdrawal_operation_id,
 };
+use agentpalace_storage::{DrawerMove, MoveDrawerOutcome, MoveRejection, NotMovableReason};
 use agentpalace_storage::{
     AgentLineageRecord, ChangeEvent, ChangeLogStore, CoordinationCursor, CoordinationStore,
     CoordinationVisibility, DelegationStore, DiaryStore, DrawerFilter, DrawerStore,
     DuplicateStrategy, ImportedTask, IngestCommitRequest, LineageMigrationRecord,
     MAX_PAYLOAD_BYTES, NewArtifact, NewCheckpoint, NewMessage, NewOutboxOperation, NewSkill,
     NewSkillOutcome, NewSpan, NewTask, NewTaskResult, ONLY_OWNER_MAY_TRANSITION, OutboxOperation,
-    OutboxState, OutboxStore, RevisionedWrite, SelfModelStore, SelfObservationRecord,
-    SelfObservationScope, SelfObservationStatus, SkillScope, SkillStatus, SkillStore, SpanStatus,
-    StopReason, StorageEngine, TaskState,
+    OutboxState, OutboxStore, PROVISIONAL_OBSERVATION_TTL, RevisionedWrite, SelfModelStore,
+    SelfObservationRecord, SelfObservationScope, SelfObservationStatus, SkillScope, SkillStatus,
+    SkillStore, SpanStatus, StopReason, StorageEngine, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -308,6 +313,7 @@ enum ToolName {
     CheckDuplicate,
     AddDrawer,
     DeleteDrawer,
+    MoveDrawer,
     CorrectDrawer,
     GetDrawer,
     DiaryWrite,
@@ -364,7 +370,7 @@ enum ToolName {
 }
 
 impl ToolName {
-    fn all() -> [Self; 74] {
+    fn all() -> [Self; 75] {
         [
             Self::WakeUp,
             Self::Status,
@@ -387,6 +393,7 @@ impl ToolName {
             Self::CheckDuplicate,
             Self::AddDrawer,
             Self::DeleteDrawer,
+            Self::MoveDrawer,
             Self::CorrectDrawer,
             Self::GetDrawer,
             Self::DiaryWrite,
@@ -466,6 +473,7 @@ impl ToolName {
             Self::CheckDuplicate => "agentpalace_check_duplicate",
             Self::AddDrawer => "agentpalace_add_drawer",
             Self::DeleteDrawer => "agentpalace_delete_drawer",
+            Self::MoveDrawer => "agentpalace_move_drawer",
             Self::CorrectDrawer => "agentpalace_correct_drawer",
             Self::GetDrawer => "agentpalace_get_drawer",
             Self::DiaryWrite => "agentpalace_diary_write",
@@ -522,8 +530,17 @@ impl ToolName {
         }
     }
 
+    /// Look a tool up by name. Walks the whole list without an early exit, so a hit and a miss
+    /// cost the same number of comparisons (see `profiles::resolve_offered_tool`).
     fn from_name(name: &str) -> Option<Self> {
-        Self::all().into_iter().find(|tool| tool.as_str() == name)
+        let mut found = None;
+        for tool in Self::all() {
+            let matches = tool.as_str() == name;
+            if matches && found.is_none() {
+                found = Some(tool);
+            }
+        }
+        found
     }
 
     fn definition(self) -> ToolDefinition {
@@ -656,31 +673,39 @@ impl ToolName {
             },
             Self::Traverse => ToolDefinition {
                 name: self.as_str(),
-                description: "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Local palace only; not federated in v1.",
+                description: "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Returns an array of steps; the first is the start room (hop 0). Each step carries `origin`: `mined` when every drawer in the room was written by repository mining (a directory-room), otherwise `curated`. Within each hop, curated rooms come before mined ones, then rooms sharing more wings with the room they were reached from (`connected_via`), then rooms spanning more wings, then larger drawer counts, then name. At most `limit` steps are returned, the start room included; when steps are cut, the start step carries `omitted` with how many. Local palace only; not federated in v1.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "start_room":{"type":"string","description":"Room to start from (e.g. 'chromadb-setup', 'riley-school')"},
-                        "max_hops":{"type":"integer","description":"How many connections to follow (default: 2)"}
+                        "max_hops":{"type":"integer","description":"How many connections to follow (default: 2)"},
+                        "include_mined":{"type":"boolean","description":"List and walk through mined directory-rooms, after curated rooms within each hop (default: true). When false, only curated rooms are listed and walked; the start room is always listed."},
+                        "limit":{"type":"integer","description":"Maximum steps returned, the start room included (default: 50, clamped to 1-200)"}
                     },
                     "required":["start_room"]
                 }),
             },
             Self::FindTunnels => ToolDefinition {
                 name: self.as_str(),
-                description: "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Local palace only; not federated in v1.",
+                description: "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Each tunnel carries `origin` (`mined` when every drawer in the room was written by repository mining, otherwise `curated`). Ordered curated before mined, then by number of wings descending, drawer count descending, and room name. Local palace only; not federated in v1.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "wing_a":{"type":"string","description":"First wing (optional)"},
-                        "wing_b":{"type":"string","description":"Second wing (optional)"}
+                        "wing_b":{"type":"string","description":"Second wing (optional)"},
+                        "include_mined":{"type":"boolean","description":"Include mined directory-room tunnels, listed after curated ones (default: true)"}
                     }
                 }),
             },
             Self::GraphStats => ToolDefinition {
                 name: self.as_str(),
-                description: "Palace graph overview: total rooms, tunnel connections, edges between wings. Local palace only; not federated in v1.",
-                input_schema: json!({"type":"object","properties":{}}),
+                description: "Palace graph overview: total rooms, tunnel connections, edges between wings. `top_tunnels` lists up to 10 curated tunnels by default (most wings first); pass `include_mined: true` to rank mined directory-room tunnels too, after the curated ones. `mined_rooms` and `mined_tunnel_rooms` count the rooms whose drawers were all written by repository mining; `total_rooms`, `tunnel_rooms` and `total_edges` always count every room. Local palace only; not federated in v1.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "include_mined":{"type":"boolean","description":"Let mined directory-room tunnels appear in `top_tunnels`, after curated ones (default: false)"}
+                    }
+                }),
             },
             Self::Search => ToolDefinition {
                 name: self.as_str(),
@@ -712,7 +737,7 @@ impl ToolName {
             },
             Self::AddDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in agentpalace_check_duplicate. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
+                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in agentpalace_check_duplicate. When an exact copy is a local drawer in another wing, the refusal's `hint` says to move that drawer with agentpalace_move_drawer instead. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -739,6 +764,20 @@ impl ToolName {
                         "operation_id":{"type":"string","description":"Stable idempotency key for a remote or durable dual-write retry (optional)"}
                     },
                     "required":["drawer_id"]
+                }),
+            },
+            Self::MoveDrawer => ToolDefinition {
+                name: self.as_str(),
+                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. Local palace only: if the drawer's wing or the destination is routed to write to a remote palace (`remote` or `write: both`), the move is refused and nothing is stored. Moves one drawer; there is no wing rename.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "drawer_id":{"type":"string","description":"ID of the drawer to move"},
+                        "wing":{"type":"string","description":"Destination wing"},
+                        "room":{"type":"string","description":"Destination room (optional; omitted keeps the drawer's room)"},
+                        "moved_by":{"type":"string","description":"Who is moving it (default: mcp); recorded as the actor of the change events"}
+                    },
+                    "required":["drawer_id","wing"]
                 }),
             },
             Self::CorrectDrawer => ToolDefinition {
@@ -1060,20 +1099,21 @@ impl ToolName {
             },
             Self::SelfObservationPropose => ToolDefinition {
                 name: self.as_str(),
-                description: "Propose an evidence-backed candidate observation about a persistent agent lineage. Candidates do not shape the compiled identity packet until promoted through explicit review. Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
+                description: "Propose an evidence-backed observation about a persistent agent lineage. By default the observation is provisional: it is active as tentative guidance in the next identity packet and wake-up compiled from this palace, without a separate promotion, until it is retired, promoted, or expires 14 days after it was proposed. It does not reach contexts that are already running; apply it yourself in the current session if it helps. Review it with agentpalace_self_observation_review: retire to stop its influence, promote to make it durable. Pass provisional: false to file a plain candidate that stays out of the default packet until promoted (older clients that omit the argument now get a provisional observation). Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "lineage_id":{"type":"string","description":"Lineage this observation belongs to"},
                         "statement":{"type":"string","description":"Concise falsifiable observation about the self"},
-                        "behavioral_consequence":{"type":"string","description":"How this should change future behavior if promoted"},
+                        "behavioral_consequence":{"type":"string","description":"How this should change future behavior while it is active"},
                         "confidence":{"type":"number","minimum":0,"maximum":1,"description":"Confidence from 0 to 1"},
                         "evidence":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Concrete drawer, diary, task, change, or other evidence references"},
                         "counterevidence":{"type":"array","items":{"type":"string"},"description":"Known evidence against or limiting the observation"},
                         "scope":{"type":"string","enum":["lineage","shared","engine"],"description":"Applicability scope (default lineage)"},
                         "model":{"type":"string","description":"Model associated with the observation (required with engine scope unless harness is provided)"},
                         "harness":{"type":"string","description":"Harness associated with the observation (required with engine scope unless model is provided)"},
-                        "supersedes_observation_id":{"type":"string","description":"Older observation to supersede if this candidate is promoted"},
+                        "supersedes_observation_id":{"type":"string","description":"Promoted or provisional observation of the same lineage that this one replaces; it is marked superseded when this observation is promoted, and stays as it is until then"},
+                        "provisional":{"type":"boolean","description":"true (default): active as tentative guidance from the next packet until retired, promoted, or 14 days pass. false: a plain candidate, excluded from the default packet until promoted"},
                         "author":{"type":"string","description":"Who is proposing the observation"}
                     },
                     "required":["lineage_id","statement","behavioral_consequence","confidence","evidence","author"]
@@ -1081,12 +1121,12 @@ impl ToolName {
             },
             Self::SelfObservationReview => ToolDefinition {
                 name: self.as_str(),
-                description: "Review a candidate self-observation and either promote it into the compiled identity packet or retire it. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another.",
+                description: "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction; if that observation was already retired it is left as it is. The response's supersession member reports the outcome (superseded or already_retired). retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
-                        "observation_id":{"type":"string","description":"Candidate observation to review"},
-                        "decision":{"type":"string","enum":["promote","retire"],"description":"Review outcome"},
+                        "observation_id":{"type":"string","description":"Provisional (active or expired) or candidate observation to review"},
+                        "decision":{"type":"string","enum":["promote","retire"],"description":"promote: make it durable (no expiry). retire: stop its influence from the next packet"},
                         "expected_revision":{"type":"integer","minimum":1,"description":"Current observation revision"},
                         "reviewer":{"type":"string","description":"Who performed the review"},
                         "reason":{"type":"string","description":"Evidence-based rationale for the decision"}
@@ -1096,15 +1136,17 @@ impl ToolName {
             },
             Self::IdentityPacket => ToolDefinition {
                 name: self.as_str(),
-                description: "Compile the identity constitution, stable lineage, reviewed self-observations, and recent model/harness migrations into a portable identity packet. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
+                description: "Compile the identity constitution, stable lineage, durable (promoted) self-observations, provisional self-observations, and recent model/harness migrations into a portable identity packet. Provisional observations are in their own section, each labelled tentative with its expires_at, newest first and at most provisional_limit of them; the section reports how many active ones were omitted and how many expired without review. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "agent_name":{"type":"string","description":"Current agent name for runtime context (optional)"},
                         "model":{"type":"string","description":"Current model identifier used to filter engine-scoped observations (optional)"},
                         "harness":{"type":"string","description":"Current harness identifier used to filter engine-scoped observations (optional)"},
-                        "include_candidates":{"type":"boolean","description":"Include unreviewed candidates in a separate section (default false)"},
+                        "include_candidates":{"type":"boolean","description":"Include unreviewed candidates in a separate section (default false). Provisional observations are included either way"},
                         "observation_limit":{"type":"integer","description":"Max promoted observations and, separately, candidates before runtime filtering (default 20, max 50)"},
+                        "provisional_limit":{"type":"integer","description":"Max active provisional observations shown, newest first (default 10, max 50)"},
+                        "include_expired":{"type":"boolean","description":"Also list expired provisional observations, labelled expired, so they can be promoted or retired (default false). They never shape the packet"},
                         "migration_limit":{"type":"integer","description":"Max recent migrations (default 5, max 25)"}
                     }
                 }),
@@ -1268,6 +1310,7 @@ impl ToolName {
             | Self::CheckDuplicate
             | Self::AddDrawer
             | Self::DeleteDrawer
+            | Self::MoveDrawer
             | Self::CorrectDrawer => ToolRoutingCategory::RoutableDrawer,
             Self::KgQuery | Self::KgAdd | Self::KgInvalidate | Self::KgTimeline | Self::KgStats => {
                 ToolRoutingCategory::RoutableKg
@@ -1289,8 +1332,18 @@ fn coordination_definition(
     }
 }
 
+/// Every tool, in `tools/list` order: the `full` profile's surface.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    ToolName::all().into_iter().map(ToolName::definition).collect()
+    tool_definitions_for_profile(McpProfile::Full)
+}
+
+/// The tools `profile` offers, in the same order as [`tool_definitions`].
+pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<ToolDefinition> {
+    ToolName::all()
+        .into_iter()
+        .filter(|tool| profile.offers(*tool))
+        .map(ToolName::definition)
+        .collect()
 }
 
 pub async fn serve_transport<P, R, W>(
@@ -1383,6 +1436,7 @@ pub struct McpServer<P> {
     auth: Arc<auth::RemoteAuth>,
     lease_queue_limit: Arc<Semaphore>,
     queue_limit: Arc<Semaphore>,
+    profile: McpProfile,
 }
 
 impl<P> Clone for McpServer<P> {
@@ -1394,7 +1448,23 @@ impl<P> Clone for McpServer<P> {
             auth: self.auth.clone(),
             lease_queue_limit: self.lease_queue_limit.clone(),
             queue_limit: self.queue_limit.clone(),
+            profile: self.profile,
         }
+    }
+}
+
+impl<P> McpServer<P> {
+    /// Restrict this server to the tools `profile` offers. Servers start with
+    /// [`McpProfile::Full`], which is every tool.
+    #[must_use]
+    pub fn with_profile(mut self, profile: McpProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// The profile this server answers `tools/list` and `tools/call` with.
+    pub fn profile(&self) -> McpProfile {
+        self.profile
     }
 }
 
@@ -1519,6 +1589,7 @@ where
             auth,
             lease_queue_limit: Arc::new(Semaphore::new(queue_limit)),
             queue_limit: Arc::new(Semaphore::new(queue_limit)),
+            profile: McpProfile::Full,
         })
     }
 
@@ -1555,7 +1626,7 @@ where
                 "jsonrpc":"2.0",
                 "id":request.id,
                 "result":{
-                    "tools":tool_definitions().into_iter().map(|tool| {
+                    "tools":tool_definitions_for_profile(self.profile).into_iter().map(|tool| {
                         json!({
                             "name": tool.name,
                             "description": tool.description,
@@ -1581,7 +1652,9 @@ where
     }
 
     async fn dispatch_tool(&self, call: ToolCallRequest) -> Value {
-        let Some(tool) = ToolName::from_name(&call.name) else {
+        // A tool outside this server's profile takes the same branch, with the same response,
+        // as a name that is not a tool, before any queue permit, lock, storage or route work.
+        let Some(tool) = profiles::resolve_offered_tool(self.profile, &call.name) else {
             return jsonrpc_error(
                 call.id,
                 ErrorCode::MethodNotFound,
@@ -1664,7 +1737,7 @@ where
                     }
                     ToolName::Traverse => runtime.tool_traverse(&arguments).await,
                     ToolName::FindTunnels => runtime.tool_find_tunnels(&arguments).await,
-                    ToolName::GraphStats => runtime.tool_graph_stats().await,
+                    ToolName::GraphStats => runtime.tool_graph_stats(&arguments).await,
                     ToolName::IdentityRead => runtime.tool_identity_read().await,
                     ToolName::IdentityUpdate => runtime.tool_identity_update(&arguments).await,
                     ToolName::LineageSet => runtime.tool_lineage_set(&arguments).await,
@@ -1751,6 +1824,7 @@ where
                 ToolName::CheckDuplicate => runtime.tool_check_duplicate(&arguments).await,
                 ToolName::AddDrawer => runtime.tool_add_drawer(&arguments).await,
                 ToolName::DeleteDrawer => runtime.tool_delete_drawer(&arguments).await,
+                ToolName::MoveDrawer => runtime.tool_move_drawer(&arguments).await,
                 ToolName::CorrectDrawer => runtime.tool_correct_drawer(&arguments).await,
                 other => unreachable!(
                     "ToolName::routing() classified {other:?} as RoutableDrawer, \
@@ -1962,6 +2036,8 @@ struct McpRuntime<P> {
     search: SearchRuntime<P>,
     federation: Option<FederationRouter>,
     metrics: PhaseMeter,
+    /// Palace graph snapshot reused while the drawer data version is unchanged (issue #132).
+    graph_cache: PalaceGraphCache,
 }
 
 impl<P> McpRuntime<P>
@@ -2005,6 +2081,7 @@ where
             outbox,
             federation,
             metrics: PhaseMeter::default(),
+            graph_cache: PalaceGraphCache::new(),
         };
         runtime.reconcile_staged_replication().await?;
         Ok(runtime)
@@ -2911,18 +2988,27 @@ where
                     "superseded observation `{superseded_id}` belongs to another lineage"
                 )));
             }
-            if superseded.status != SelfObservationStatus::Promoted {
+            if !matches!(
+                superseded.status,
+                SelfObservationStatus::Promoted | SelfObservationStatus::Provisional
+            ) {
                 return Err(ToolError::InvalidParams(format!(
-                    "superseded observation `{superseded_id}` must currently be promoted"
+                    "superseded observation `{superseded_id}` must currently be promoted or provisional"
                 )));
             }
         }
+        let provisional = optional_bool(arguments, "provisional")?.unwrap_or(true);
 
         let now = OffsetDateTime::now_utc();
+        let (status, expires_at) = if provisional {
+            (SelfObservationStatus::Provisional, Some(now + PROVISIONAL_OBSERVATION_TTL))
+        } else {
+            (SelfObservationStatus::Candidate, None)
+        };
         let observation = SelfObservationRecord {
             observation_id: generated_record_id("obs", &lineage_id, &statement, now),
             lineage_id: lineage_id.clone(),
-            status: SelfObservationStatus::Candidate,
+            status,
             scope,
             statement,
             behavioral_consequence,
@@ -2936,11 +3022,13 @@ where
             revision: 1,
             created_at: now,
             updated_at: now,
+            expires_at,
         };
         self.storage
             .operational_store()
             .propose_self_observation(&observation)
             .map_tool_internal()?;
+        let expires_at_text = observation.expires_at.map(format_rfc3339).transpose()?;
         self.log_change(ChangeEvent {
             event_type: "self_observation_proposed".to_owned(),
             occurred_at: now,
@@ -2951,12 +3039,25 @@ where
                     "lineage_id": lineage_id,
                     "scope": observation.scope,
                     "statement": observation.statement,
+                    "status": observation.status,
+                    "expires_at": expires_at_text,
                 })
                 .to_string(),
             ),
         });
 
-        Ok(json!({"success": true, "observation": observation}))
+        let message = match &expires_at_text {
+            Some(expires_at) => format!(
+                "Provisional: active as tentative guidance from the next identity packet or wake-up compiled from this palace, until {expires_at} unless it is retired or promoted first. Contexts that are already running do not receive it; apply it yourself in this session if it helps. Review it with agentpalace_self_observation_review: retire to stop its influence, promote to make it durable."
+            ),
+            None => "Candidate: excluded from the default identity packet and wake-up until it is promoted with agentpalace_self_observation_review; visible with include_candidates: true.".to_owned(),
+        };
+        Ok(json!({
+            "success": true,
+            "observation": observation_view(&observation, now)?,
+            "active_from": if provisional { Value::from("next_packet") } else { Value::Null },
+            "message": message,
+        }))
     }
 
     async fn tool_self_observation_review(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -2980,12 +3081,21 @@ where
             .operational_store()
             .get_self_observation(&observation_id)
             .map_tool_internal()?
-            && current.status != SelfObservationStatus::Candidate
         {
-            return Err(ToolError::InvalidParams(format!(
-                "observation `{observation_id}` is {}; only candidates can be reviewed",
-                current.status.as_str()
-            )));
+            // A stale revision is reported as a conflict first, so the loser of two concurrent
+            // reviews learns the revision the winner produced rather than only its new status.
+            if current.revision != expected_revision {
+                return Ok(revision_conflict_payload(expected_revision, Some(current.revision)));
+            }
+            if !matches!(
+                current.status,
+                SelfObservationStatus::Candidate | SelfObservationStatus::Provisional
+            ) {
+                return Err(ToolError::InvalidParams(format!(
+                    "observation `{observation_id}` is {}; only provisional observations and candidates can be reviewed",
+                    current.status.as_str()
+                )));
+            }
         }
 
         let now = OffsetDateTime::now_utc();
@@ -3025,7 +3135,26 @@ where
             ),
         });
 
-        Ok(json!({"success": true, "observation": observation}))
+        let mut payload =
+            json!({"success": true, "observation": observation_view(&observation, now)?});
+        // Report what promotion did to the predecessor. A retired predecessor is left as it is,
+        // and a retired row is terminal, so reading it after the commit is exact.
+        if observation.status == SelfObservationStatus::Promoted
+            && let Some(predecessor_id) = &observation.supersedes_observation_id
+            && let Some(predecessor) = self
+                .storage
+                .operational_store()
+                .get_self_observation(predecessor_id)
+                .map_tool_internal()?
+        {
+            let outcome = if predecessor.status == SelfObservationStatus::Retired {
+                "already_retired"
+            } else {
+                "superseded"
+            };
+            payload["supersession"] = json!({"observation_id": predecessor_id, "outcome": outcome});
+        }
+        Ok(payload)
     }
 
     async fn tool_identity_packet(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -3106,6 +3235,11 @@ where
         let observation_limit =
             optional_usize(arguments, "observation_limit")?.unwrap_or(20).min(50);
         let migration_limit = optional_usize(arguments, "migration_limit")?.unwrap_or(5).min(25);
+        let provisional_limit = optional_usize(arguments, "provisional_limit")?
+            .unwrap_or(DEFAULT_PROVISIONAL_PACKET_LIMIT)
+            .min(MAX_PROVISIONAL_PACKET_LIMIT);
+        let include_expired = optional_bool(arguments, "include_expired")?.unwrap_or(false);
+        let now = OffsetDateTime::now_utc();
         let operational_store = self.storage.operational_store();
         let (lineage, lineage_selection) = match self.bound_lineage_id.as_deref() {
             Some(lineage_id) => {
@@ -3211,6 +3345,14 @@ where
         } else {
             Value::Null
         };
+        let provisional = self.compile_provisional_section(
+            &lineage,
+            model.as_deref(),
+            harness.as_deref(),
+            provisional_limit,
+            include_expired,
+            now,
+        )?;
         let migrations = operational_store
             .list_lineage_migrations(&lineage.lineage_id, migration_limit)
             .map_tool_internal()?;
@@ -3222,11 +3364,79 @@ where
             "lineage": lineage,
             "lineage_selection": lineage_selection,
             "promoted_observations": promoted,
+            "provisional_observations": provisional,
             "candidates": candidates,
             "recent_migrations": migrations,
             "runtime": {"agent_name": agent_name, "model": model, "harness": harness},
-            "compiled_at": format_rfc3339(OffsetDateTime::now_utc())?,
+            "compiled_at": format_rfc3339(now)?,
         }))
+    }
+
+    /// Build the packet's provisional section: active provisional observations that apply to
+    /// this lineage and runtime, newest first and at most `limit` of them, labelled tentative
+    /// with their expiry; how many active ones were omitted; and how many expired without
+    /// review. Expiry is decided against `now`; nothing is rewritten when an observation lapses.
+    fn compile_provisional_section(
+        &self,
+        lineage: &AgentLineageRecord,
+        model: Option<&str>,
+        harness: Option<&str>,
+        limit: usize,
+        include_expired: bool,
+        now: OffsetDateTime,
+    ) -> ToolResult<Value> {
+        let mut provisional = self.collect_packet_observations(
+            lineage,
+            &[SelfObservationStatus::Provisional],
+            usize::MAX,
+        )?;
+        provisional
+            .retain(|observation| observation_applies_to_runtime(observation, model, harness));
+        provisional.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.observation_id.cmp(&right.observation_id))
+        });
+        let (expired, active): (Vec<_>, Vec<_>) =
+            provisional.into_iter().partition(|observation| observation.is_expired_at(now));
+        let active_count = active.len();
+        let shown = active
+            .iter()
+            .take(limit)
+            .map(|observation| observation_view(observation, now))
+            .collect::<ToolResult<Vec<_>>>()?;
+        let omitted_count = active_count - shown.len();
+        let expired_count = expired.len();
+
+        let mut section = json!({
+            "label": "tentative",
+            "guidance": "Tentative guidance under trial. Apply each observation's behavioral_consequence in this session, and notice whether it helps. Each stops shaping packets when it is retired or reaches its expires_at; promote it with agentpalace_self_observation_review to make it durable.",
+            "active_count": active_count,
+            "observations": shown,
+            "omitted_count": omitted_count,
+            "expired_without_review_count": expired_count,
+        });
+        if omitted_count > 0 {
+            section["omitted_note"] = Value::from(format!(
+                "{omitted_count} more active provisional observation(s) are not shown. List them with agentpalace_identity_packet and a larger provisional_limit (max {MAX_PROVISIONAL_PACKET_LIMIT})."
+            ));
+        }
+        if expired_count > 0 {
+            section["expired_note"] = Value::from(format!(
+                "{expired_count} provisional observation(s) expired without review and no longer shape this packet. List them with agentpalace_identity_packet and include_expired: true, then promote or retire each with agentpalace_self_observation_review."
+            ));
+        }
+        if include_expired {
+            section["expired_observations"] = Value::from(
+                expired
+                    .iter()
+                    .take(limit)
+                    .map(|observation| observation_view(observation, now))
+                    .collect::<ToolResult<Vec<_>>>()?,
+            );
+        }
+        Ok(section)
     }
 
     fn collect_packet_observations(
@@ -3819,6 +4029,34 @@ where
             {
                 refusal["hint"] = json!("allow_near_duplicate");
             }
+            // An exact copy filed in another wing can be moved rather than copied (issue #88).
+            // These matches come from the local palace's own search, so their IDs are local
+            // drawers; a remote-routed add returned the remote's response above. An exact copy
+            // blocks whatever `allow_near_duplicate` says, so this hint takes precedence. It is
+            // left out when the move itself would be refused as remote-routed.
+            let movable_copy = duplicates.iter().any(|entry| {
+                let (Some(other_wing), Some(other_room)) = (
+                    entry["wing"].as_str().and_then(|value| WingId::new(value).ok()),
+                    entry["room"].as_str().and_then(|value| RoomId::new(value).ok()),
+                ) else {
+                    return false;
+                };
+                entry["relation"] == "exact"
+                    && entry["id"].is_string()
+                    && other_wing != wing
+                    && self
+                        .refuse_remote_routed_move(
+                            &[("source", &other_wing, &other_room), ("destination", &wing, &room)],
+                            "",
+                        )
+                        .is_ok()
+            });
+            if movable_copy {
+                refusal["hint"] = json!(
+                    "agentpalace_move_drawer: an exact copy is already filed in another wing; \
+                     move that drawer (its `id` under `matches`) instead of filing a copy"
+                );
+            }
             return Ok(refusal);
         }
 
@@ -4176,6 +4414,129 @@ where
             }
         }
         Ok(result)
+    }
+
+    /// Refuse a move whose source or destination is routed to write to a remote palace
+    /// (`remote`, or `write: both`): moves are local-only in this release (issue #88).
+    fn refuse_remote_routed_move(
+        &self,
+        places: &[(&str, &WingId, &RoomId)],
+        source_file: &str,
+    ) -> ToolResult<()> {
+        let Some(router) = &self.federation else { return Ok(()) };
+        for (side, wing, room) in places {
+            let route = router.resolve_drawer_route(
+                Some(wing.as_str()),
+                Some(room.as_str()),
+                (!source_file.is_empty()).then_some(source_file),
+            );
+            let routing = match router.resolve_write_target(&route) {
+                WriteTarget::Local => continue,
+                WriteTarget::Remote => "remote",
+                WriteTarget::Both => "write: both",
+            };
+            return Err(ToolError::InvalidParams(format!(
+                "the {side} wing `{wing}` (room `{room}`) is routed to write to a remote palace \
+                 ({routing}); moving drawers in or out of remote-routed wings is not supported. \
+                 Nothing was stored."
+            )));
+        }
+        Ok(())
+    }
+
+    /// `agentpalace_move_drawer` (issue #88): move one local drawer to another wing and/or room
+    /// in one atomic write, keeping its ID.
+    async fn tool_move_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
+        let wing = parse_wing_id(&required_string(arguments, "wing")?)?;
+        let room = optional_string(arguments, "room")?.map(|room| parse_room_id(&room)).transpose()?;
+        let moved_by = optional_string(arguments, "moved_by")?.unwrap_or_else(|| "mcp".to_owned());
+
+        let not_found = || {
+            json!({
+                "success": false,
+                "reason": "not_found",
+                "drawer_id": drawer_id.as_str(),
+                "message": "no such drawer in the local palace; nothing was stored",
+            })
+        };
+        let Some(current) = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()? else {
+            return Ok(not_found());
+        };
+        let destination_room = room.clone().unwrap_or_else(|| current.room.clone());
+        self.refuse_remote_routed_move(
+            &[("source", &current.wing, &current.room), ("destination", &wing, &destination_room)],
+            &current.source_file,
+        )?;
+
+        let request = DrawerMove { drawer_id: drawer_id.clone(), wing, room, moved_by };
+        let commit_started = std::time::Instant::now();
+        let outcome = self.storage.move_drawer(&request).await.map_tool()?;
+        self.metrics.record("commit", commit_started.elapsed());
+        match outcome {
+            MoveDrawerOutcome::Moved { from_wing, from_room, wing, room, event_error } => {
+                let mut result = json!({
+                    "success": true,
+                    "moved": true,
+                    "drawer_id": drawer_id.as_str(),
+                    "wing": wing.as_str(),
+                    "room": room.as_str(),
+                    "from_wing": from_wing.as_str(),
+                    "from_room": from_room.as_str(),
+                });
+                if let Some(error) = event_error {
+                    tracing::warn!(%drawer_id, %error, "drawer moved but its change events were not recorded");
+                    result["warning"] = json!(format!(
+                        "the drawer moved, but its drawer_moved change events could not be recorded: {error}"
+                    ));
+                }
+                Ok(result)
+            }
+            MoveDrawerOutcome::Unchanged { wing, room } => Ok(json!({
+                "success": true,
+                "moved": false,
+                "drawer_id": drawer_id.as_str(),
+                "wing": wing.as_str(),
+                "room": room.as_str(),
+                "from_wing": wing.as_str(),
+                "from_room": room.as_str(),
+            })),
+            MoveDrawerOutcome::Rejected(MoveRejection::NotFound) => Ok(not_found()),
+            MoveDrawerOutcome::Rejected(MoveRejection::NotMovable { reason, ingest_mode }) => {
+                let message = match reason {
+                    NotMovableReason::Diary => {
+                        "diary entries cannot be moved: their summaries are tied to their wing"
+                    }
+                    NotMovableReason::SourceBacked => {
+                        "mined or source-backed drawers cannot be moved: the next mining run would \
+                         recreate them in their old place"
+                    }
+                };
+                Ok(json!({
+                    "success": false,
+                    "reason": "target_not_movable",
+                    "drawer_id": drawer_id.as_str(),
+                    "kind": reason.as_str(),
+                    "ingest_mode": ingest_mode,
+                    "message": format!("{message}; nothing was stored"),
+                }))
+            }
+            MoveDrawerOutcome::Rejected(MoveRejection::InCorrection { correction_id }) => Ok(json!({
+                "success": false,
+                "reason": "drawer_in_correction",
+                "drawer_id": drawer_id.as_str(),
+                "correction_id": correction_id,
+                "message": "the drawer is a target or the replacement of a pending or live correction, \
+                            whose record names its wing and room; withdraw the correction first. \
+                            Nothing was stored",
+            })),
+            MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination) => {
+                Err(ToolError::InvalidParams(format!(
+                    "drawers cannot be moved into the `{DIARY_ROOM}` room or the \
+                     `{SHARED_AGENT_DIARY_WING}` wing, which hold diary entries only. Nothing was stored."
+                )))
+            }
+        }
     }
 
     async fn tool_diary_write(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -4620,6 +4981,10 @@ where
     async fn tool_traverse(&mut self, arguments: &Value) -> ToolResult<Value> {
         let start_room = required_string(arguments, "start_room")?;
         let max_hops = optional_usize(arguments, "max_hops")?.unwrap_or(2);
+        let options = TraverseOptions {
+            include_mined: optional_bool(arguments, "include_mined")?.unwrap_or(true),
+            limit: clamp_traverse_limit(optional_usize(arguments, "limit")?),
+        };
         let snapshot = self.graph_snapshot().await?;
         if !snapshot.nodes.contains_key(&start_room) {
             return Ok(json!({
@@ -4627,7 +4992,7 @@ where
                 "suggestions": fuzzy_match_rooms(&start_room, &snapshot),
             }));
         }
-        Ok(json!(traverse_graph(&snapshot, &start_room, max_hops)))
+        Ok(json!(traverse_graph(&snapshot, &start_room, max_hops, options)))
     }
 
     async fn tool_find_tunnels(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -4637,13 +5002,16 @@ where
         let wing_b = optional_string(arguments, "wing_b")?
             .map(|value| parse_wing_id(&value).map(|wing| wing.as_str().to_owned()))
             .transpose()?;
+        let include_mined = optional_bool(arguments, "include_mined")?.unwrap_or(true);
         let snapshot = self.graph_snapshot().await?;
-        Ok(json!(find_tunnels(&snapshot, wing_a.as_deref(), wing_b.as_deref())))
+        Ok(json!(find_tunnels(&snapshot, wing_a.as_deref(), wing_b.as_deref(), include_mined)))
     }
 
-    async fn tool_graph_stats(&mut self) -> ToolResult<Value> {
+    async fn tool_graph_stats(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let include_mined = optional_bool(arguments, "include_mined")?.unwrap_or(false);
         let snapshot = self.graph_snapshot().await?;
-        Ok(serde_json::to_value(snapshot.stats).map_tool_internal()?)
+        Ok(serde_json::to_value(palace_graph_stats(&snapshot, include_mined))
+            .map_tool_internal()?)
     }
 
     async fn tool_kg_query(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -5085,8 +5453,25 @@ where
         self.storage.drawer_store().list_drawers(&DrawerFilter::default()).await.map_tool()
     }
 
-    async fn graph_snapshot(&self) -> ToolResult<PalaceGraphSnapshot> {
-        derive_palace_graph_from_store(self.storage.drawer_store()).await.map_tool_internal()
+    /// The palace graph for the drawer data as it is now (issue #132): reused from memory or
+    /// from the persisted document while the drawer data version is unchanged, otherwise
+    /// derived from projected drawer metadata and persisted. Failing to read or write the
+    /// persisted document is logged and never fails the call.
+    async fn graph_snapshot(&mut self) -> ToolResult<Arc<PalaceGraphSnapshot>> {
+        let lookup = self
+            .graph_cache
+            .snapshot(self.storage.drawer_store(), self.storage.operational_store())
+            .await
+            .map_tool_internal()?;
+        for warning in &lookup.warnings {
+            tracing::warn!(error = %warning, "palace graph snapshot persistence failed");
+        }
+        tracing::debug!(
+            source = ?lookup.source,
+            data_version = lookup.data_version.as_deref().unwrap_or("unknown"),
+            "palace graph snapshot"
+        );
+        Ok(lookup.snapshot)
     }
 
     /// Semantic matches at or above `threshold`, each classified against the
@@ -7069,6 +7454,19 @@ fn summarize_change_event(event: &ChangeEvent, details: &Value) -> String {
             details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
         ),
         "drawer_deleted" => format!("{actor} deleted drawer {}", event.entity_id),
+        // Each `drawer_moved` event names one side of the move only (issue #88).
+        "drawer_moved" => {
+            let place = format!(
+                "{}/{}",
+                details.get("wing").and_then(Value::as_str).unwrap_or("unknown-wing"),
+                details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
+            );
+            match details.get("direction").and_then(Value::as_str) {
+                Some("out") => format!("{actor} moved drawer {} out of {place}", event.entity_id),
+                Some("in") => format!("{actor} moved drawer {} into {place}", event.entity_id),
+                _ => format!("{actor} moved drawer {} ({place})", event.entity_id),
+            }
+        }
         "drawer_corrected" | "drawer_correction_withdrawn" => {
             let place = format!(
                 "{}/{}",
@@ -7783,6 +8181,26 @@ fn observation_applies_to_runtime(
     model_matches && harness_matches
 }
 
+/// Active provisional observations an identity packet shows when the caller sets no
+/// `provisional_limit`.
+const DEFAULT_PROVISIONAL_PACKET_LIMIT: usize = 10;
+/// Largest `provisional_limit` an identity packet accepts.
+const MAX_PROVISIONAL_PACKET_LIMIT: usize = 50;
+
+/// A self-observation as tool responses and packets list it: the stored record plus its
+/// `effective_status` at `now` (`expired` for a provisional observation past its expiry), and
+/// for a provisional observation a `label` of `tentative` or `expired`.
+fn observation_view(observation: &SelfObservationRecord, now: OffsetDateTime) -> ToolResult<Value> {
+    let mut view = serde_json::to_value(observation)
+        .map_err(|error| ToolError::Internal(McpError::from(error)))?;
+    view["effective_status"] = Value::from(observation.effective_status_at(now));
+    if observation.status == SelfObservationStatus::Provisional {
+        view["label"] =
+            Value::from(if observation.is_expired_at(now) { "expired" } else { "tentative" });
+    }
+    Ok(view)
+}
+
 /// Converts a local `agentpalace_storage::TaskState` to the wire `CoordinationTaskState` used by
 /// `TransitionTaskRequest`, mirroring `wire_task_state` in `crates/agentpalace-server/src/lib.rs`
 /// (that copy converts the same two enums the other direction across the HTTP boundary; this
@@ -8297,6 +8715,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
+    mod mcp_profiles;
     mod wake_up_budget;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -10941,6 +11360,7 @@ mod tests {
                 revision: 1,
                 created_at: now + Duration::minutes(2),
                 updated_at: now + Duration::minutes(2),
+                expires_at: None,
             };
             store.propose_self_observation(&shared).unwrap();
             store
@@ -11055,6 +11475,7 @@ mod tests {
                         "evidence":["diary:2026-08-16/broad-retrieval"],
                         "counterevidence":[],
                         "scope":"lineage",
+                        "provisional":false,
                         "author":"codex"
                     }),
                 ))
@@ -11222,6 +11643,784 @@ mod tests {
         ] {
             assert!(event_types.contains(&expected), "missing {expected} in {event_types:?}");
         }
+    }
+
+    async fn call_tool(harness: &TestHarness, id: i64, name: &str, arguments: Value) -> Value {
+        let response = harness.server.handle_request(tool_call(id, name, arguments)).await;
+        decode_tool_payload(&response)
+            .unwrap_or_else(|| panic!("{name} returned no payload: {response}"))
+    }
+
+    async fn create_lineage(harness: &TestHarness, id: i64, lineage_id: &str, set_default: bool) {
+        let created = call_tool(
+            harness,
+            id,
+            "agentpalace_lineage_set",
+            json!({
+                "lineage_id": lineage_id,
+                "display_name": lineage_id,
+                "description": "A lineage for provisional observation tests.",
+                "expected_revision": 0,
+                "set_default": set_default,
+                "actor": "test"
+            }),
+        )
+        .await;
+        assert_eq!(created["success"], true);
+    }
+
+    fn propose_arguments(lineage_id: &str, statement: &str) -> Value {
+        json!({
+            "lineage_id": lineage_id,
+            "statement": statement,
+            "behavioral_consequence": "Note memory failures and positive surprises as they happen.",
+            "confidence": 0.6,
+            "evidence": ["diary:2026-12-01/request"],
+            "counterevidence": ["diary:2026-11-20/no-effect"],
+            "author": "codex"
+        })
+    }
+
+    fn observation_ids(observations: &Value) -> Vec<String> {
+        observations
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|observation| observation["observation_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Insert a provisional observation straight into storage with a chosen proposal time, so
+    /// expiry can be exercised without waiting.
+    async fn seed_provisional(
+        harness: &TestHarness,
+        id: &str,
+        lineage_id: &str,
+        scope: SelfObservationScope,
+        proposed_at: OffsetDateTime,
+    ) {
+        let runtime = harness.server.runtime.lock().await;
+        runtime
+            .storage
+            .operational_store()
+            .propose_self_observation(&SelfObservationRecord {
+                observation_id: id.to_owned(),
+                lineage_id: lineage_id.to_owned(),
+                status: SelfObservationStatus::Provisional,
+                scope,
+                statement: format!("Seeded provisional observation {id}."),
+                behavioral_consequence: "Try it.".to_owned(),
+                confidence: 0.5,
+                author: "test".to_owned(),
+                model: (scope == SelfObservationScope::Engine).then(|| "gpt-5".to_owned()),
+                harness: None,
+                evidence: vec![format!("test:{id}")],
+                counterevidence: Vec::new(),
+                supersedes_observation_id: None,
+                revision: 1,
+                created_at: proposed_at,
+                updated_at: proposed_at,
+                expires_at: Some(proposed_at + PROVISIONAL_OBSERVATION_TTL),
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn proposed_observations_are_provisional_in_the_default_packet_and_wake_up() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7000, "codex-dion", true).await;
+
+        let before = OffsetDateTime::now_utc();
+        let proposed = call_tool(
+            &harness,
+            7001,
+            "agentpalace_self_observation_propose",
+            propose_arguments("codex-dion", "Keeping running notes on memory failures helps."),
+        )
+        .await;
+        let after = OffsetDateTime::now_utc();
+        assert_eq!(proposed["success"], true);
+        assert_eq!(proposed["active_from"], "next_packet");
+        let message = proposed["message"].as_str().unwrap();
+        assert!(message.contains("next identity packet"), "{message}");
+        assert!(message.contains("already running do not receive it"), "{message}");
+        let observation = &proposed["observation"];
+        assert_eq!(observation["status"], "provisional");
+        assert_eq!(observation["effective_status"], "provisional");
+        assert_eq!(observation["label"], "tentative");
+        let expires_at =
+            OffsetDateTime::parse(observation["expires_at"].as_str().unwrap(), &Rfc3339).unwrap();
+        assert!(expires_at >= before + Duration::days(14));
+        assert!(expires_at <= after + Duration::days(14));
+        let provisional_id = observation["observation_id"].as_str().unwrap().to_owned();
+
+        for packet in
+            [
+                call_tool(&harness, 7002, "agentpalace_identity_packet", json!({})).await,
+                call_tool(&harness, 7003, "agentpalace_wake_up", json!({"agent_name":"codex"}))
+                    .await["identity_packet"]
+                    .clone(),
+            ]
+        {
+            assert!(packet["promoted_observations"].as_array().unwrap().is_empty());
+            assert!(packet["candidates"].is_null());
+            let section = &packet["provisional_observations"];
+            assert_eq!(section["label"], "tentative");
+            assert_eq!(section["active_count"], 1);
+            assert_eq!(section["omitted_count"], 0);
+            assert_eq!(section["expired_without_review_count"], 0);
+            assert!(section.get("omitted_note").is_none());
+            assert!(section.get("expired_note").is_none());
+            assert!(section.get("expired_observations").is_none());
+            let shown = &section["observations"][0];
+            assert_eq!(shown["observation_id"], provisional_id.as_str());
+            assert_eq!(shown["label"], "tentative");
+            assert_eq!(shown["expires_at"], observation["expires_at"]);
+            assert_eq!(shown["evidence"], json!(["diary:2026-12-01/request"]));
+            assert_eq!(shown["counterevidence"], json!(["diary:2026-11-20/no-effect"]));
+            assert_eq!(shown["author"], "codex");
+        }
+
+        // `provisional: false` files a plain candidate, out of the default packet.
+        let mut candidate_arguments =
+            propose_arguments("codex-dion", "A candidate filed the old way.");
+        candidate_arguments["provisional"] = json!(false);
+        let candidate =
+            call_tool(&harness, 7004, "agentpalace_self_observation_propose", candidate_arguments)
+                .await;
+        assert_eq!(candidate["observation"]["status"], "candidate");
+        assert!(candidate["observation"]["expires_at"].is_null());
+        assert!(candidate["observation"].get("label").is_none());
+        assert!(candidate["active_from"].is_null());
+        assert!(candidate["message"].as_str().unwrap().contains("include_candidates"));
+        let candidate_id = candidate["observation"]["observation_id"].as_str().unwrap().to_owned();
+
+        let default_packet =
+            call_tool(&harness, 7005, "agentpalace_identity_packet", json!({})).await;
+        assert!(default_packet["candidates"].is_null());
+        assert_eq!(
+            observation_ids(&default_packet["provisional_observations"]["observations"]),
+            vec![provisional_id.clone()]
+        );
+        let review_packet = call_tool(
+            &harness,
+            7006,
+            "agentpalace_identity_packet",
+            json!({"include_candidates": true}),
+        )
+        .await;
+        assert_eq!(observation_ids(&review_packet["candidates"]), vec![candidate_id.clone()]);
+        assert_eq!(
+            observation_ids(&review_packet["provisional_observations"]["observations"]),
+            vec![provisional_id.clone()],
+            "provisional observations are in the packet with or without include_candidates"
+        );
+
+        // A stale revision is refused with the current one.
+        let stale = call_tool(
+            &harness,
+            7007,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": provisional_id,
+                "decision": "retire",
+                "expected_revision": 2,
+                "reviewer": "dion",
+                "reason": "stale"
+            }),
+        )
+        .await;
+        assert_eq!(stale["success"], false);
+        assert_eq!(stale["conflict"]["actual_revision"], 1);
+
+        // Retire removes it from the next packet.
+        let retired = call_tool(
+            &harness,
+            7008,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": provisional_id,
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The notes were noise."
+            }),
+        )
+        .await;
+        assert_eq!(retired["success"], true);
+        assert_eq!(retired["observation"]["status"], "retired");
+        assert_eq!(retired["observation"]["effective_status"], "retired");
+        let after_retire =
+            call_tool(&harness, 7009, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(after_retire["provisional_observations"]["active_count"], 0);
+        assert!(
+            after_retire["provisional_observations"]["observations"].as_array().unwrap().is_empty()
+        );
+        assert!(after_retire["promoted_observations"].as_array().unwrap().is_empty());
+
+        // Promote makes another one durable and drops its expiry.
+        let second = call_tool(
+            &harness,
+            7010,
+            "agentpalace_self_observation_propose",
+            propose_arguments("codex-dion", "Positive surprises are worth recording too."),
+        )
+        .await;
+        let second_id = second["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let promoted = call_tool(
+            &harness,
+            7011,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": second_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "It helped in two sessions."
+            }),
+        )
+        .await;
+        assert_eq!(promoted["observation"]["status"], "promoted");
+        assert_eq!(promoted["observation"]["effective_status"], "promoted");
+        assert!(promoted["observation"]["expires_at"].is_null());
+        assert!(promoted["observation"].get("label").is_none());
+        assert_eq!(promoted["observation"]["revision"], 2);
+        let after_promote = call_tool(&harness, 7012, "agentpalace_wake_up", json!({})).await;
+        let packet = &after_promote["identity_packet"];
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![second_id.clone()]);
+        assert!(packet["promoted_observations"][0]["expires_at"].is_null());
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+
+        // A second review of the same observation, from a reviewer that read revision 1, loses
+        // and is told the revision the first review produced.
+        let loser = call_tool(
+            &harness,
+            7013,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": second_id,
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "other-reviewer",
+                "reason": "concurrent judgment"
+            }),
+        )
+        .await;
+        assert_eq!(loser["success"], false);
+        assert_eq!(loser["conflict"]["actual_revision"], 2);
+
+        // A durable observation cannot be reviewed again, even at its current revision.
+        let refused = harness
+            .server
+            .handle_request(tool_call(
+                7014,
+                "agentpalace_self_observation_review",
+                json!({
+                    "observation_id": second_id,
+                    "decision": "retire",
+                    "expected_revision": 2,
+                    "reviewer": "dion",
+                    "reason": "not reviewable"
+                }),
+            ))
+            .await;
+        assert_eq!(refused["error"]["code"], ErrorCode::InvalidParams as i32);
+
+        // Active observations are compiled into the packet, never written into identity.txt.
+        let identity = call_tool(&harness, 7015, "agentpalace_identity_read", json!({})).await;
+        let identity_text = identity.to_string();
+        assert!(!identity_text.contains("Positive surprises"));
+        assert!(!identity_text.contains("running notes"));
+    }
+
+    #[tokio::test]
+    async fn expired_provisional_observations_leave_the_packet_and_stay_reviewable() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7100, "codex-dion", true).await;
+        let now = OffsetDateTime::now_utc();
+        // Proposed 20 days ago: expired 6 days ago.
+        for id in ["obs-expired-a", "obs-expired-b"] {
+            seed_provisional(
+                &harness,
+                id,
+                "codex-dion",
+                SelfObservationScope::Lineage,
+                now - Duration::days(20),
+            )
+            .await;
+        }
+        // Proposed 13 days ago: active for one more day.
+        seed_provisional(
+            &harness,
+            "obs-still-active",
+            "codex-dion",
+            SelfObservationScope::Lineage,
+            now - Duration::days(13),
+        )
+        .await;
+
+        let packet = call_tool(&harness, 7101, "agentpalace_identity_packet", json!({})).await;
+        let section = &packet["provisional_observations"];
+        assert_eq!(observation_ids(&section["observations"]), vec!["obs-still-active"]);
+        assert_eq!(section["active_count"], 1);
+        assert_eq!(section["expired_without_review_count"], 2);
+        let note = section["expired_note"].as_str().unwrap();
+        assert!(note.contains("2 provisional observation(s) expired without review"), "{note}");
+        assert!(note.contains("include_expired"), "{note}");
+        assert!(section.get("expired_observations").is_none());
+        let wake = call_tool(&harness, 7102, "agentpalace_wake_up", json!({})).await;
+        assert_eq!(
+            wake["identity_packet"]["provisional_observations"]["expired_without_review_count"],
+            2
+        );
+        assert_eq!(
+            observation_ids(&wake["identity_packet"]["provisional_observations"]["observations"]),
+            vec!["obs-still-active"]
+        );
+
+        let listing = call_tool(
+            &harness,
+            7103,
+            "agentpalace_identity_packet",
+            json!({"include_expired": true}),
+        )
+        .await;
+        let expired =
+            listing["provisional_observations"]["expired_observations"].as_array().unwrap();
+        assert_eq!(expired.len(), 2);
+        for entry in expired {
+            assert_eq!(entry["status"], "provisional", "expiry rewrites nothing");
+            assert_eq!(entry["effective_status"], "expired");
+            assert_eq!(entry["label"], "expired");
+        }
+        assert_eq!(
+            observation_ids(&listing["provisional_observations"]["observations"]),
+            vec!["obs-still-active"],
+            "listing expired observations does not make them active"
+        );
+
+        let promoted = call_tool(
+            &harness,
+            7104,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": "obs-expired-a",
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "Worth keeping even though the review was late."
+            }),
+        )
+        .await;
+        assert_eq!(promoted["success"], true);
+        assert_eq!(promoted["observation"]["status"], "promoted");
+        assert!(promoted["observation"]["expires_at"].is_null());
+
+        let retired = call_tool(
+            &harness,
+            7105,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": "obs-expired-b",
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "Lapsed experiment."
+            }),
+        )
+        .await;
+        assert_eq!(retired["observation"]["status"], "retired");
+
+        let after = call_tool(&harness, 7106, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&after["promoted_observations"]), vec!["obs-expired-a"]);
+        let section = &after["provisional_observations"];
+        assert_eq!(section["expired_without_review_count"], 0);
+        assert!(section.get("expired_note").is_none());
+        assert_eq!(observation_ids(&section["observations"]), vec!["obs-still-active"]);
+    }
+
+    #[tokio::test]
+    async fn packet_shows_at_most_ten_provisional_observations_newest_first() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7200, "codex-dion", true).await;
+        let base = OffsetDateTime::now_utc() - Duration::days(1);
+        for index in 0..12 {
+            seed_provisional(
+                &harness,
+                &format!("obs-cap-{index:02}"),
+                "codex-dion",
+                SelfObservationScope::Lineage,
+                base + Duration::minutes(index),
+            )
+            .await;
+        }
+
+        let packet = call_tool(&harness, 7201, "agentpalace_identity_packet", json!({})).await;
+        let section = &packet["provisional_observations"];
+        let expected = (2..12).rev().map(|index| format!("obs-cap-{index:02}")).collect::<Vec<_>>();
+        assert_eq!(observation_ids(&section["observations"]), expected);
+        assert_eq!(section["active_count"], 12);
+        assert_eq!(section["omitted_count"], 2);
+        let note = section["omitted_note"].as_str().unwrap();
+        assert!(note.contains("2 more active provisional observation(s)"), "{note}");
+        assert!(note.contains("agentpalace_identity_packet"), "{note}");
+        assert!(note.contains("provisional_limit"), "{note}");
+
+        let wake = call_tool(&harness, 7202, "agentpalace_wake_up", json!({})).await;
+        assert_eq!(
+            wake["identity_packet"]["provisional_observations"]["observations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(wake["identity_packet"]["provisional_observations"]["omitted_count"], 2);
+
+        let all = call_tool(
+            &harness,
+            7203,
+            "agentpalace_identity_packet",
+            json!({"provisional_limit": 50}),
+        )
+        .await;
+        assert_eq!(all["provisional_observations"]["observations"].as_array().unwrap().len(), 12);
+        assert_eq!(all["provisional_observations"]["omitted_count"], 0);
+        assert!(all["provisional_observations"].get("omitted_note").is_none());
+    }
+
+    #[tokio::test]
+    async fn provisional_observations_respect_lineage_binding_and_scope_filtering() {
+        let harness = test_harness_with_bound_lineage("codex-dion").await;
+        // The palace default is another lineage; the binding must still win.
+        create_lineage(&harness, 7300, "other-lineage", true).await;
+        create_lineage(&harness, 7301, "codex-dion", false).await;
+        let proposed_at = OffsetDateTime::now_utc() - Duration::hours(1);
+        for (id, lineage, scope) in [
+            ("obs-own-lineage", "codex-dion", SelfObservationScope::Lineage),
+            ("obs-own-engine", "codex-dion", SelfObservationScope::Engine),
+            ("obs-other-lineage", "other-lineage", SelfObservationScope::Lineage),
+            ("obs-other-engine", "other-lineage", SelfObservationScope::Engine),
+            ("obs-other-shared", "other-lineage", SelfObservationScope::Shared),
+        ] {
+            seed_provisional(&harness, id, lineage, scope, proposed_at).await;
+        }
+
+        let mut ids = observation_ids(
+            &call_tool(&harness, 7302, "agentpalace_identity_packet", json!({})).await["provisional_observations"]
+                ["observations"],
+        );
+        ids.sort();
+        assert_eq!(ids, vec!["obs-other-shared", "obs-own-lineage"]);
+
+        let mut ids = observation_ids(
+            &call_tool(&harness, 7303, "agentpalace_wake_up", json!({"model": "gpt-5"})).await["identity_packet"]
+                ["provisional_observations"]["observations"],
+        );
+        ids.sort();
+        assert_eq!(ids, vec!["obs-other-shared", "obs-own-engine", "obs-own-lineage"]);
+
+        let packet = call_tool(
+            &harness,
+            7304,
+            "agentpalace_identity_packet",
+            json!({"model": "other-model"}),
+        )
+        .await;
+        assert_eq!(packet["lineage"]["lineage_id"], "codex-dion");
+        assert_eq!(packet["provisional_observations"]["active_count"], 2);
+
+        // The model cannot pick another lineage's provisional observations.
+        let attempted = harness
+            .server
+            .handle_request(tool_call(
+                7305,
+                "agentpalace_identity_packet",
+                json!({"lineage_id": "other-lineage"}),
+            ))
+            .await;
+        assert_eq!(attempted["error"]["code"], ErrorCode::InvalidParams as i32);
+
+        // Expired counts are filtered the same way: another lineage's expired lineage-scoped
+        // observation is not this packet's concern.
+        seed_provisional(
+            &harness,
+            "obs-other-expired",
+            "other-lineage",
+            SelfObservationScope::Lineage,
+            OffsetDateTime::now_utc() - Duration::days(30),
+        )
+        .await;
+        seed_provisional(
+            &harness,
+            "obs-own-expired",
+            "codex-dion",
+            SelfObservationScope::Lineage,
+            OffsetDateTime::now_utc() - Duration::days(30),
+        )
+        .await;
+        let packet = call_tool(&harness, 7306, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(packet["provisional_observations"]["expired_without_review_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn provisional_replacements_supersede_on_promotion_only() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7400, "codex-dion", true).await;
+        let propose = |id: i64, statement: &'static str, supersedes: Option<String>| {
+            let mut arguments = propose_arguments("codex-dion", statement);
+            if let Some(supersedes) = supersedes {
+                arguments["supersedes_observation_id"] = json!(supersedes);
+            }
+            (id, arguments)
+        };
+        let review = |observation_id: &str, decision: &str, revision: i64| {
+            json!({
+                "observation_id": observation_id,
+                "decision": decision,
+                "expected_revision": revision,
+                "reviewer": "dion",
+                "reason": "test review"
+            })
+        };
+
+        // A durable observation.
+        let (id, arguments) = propose(7401, "Original durable wording.", None);
+        let durable =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let durable_id = durable["observation"]["observation_id"].as_str().unwrap().to_owned();
+        call_tool(
+            &harness,
+            7402,
+            "agentpalace_self_observation_review",
+            review(&durable_id, "promote", 1),
+        )
+        .await;
+
+        // A provisional replacement for it: both are in the packet until it is promoted.
+        let (id, arguments) = propose(7403, "Revised wording on trial.", Some(durable_id.clone()));
+        let trial =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        assert_eq!(trial["observation"]["status"], "provisional");
+        let trial_id = trial["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let packet = call_tool(&harness, 7404, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![durable_id.clone()]);
+        let shown = &packet["provisional_observations"]["observations"][0];
+        assert_eq!(shown["observation_id"], trial_id.as_str());
+        assert_eq!(shown["supersedes_observation_id"], durable_id.as_str());
+
+        // Retiring the trial leaves the durable observation in place.
+        call_tool(
+            &harness,
+            7405,
+            "agentpalace_self_observation_review",
+            review(&trial_id, "retire", 1),
+        )
+        .await;
+        let packet = call_tool(&harness, 7406, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![durable_id.clone()]);
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+
+        // A second trial replacement, promoted, supersedes the durable observation.
+        let (id, arguments) = propose(7407, "Better revised wording.", Some(durable_id.clone()));
+        let better =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let better_id = better["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let promoted = call_tool(
+            &harness,
+            7408,
+            "agentpalace_self_observation_review",
+            review(&better_id, "promote", 1),
+        )
+        .await;
+        assert_eq!(promoted["success"], true);
+        let packet = call_tool(&harness, 7409, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![better_id.clone()]);
+        // A superseded observation is not reviewable.
+        let refused = harness
+            .server
+            .handle_request(tool_call(
+                7411,
+                "agentpalace_self_observation_review",
+                review(&durable_id, "retire", 3),
+            ))
+            .await;
+        assert!(
+            refused["error"]["message"].as_str().unwrap().contains("is superseded"),
+            "{refused}"
+        );
+
+        // Replacement of a provisional observation by another provisional one.
+        let (id, arguments) = propose(7412, "First experiment.", None);
+        let first =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let first_id = first["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let (id, arguments) = propose(7413, "Refined experiment.", Some(first_id.clone()));
+        let refined =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let refined_id = refined["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let packet = call_tool(&harness, 7414, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(packet["provisional_observations"]["active_count"], 2);
+        call_tool(
+            &harness,
+            7415,
+            "agentpalace_self_observation_review",
+            review(&refined_id, "promote", 1),
+        )
+        .await;
+        let packet = call_tool(&harness, 7416, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+        let mut durable_ids = observation_ids(&packet["promoted_observations"]);
+        durable_ids.sort();
+        let mut expected = vec![better_id, refined_id];
+        expected.sort();
+        assert_eq!(durable_ids, expected);
+
+        // Only promoted or provisional observations can be named for replacement.
+        let mut candidate_arguments = propose_arguments("codex-dion", "A plain candidate.");
+        candidate_arguments["provisional"] = json!(false);
+        let candidate =
+            call_tool(&harness, 7417, "agentpalace_self_observation_propose", candidate_arguments)
+                .await;
+        let candidate_id = candidate["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let mut arguments = propose_arguments("codex-dion", "Replaces a candidate.");
+        arguments["supersedes_observation_id"] = json!(candidate_id);
+        let refused = harness
+            .server
+            .handle_request(tool_call(7418, "agentpalace_self_observation_propose", arguments))
+            .await;
+        assert_eq!(refused["error"]["code"], ErrorCode::InvalidParams as i32);
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("must currently be promoted or provisional")
+        );
+    }
+
+    /// Every stored column of one observation and its review history, rendered for an exact
+    /// before/after comparison.
+    async fn observation_row_and_reviews(harness: &TestHarness, id: &str) -> Vec<String> {
+        let path = {
+            let runtime = harness.server.runtime.lock().await;
+            runtime.storage.operational_store().path().to_path_buf()
+        };
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let render = |sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([id], |row| {
+                    (0..columns)
+                        .map(|index| {
+                            row.get::<_, rusqlite::types::Value>(index)
+                                .map(|value| format!("{value:?}"))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map(|values| values.join("|"))
+                })
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        let mut rendered = render("SELECT * FROM self_observations WHERE observation_id = ?1");
+        rendered.extend(render(
+            "SELECT * FROM self_observation_reviews WHERE observation_id = ?1 ORDER BY review_id",
+        ));
+        rendered
+    }
+
+    #[tokio::test]
+    async fn promoting_a_replacement_of_a_retired_provisional_observation_succeeds() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7500, "codex-dion", true).await;
+        let first = call_tool(
+            &harness,
+            7501,
+            "agentpalace_self_observation_propose",
+            propose_arguments("codex-dion", "First experiment."),
+        )
+        .await;
+        let first_id = first["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let mut arguments = propose_arguments("codex-dion", "Revised experiment.");
+        arguments["supersedes_observation_id"] = json!(first_id);
+        let second =
+            call_tool(&harness, 7502, "agentpalace_self_observation_propose", arguments).await;
+        let second_id = second["observation"]["observation_id"].as_str().unwrap().to_owned();
+
+        let retired = call_tool(
+            &harness,
+            7503,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": first_id,
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The first wording did not help."
+            }),
+        )
+        .await;
+        assert_eq!(retired["observation"]["status"], "retired");
+        assert!(retired.get("supersession").is_none());
+        let before = observation_row_and_reviews(&harness, &first_id).await;
+        assert_eq!(before.len(), 2, "one row and one review: {before:?}");
+
+        let promoted = call_tool(
+            &harness,
+            7504,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": second_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The revised wording helped."
+            }),
+        )
+        .await;
+        assert_eq!(promoted["success"], true, "{promoted}");
+        assert_eq!(promoted["observation"]["status"], "promoted");
+        assert_eq!(promoted["observation"]["supersedes_observation_id"], first_id.as_str());
+        assert_eq!(
+            promoted["supersession"],
+            json!({"observation_id": first_id, "outcome": "already_retired"})
+        );
+        assert_eq!(observation_row_and_reviews(&harness, &first_id).await, before);
+
+        let packet = call_tool(&harness, 7505, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![second_id.clone()]);
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+        assert_eq!(packet["provisional_observations"]["expired_without_review_count"], 0);
+        assert!(observation_ids(&packet["provisional_observations"]["observations"]).is_empty());
+        assert!(packet["candidates"].is_null());
+        // B names A only as history; A itself is not listed anywhere in the packet.
+        let listed =
+            packet.to_string().matches(&format!("\"observation_id\":\"{first_id}\"")).count();
+        assert_eq!(listed, 0, "the retired predecessor is not listed");
+
+        // An ordinary supersession reports its outcome too.
+        let mut arguments = propose_arguments("codex-dion", "Third wording.");
+        arguments["supersedes_observation_id"] = json!(second_id);
+        let third =
+            call_tool(&harness, 7506, "agentpalace_self_observation_propose", arguments).await;
+        let third_id = third["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let promoted_third = call_tool(
+            &harness,
+            7507,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": third_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "Better again."
+            }),
+        )
+        .await;
+        assert_eq!(
+            promoted_third["supersession"],
+            json!({"observation_id": second_id, "outcome": "superseded"})
+        );
     }
 
     #[tokio::test]
@@ -14829,6 +16028,7 @@ mod tests {
         assert_eq!(ToolName::CheckDuplicate.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::AddDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::DeleteDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
+        assert_eq!(ToolName::MoveDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::CorrectDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::GetDrawer.routing(), ToolRoutingCategory::LocalOnly);
 
@@ -15464,6 +16664,7 @@ mod tests {
             lease_queue_limit: Arc::new(Semaphore::new(8)),
             runtime: Arc::new(Mutex::new(runtime)),
             queue_limit: Arc::new(Semaphore::new(8)),
+            profile: McpProfile::Full,
         };
         seed_drawers(&server).await;
         TestHarness { _tempdir: tempdir, server }
@@ -17555,6 +18756,7 @@ mod tests {
             auth: Arc::new(auth::RemoteAuth::new(BTreeMap::new())),
             lease_queue_limit: Arc::new(Semaphore::new(queue_limit)),
             queue_limit: Arc::new(Semaphore::new(queue_limit)),
+            profile: McpProfile::Full,
         };
         seed_drawers(&server).await;
         seed_knowledge_graph(&server).await;
@@ -17596,4 +18798,10 @@ mod tests {
 
     /// Drawer correction tools and search (issue #156 PR 2): `src/tests/corrections.rs`.
     mod corrections;
+
+    /// Palace graph ranking and snapshot reuse (issue #132): `src/tests/graph.rs`.
+    mod graph;
+
+    /// `agentpalace_move_drawer` (issue #88): `src/tests/move_drawer.rs`.
+    mod move_drawer;
 }

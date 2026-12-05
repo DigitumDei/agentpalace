@@ -183,6 +183,7 @@ dependencies = [
  "agentpalace-embeddings",
  "agentpalace-federation",
  "agentpalace-graph",
+ "agentpalace-ingest",
  "agentpalace-mcp-tasks",
  "agentpalace-remote",
  "agentpalace-search",
