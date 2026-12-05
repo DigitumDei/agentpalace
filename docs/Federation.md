@@ -275,6 +275,11 @@ read-only/write failures and hard-delete refusal.
 | `GET /v1/coordination/results/{id}` | Get one task result |
 | `GET /v1/coordination/events` | Coordination audit-event feed (cursor-paginated) |
 
+`search`, `check_duplicate` and `corrections` are valid drawer IDs. `GET` and `DELETE` on
+`/v1/drawers/search`, `/v1/drawers/check_duplicate` and `/v1/drawers/corrections` reach
+the drawer with that ID, with the same scopes and answers as any other
+`/v1/drawers/{id}`. Only `POST` on those paths goes to the static route.
+
 Taxonomy, wings, and rooms counts stream projected wing/room metadata, with
 visible-wing and diary exclusions applied in the storage query. They do not load
 drawer bodies or embeddings and do not truncate counts to a drawer-list limit.
@@ -348,16 +353,24 @@ corrections and applies them to what it returns:
   its correction pinned it), or `replacement_missing: true` with `correction_id`. The
   response may carry `retracted`, the dropped hits without bodies. Every member is
   omitted when empty. A token sees neither a replacement nor a `retracted` entry in a
-  wing it may not read, and diary drawers never appear.
+  wing it may not read, and diary drawers never appear. A correction filed on the
+  server's own palace (through the local tool) can name a diary drawer, for example a
+  replacement filed in the `diary` room. A `correction` marker's `current_drawer_id` and a
+  `retracted` entry's `chain_end_id` are therefore omitted when they would name a diary
+  drawer, a drawer in a wing the token may not read, or a drawer that no longer exists.
 - **Duplicates.** Matches from `POST /v1/drawers/check_duplicate` and the add route's 409
-  carry a `correction` member when the matched drawer is corrected.
+  carry a `correction` member when the matched drawer is corrected. Its
+  `current_drawer_id` is omitted on the same terms as on search.
 - **Reads.** `GET /v1/drawers/{id}` adds the correction members of
   `agentpalace_get_drawer` (`head_correction_id`, `target_changed`, `corrections`,
-  `introduced_by`, `chain`) when the drawer has a correction history. Each correction
-  record is included only if the token may read that record's own wing, which is where
-  the correction was filed and need not be the drawer's current wing: a drawer can be
-  moved once its corrections are withdrawn, and its history keeps them. When nothing is
-  left, the answer is the plain drawer.
+  `introduced_by`, `chain`) when the drawer has a correction history. A correction
+  record is included only if the token may read that record's own wing and every drawer
+  the record names (each target and the replacement) still exists and is not a diary
+  drawer. The record's wing is where the correction was filed and need not be the drawer's
+  current wing: a drawer can be moved once its corrections are withdrawn, and its history
+  keeps them. A record that fails either test is left out whole, not shown with its diary
+  or missing targets removed. The `chain` is left out whole if any of its links is. When
+  nothing is left, the answer is the plain drawer.
 
 The client (`RemoteApi::correct_drawer`) refuses a remote that does not advertise
 `drawer_corrections_v1` with `CapabilityMissing` before sending anything. Search against

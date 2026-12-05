@@ -1324,13 +1324,20 @@ where
 
     let protected = Router::new()
         .route("/v1/info", get(route_info::<P>))
+        // `/v1/drawers/{search,check_duplicate,corrections}` are static siblings of
+        // `/v1/drawers/{id}`, so a drawer whose ID is one of those names would be shadowed.
+        // GET and DELETE on them reach the ordinary drawer handlers with that ID.
         .route(
             "/v1/drawers/search",
-            post(route_drawers_search::<P>).layer(middleware::from_fn(require_read)),
+            post(route_drawers_search::<P>)
+                .layer(middleware::from_fn(require_read))
+                .merge(shadowed_drawer_id_routes::<P>()),
         )
         .route(
             "/v1/drawers/check_duplicate",
-            post(route_drawers_check_duplicate::<P>).layer(middleware::from_fn(require_read)),
+            post(route_drawers_check_duplicate::<P>)
+                .layer(middleware::from_fn(require_read))
+                .merge(shadowed_drawer_id_routes::<P>()),
         )
         .route(
             "/v1/drawers",
@@ -1339,7 +1346,9 @@ where
         .route("/v1/drawers", get(route_drawers_list::<P>).layer(middleware::from_fn(require_read)))
         .route(
             "/v1/drawers/corrections",
-            post(route_drawers_corrections::<P>).layer(middleware::from_fn(require_write)),
+            post(route_drawers_corrections::<P>)
+                .layer(middleware::from_fn(require_write))
+                .merge(shadowed_drawer_id_routes::<P>()),
         )
         .route(
             "/v1/drawers/{id}",
@@ -1739,6 +1748,31 @@ where
             )
             .await?
     };
+    // A correction filed in this palace's own local path may name a diary entry together
+    // with ordinary drawers (targets share a wing, not a room), so a chain can pass through a
+    // diary replacement. The pointers into a chain that a hit returned as itself carries
+    // (`correction.current_drawer_id`, a retraction's `chain_end_id`) are left out when they
+    // name a drawer this token may not be served.
+    let mut page = page;
+    let pointers = page
+        .results
+        .iter()
+        .filter_map(|corrected| corrected.correction.as_ref()?.current_drawer_id.clone())
+        .chain(page.retracted.iter().filter_map(|hit| hit.chain_end_id.clone()))
+        .collect::<Vec<_>>();
+    let unservable = unservable_drawer_ids(&state, &auth.0, pointers).await?;
+    for corrected in &mut page.results {
+        if let Some(marker) = &mut corrected.correction
+            && marker.current_drawer_id.as_ref().is_some_and(|id| unservable.contains(id))
+        {
+            marker.current_drawer_id = None;
+        }
+    }
+    for hit in &mut page.retracted {
+        if hit.chain_end_id.as_ref().is_some_and(|id| unservable.contains(id)) {
+            hit.chain_end_id = None;
+        }
+    }
 
     // A correction and its replacement share one wing, and the hits were filtered above, so a
     // swap cannot reach a drawer this token may not read. Check the shown drawer anyway: the
@@ -2011,7 +2045,7 @@ where
     .await?;
     if !duplicates.is_empty() {
         let mut duplicates = duplicates;
-        annotate_duplicate_corrections(&state, &mut duplicates).await?;
+        annotate_duplicate_corrections(&state, &auth.0, &mut duplicates).await?;
         return Err(ServerError::Duplicate(Value::Array(duplicates)));
     }
     let now = OffsetDateTime::now_utc();
@@ -2118,13 +2152,54 @@ where
             !is_diary_wing_or_room(wing, room) && visibility.contains(wing)
         })
         .collect();
-    annotate_duplicate_corrections(&state, &mut matches).await?;
+    annotate_duplicate_corrections(&state, &auth.0, &mut matches).await?;
     // A series update is not a duplicate.
     let is_duplicate = matches.iter().any(|m| duplicate_relation_blocks(m, false));
     Ok(Json(CheckDuplicateResponse { is_duplicate, matches: Value::Array(matches) }))
 }
 
 // ─── Drawers: get by id ───────────────────────────────────────────────────────
+
+/// GET and DELETE for a static `/v1/drawers/<name>` route, answering for the drawer whose ID
+/// is `<name>` exactly as `/v1/drawers/{id}` does, with the same operation layers.
+fn shadowed_drawer_id_routes<P>() -> axum::routing::MethodRouter<Arc<ServerState<P>>>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    get(route_shadowed_drawer_get::<P>)
+        .layer(middleware::from_fn(require_read))
+        .merge(delete(route_shadowed_drawer_delete::<P>).layer(middleware::from_fn(require_delete)))
+}
+
+/// The drawer ID a static `/v1/drawers/<name>` route stands for: its last path segment.
+fn shadowed_drawer_id(uri: &axum::http::Uri) -> String {
+    uri.path().rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+async fn route_shadowed_drawer_get<P>(
+    state: State<Arc<ServerState<P>>>,
+    auth: axum::extract::Extension<AuthIdentity>,
+    uri: axum::http::Uri,
+) -> Result<axum::response::Response, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    route_drawers_get(state, auth, Path(shadowed_drawer_id(&uri))).await.map(IntoResponse::into_response)
+}
+
+async fn route_shadowed_drawer_delete<P>(
+    state: State<Arc<ServerState<P>>>,
+    auth: axum::extract::Extension<AuthIdentity>,
+    uri: axum::http::Uri,
+    query: Query<DeleteDrawerQuery>,
+) -> Result<axum::response::Response, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    route_drawers_delete(state, auth, Path(shadowed_drawer_id(&uri)), query)
+        .await
+        .map(IntoResponse::into_response)
+}
 
 async fn route_drawers_get<P>(
     State(state): State<Arc<ServerState<P>>>,
@@ -2164,13 +2239,24 @@ where
     // drawer reads exactly as it did before. A correction lives in the wing it was filed in,
     // which is not always the drawer's current wing: a drawer can move (issue #88) once its
     // corrections are withdrawn, and its history keeps them. So each correction record is
-    // shown only if this caller may read that record's own wing; with none left the drawer
-    // reads as one with no history.
+    // shown only if this caller may read that record's own wing. A record filed in this
+    // palace's own local path may also name a diary entry (targets share a wing, not a room),
+    // and diary drawers are never served: a record naming one, or naming a drawer that no
+    // longer exists (whose room cannot be checked), is hidden whole rather than shown with a
+    // target list that would misstate it. With none left the drawer reads as one with no
+    // history.
     let members = agentpalace_search::drawer_correction_members_visible(
         &drawer,
         state.storage.operational_store(),
         state.storage.drawer_store(),
-        |wing| auth.0.allows_wing(Operation::Read, wing.as_str()),
+        Some(|record: &agentpalace_storage::CorrectionRecord, named: &HashMap<DrawerId, DrawerRecord>| {
+            auth.0.allows_wing(Operation::Read, record.wing.as_str())
+                && agentpalace_search::correction_named_drawers(record).all(|id| {
+                    named.get(id).is_some_and(|drawer| {
+                        !is_diary_wing_or_room(drawer.wing.as_str(), drawer.room.as_str())
+                    })
+                })
+        }),
     )
     .await?;
     let has_history = members.get("corrections").and_then(Value::as_array).is_some_and(|c| !c.is_empty())
@@ -2192,11 +2278,41 @@ const SERVER_REJECTION_WORDING: agentpalace_search::RejectionWording<'static> =
         correction_not_found: "no correction with this ID is in this palace; nothing was stored",
     };
 
+/// The IDs among `ids` that must not be named to `auth`: diary drawers, drawers in a wing it
+/// may not read, and IDs that name no stored drawer (whose place cannot be checked).
+async fn unservable_drawer_ids<P>(
+    state: &ServerState<P>,
+    auth: &AuthIdentity,
+    ids: Vec<DrawerId>,
+) -> Result<std::collections::HashSet<DrawerId>, ServerError>
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    if ids.is_empty() {
+        // An empty ID filter means "no filter" to storage.
+        return Ok(std::collections::HashSet::new());
+    }
+    let servable = state
+        .storage
+        .drawer_store()
+        .list_drawers(&DrawerFilter { ids: ids.clone(), include_all_views: true, ..DrawerFilter::default() })
+        .await?
+        .into_iter()
+        .filter(|drawer| {
+            !is_diary_wing_or_room(drawer.wing.as_str(), drawer.room.as_str())
+                && auth.allows_wing(Operation::Read, drawer.wing.as_str())
+        })
+        .map(|drawer| drawer.id)
+        .collect::<std::collections::HashSet<_>>();
+    Ok(ids.into_iter().filter(|id| !servable.contains(id)).collect())
+}
+
 /// Attach a `correction` member to every duplicate match on a drawer that has a head (issue
-/// #156). The match stays a match. Callers filter matches to visible wings first; a marker
-/// only names drawers in the matched drawer's own wing.
+/// #156). The match stays a match. Callers filter matches to visible wings first; a marker's
+/// `current_drawer_id` is left out when it names a drawer `auth` may not be served.
 async fn annotate_duplicate_corrections<P>(
     state: &ServerState<P>,
+    auth: &AuthIdentity,
     matches: &mut [Value],
 ) -> Result<(), ServerError>
 where
@@ -2209,12 +2325,21 @@ where
             Some((id, entry.get("content_hash")?.as_str()?.to_owned()))
         })
         .collect::<Vec<_>>();
-    let markers = agentpalace_search::correction_markers(
+    let mut markers = agentpalace_search::correction_markers(
         &drawers,
         state.storage.operational_store(),
         state.storage.drawer_store(),
     )
     .await?;
+    // As on search: a chain can pass through a diary replacement, which is never named.
+    let pointers =
+        markers.values().filter_map(|marker| marker.current_drawer_id.clone()).collect::<Vec<_>>();
+    let unservable = unservable_drawer_ids(state, auth, pointers).await?;
+    for marker in markers.values_mut() {
+        if marker.current_drawer_id.as_ref().is_some_and(|id| unservable.contains(id)) {
+            marker.current_drawer_id = None;
+        }
+    }
     for entry in matches.iter_mut() {
         let marker = entry
             .get("id")
@@ -2467,7 +2592,7 @@ where
             })
             .collect::<Vec<_>>();
         if !exact.is_empty() {
-            annotate_duplicate_corrections(state, &mut exact).await?;
+            annotate_duplicate_corrections(state, auth, &mut exact).await?;
             return Ok(json!({
                 "success": false,
                 "reason": "duplicate",
@@ -16156,5 +16281,179 @@ mod tests {
 
         let (_, body) = get_drawer_as(&harness, ALICE_TOKEN, &replacement).await;
         assert_eq!(body["introduced_by"]["correction_id"], correction_id.as_str(), "{body}");
+    }
+
+    /// File a drawer straight into storage, as this palace's own local path can (a diary
+    /// entry in a project wing included).
+    async fn seed_direct(harness: &Harness, wing: &str, room: &str, ingest_mode: &str, content: &str) -> DrawerRecord {
+        let id = DrawerId::new(format!("drawer_{wing}_{room}_{}", &hash_text(content)[..16])).unwrap();
+        let drawer = build_drawer_record(
+            &harness.state,
+            id.clone(),
+            WingId::new(wing).unwrap(),
+            RoomId::new(room).unwrap(),
+            String::new(),
+            "local".to_owned(),
+            ingest_mode.to_owned(),
+            content.to_owned(),
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        harness
+            .state
+            .storage
+            .commit_ingest(IngestCommitRequest {
+                ingest_kind: "mcp_write".to_owned(),
+                source_key: format!("mcp:{}", id.as_str()),
+                source_file: String::new(),
+                content_hash: drawer.content_hash.clone(),
+                drawers: vec![drawer.clone()],
+                duplicate_strategy: DuplicateStrategy::Error,
+            })
+            .await
+            .unwrap();
+        drawer
+    }
+
+    /// File a correction through storage with the local actor, as the local MCP tool does.
+    async fn correct_locally(
+        harness: &Harness,
+        kind: CorrectionKind,
+        wing: &str,
+        targets: &[&DrawerRecord],
+        replacement: Option<DrawerRecord>,
+        operation_id: &str,
+    ) -> agentpalace_storage::CorrectionRecord {
+        let request = NewCorrection {
+            kind,
+            wing: WingId::new(wing).unwrap(),
+            targets: targets.iter().map(|drawer| drawer.id.clone()).collect(),
+            expected_heads: BTreeMap::new(),
+            replacement: replacement.as_ref().map(|drawer| ProposedReplacement {
+                drawer_id: drawer.id.clone(),
+                room: drawer.room.clone(),
+                content_hash: drawer.content_hash.clone(),
+            }),
+            reason: "filed locally".to_owned(),
+            valid_to: None,
+            actor: CorrectionActor { owner: OwnerIdentity::Local, agent: None, credential: None },
+            operation_id: operation_id.to_owned(),
+            correction_id: None,
+        };
+        let record = match harness.state.storage.begin_correction(&request).await.unwrap() {
+            BeginCorrection::Fresh(record) => record,
+            other => panic!("{other:?}"),
+        };
+        let commit = replacement.map(|drawer| IngestCommitRequest {
+            ingest_kind: "mcp_write".to_owned(),
+            source_key: format!("mcp:{}", drawer.id.as_str()),
+            source_file: String::new(),
+            content_hash: drawer.content_hash.clone(),
+            drawers: vec![drawer],
+            duplicate_strategy: DuplicateStrategy::Error,
+        });
+        match harness.state.storage.complete_correction(&record.correction_id, commit).await.unwrap() {
+            CompleteCorrection::Committed(record) => record,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_correction_naming_a_diary_entry_never_exposes_it_over_http() {
+        let harness = make_harness().await;
+        let ordinary = seed_direct(&harness, "wing_alpha", "facts", "mcp", "auth migration parity ordinary fact").await;
+        let diary = seed_direct(&harness, "wing_alpha", "diary", "diary", "a private diary entry about the week").await;
+        // A correction of a diary entry and an ordinary drawer, the diary entry first, so its
+        // replacement is filed in the diary room; then that replacement is retracted, so a
+        // search hit on the ordinary drawer is a retraction reached through the diary
+        // replacement.
+        let replacement = DrawerRecord {
+            id: DrawerId::new("drawer_wing_alpha_diary_replacement_0001").unwrap(),
+            ..seed_direct(&harness, "wing_alpha", "scratch", "mcp", "unused seed for a replacement body").await
+        };
+        let replacement = DrawerRecord {
+            room: RoomId::new("diary").unwrap(),
+            content: "the corrected private account".to_owned(),
+            content_hash: hash_text("the corrected private account"),
+            ..replacement
+        };
+        let first =
+            correct_locally(&harness, CorrectionKind::Corrected, "wing_alpha", &[&diary, &ordinary], Some(replacement.clone()), "op-diary-1")
+                .await;
+        let stored_replacement = harness.state.storage.drawer_store().get_drawer(&replacement.id).await.unwrap().unwrap();
+        correct_locally(&harness, CorrectionKind::Retracted, "wing_alpha", &[&stored_replacement], None, "op-diary-2").await;
+        let hidden = [
+            diary.id.as_str().to_owned(),
+            diary.content_hash.clone(),
+            replacement.id.as_str().to_owned(),
+            first.correction_id.clone(),
+        ];
+
+        // The read of the ordinary drawer: the record naming the diary entry is hidden whole.
+        let (status, body) = get_drawer_as(&harness, ALICE_TOKEN, ordinary.id.as_str()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for member in ["corrections", "introduced_by", "chain", "head_correction_id"] {
+            assert!(body.get(member).is_none(), "`{member}` leaked: {body}");
+        }
+        let text = body.to_string();
+        for value in &hidden {
+            assert!(!text.contains(value.as_str()), "`{value}` leaked: {text}");
+        }
+
+        // A search that hits the ordinary drawer: it is listed as retracted, without the
+        // diary replacement it reached the retraction through.
+        let page = search_as(
+            &harness,
+            ALICE_TOKEN,
+            json!({"query": "auth migration parity ordinary fact", "wing": "wing_alpha", "limit": 5}),
+        )
+        .await;
+        let retracted = page["retracted"].as_array().unwrap_or_else(|| panic!("{page}"));
+        let entry = retracted
+            .iter()
+            .find(|entry| entry["drawer_id"] == ordinary.id.as_str())
+            .unwrap_or_else(|| panic!("{page}"));
+        assert!(entry.get("chain_end_id").is_none(), "{page}");
+        let text = page.to_string();
+        for value in [&hidden[0], &hidden[1], &hidden[2]] {
+            assert!(!text.contains(value.as_str()), "`{value}` leaked: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drawer_named_like_a_static_drawers_route_stays_reachable() {
+        let harness = make_harness().await;
+        for name in ["corrections", "search", "check_duplicate"] {
+            let resp = harness
+                .router
+                .clone()
+                .oneshot(authed_json_request(
+                    Method::POST,
+                    "/v1/drawers",
+                    ALICE_TOKEN,
+                    json!({"wing": "wing_alpha", "room": "facts", "drawer_id": name,
+                           "content": format!("rust drawer whose id is {name}"), "allow_near_duplicate": true}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "adding `{name}`");
+            let (status, body) = get_drawer_as(&harness, ALICE_TOKEN, name).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            assert_eq!(body["id"], name, "{body}");
+            // The read is authorized like any other: a token without that wing gets a 404.
+            let (status, _) = get_drawer_as(&harness, LOCKED_TOKEN, name).await;
+            assert_ne!(status, StatusCode::OK, "{name}");
+            let delete = Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/drawers/{name}"))
+                .header(header::AUTHORIZATION, format!("Bearer {ALICE_TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = harness.router.clone().oneshot(delete).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "deleting `{name}`");
+            let (status, _) = get_drawer_as(&harness, ALICE_TOKEN, name).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+        }
     }
 }
