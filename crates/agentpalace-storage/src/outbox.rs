@@ -533,6 +533,34 @@ CREATE INDEX IF NOT EXISTS idx_replication_outbox_claim
         )?)
     }
 
+    /// Whether the outbox still holds an undelivered correction (a `drawer_correction`
+    /// operation, not a withdrawal) bound for `destination_remote`, queued before
+    /// `before_sequence`, that names drawer `drawer_id` as a target (`request.targets`) or as
+    /// its pinned replacement.
+    ///
+    /// A replicated correction (issue #88 follow-up) is held back before sending while such
+    /// an earlier correction is undelivered: locally it was filed first, and a later
+    /// correction naming the same drawer usually expects it as the drawer's head.
+    pub fn holds_earlier_undelivered_correction_naming(
+        &self,
+        destination_remote: &str,
+        drawer_id: &str,
+        before_sequence: i64,
+    ) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox o \
+             WHERE o.destination_remote=?1 \
+               AND o.state IN ('staged','pending','leased','retryable') \
+               AND o.mutation_kind='drawer_correction' AND o.sequence < ?3 \
+               AND (json_extract(o.payload_json,'$.request.replacement_drawer_id')=?2 \
+                 OR EXISTS(SELECT 1 FROM json_each(o.payload_json,'$.request.targets') t \
+                           WHERE t.value=?2)))",
+            params![destination_remote, drawer_id, before_sequence],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Whether the outbox still holds an undelivered `drawer_move` operation bound for
     /// `destination_remote` that moves drawer `drawer_id` (its `entity_id`) and was queued
     /// before `before_sequence` (the asking correction's own sequence).

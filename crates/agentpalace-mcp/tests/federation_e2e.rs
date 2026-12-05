@@ -6055,6 +6055,81 @@ async fn a_drawer_kept_local_by_its_diary_label_moves_locally_between_remote_win
     assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "no request reached the remote");
 }
 
+/// The `drawer_correction` rows in the local palace's outbox.
+fn queued_corrections(local_dir: &TempDir) -> i64 {
+    rusqlite::Connection::open(local_dir.path().join("palace").join("storage.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM replication_outbox WHERE mutation_kind='drawer_correction'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A drawer kept local by its `diary:` source label, in a wing routed to a remote (`remote`
+/// or `write: both`), is corrected and its correction withdrawn locally: nothing reaches the
+/// remote and nothing is queued for it, as for the drawer's add.
+#[tokio::test]
+async fn a_drawer_kept_local_by_its_diary_label_is_corrected_and_withdrawn_locally() {
+    for (wing, rule) in [
+        ("wing_cdl_remote", combined_wing_rule_remote_write()),
+        ("wing_cdl_both", combined_wing_rule_both_write()),
+    ] {
+        let (addr, all, _) = spawn_counting_stub(&[
+            "drawers",
+            "idempotent_mutations",
+            "drawer_corrections_v1",
+        ])
+        .await;
+        let local_dir = TempDir::new().unwrap();
+        let rules = BTreeMap::from([(wing.to_owned(), rule)]);
+        let server = mcp_server_with_hub(&local_dir, &format!("http://{addr}"), rules, RouteMode::Local, None).await;
+        let seen = all.load(std::sync::atomic::Ordering::SeqCst);
+        let add = call_tool(
+            &server,
+            1,
+            "agentpalace_add_drawer",
+            json!({"wing": wing, "room": "facts", "content": "the standup is at nine every weekday",
+                   "source_file": "diary:standup", "added_by": "e2e"}),
+        )
+        .await;
+        assert_eq!(add["success"], true, "{wing}: {add}");
+        let id = add["drawer_id"].as_str().unwrap().to_owned();
+        assert_eq!(local_place(&server, &id).await.0, wing, "{wing}: the add stayed local");
+
+        let corrected = call_tool(
+            &server,
+            2,
+            "agentpalace_correct_drawer",
+            json!({"targets": [id], "kind": "corrected", "reason": "it moved",
+                   "content": "the standup is at ten every weekday", "added_by": "e2e"}),
+        )
+        .await;
+        assert_eq!(corrected["success"], true, "{wing}: {corrected}");
+        assert!(corrected.get("replication").is_none(), "{wing}: {corrected}");
+        assert!(corrected.get("origin").is_none_or(|origin| origin == "local"), "{wing}: {corrected}");
+        let correction_id = corrected["correction_id"].as_str().unwrap().to_owned();
+        let read = call_tool(&server, 3, "agentpalace_get_drawer", json!({"drawer_id": id})).await;
+        assert_eq!(read["origin"], "local", "{wing}: {read}");
+        assert_eq!(read["head_correction_id"], correction_id.as_str(), "{wing}: {read}");
+
+        let withdrawn = call_tool(
+            &server,
+            4,
+            "agentpalace_correct_drawer",
+            json!({"action": "withdraw", "correction_id": correction_id, "reason": "it did not move",
+                   "added_by": "e2e"}),
+        )
+        .await;
+        assert_eq!(withdrawn["success"], true, "{wing}: {withdrawn}");
+        assert!(withdrawn.get("replication").is_none(), "{wing}: {withdrawn}");
+
+        assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "{wing}: no request reached the remote");
+        assert_eq!(queued_corrections(&local_dir), 0, "{wing}: nothing was queued");
+    }
+}
+
 /// Two `write: both` wings of one remote: the local move commits, then the outbox moves the
 /// remote copy, and both palaces agree on wing and room.
 #[tokio::test]
