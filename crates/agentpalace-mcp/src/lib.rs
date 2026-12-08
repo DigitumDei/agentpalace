@@ -5806,10 +5806,14 @@ where
     /// correction's replacement is filed without a label, so a held drawer that is the
     /// replacement of a local correction carries its lineage instead: the walk follows it back
     /// to the targets of the correction that introduced it, and on to theirs, and the first
-    /// label among them that keeps the write local is returned. The walk reads local records
-    /// only, visits each drawer once (so a cycle ends it), and stops after
-    /// [`MAX_HELD_LINEAGE_STEPS`] rounds; a drawer no longer held locally has no label to read
-    /// and ends that branch. Nothing is walked when every place is local anyway.
+    /// label among them that keeps the write local is returned. The walk reads local correction
+    /// records only and visits each drawer once (so a cycle ends it). It passes through a
+    /// drawer that was deleted, which has no label to read but whose records remain.
+    ///
+    /// The walk fails closed. A lineage of more than [`MAX_HELD_LINEAGE_DRAWERS`] drawers is
+    /// not searched to its end, and an unfinished search is not proof that no label exists, so
+    /// the write is refused with an error before anything is stored or sent. Nothing is walked
+    /// when every place is local anyway.
     async fn held_routing_label(
         &self,
         places: &[(&WingId, Option<&RoomId>)],
@@ -5835,47 +5839,49 @@ where
             }
             Ok(true)
         };
-        let mut visited = held.iter().map(|drawer| drawer.id.clone()).collect::<BTreeSet<_>>();
-        let mut frontier = Vec::new();
+        let mut start = Vec::with_capacity(held.len());
         for drawer in held {
             if keeps_local(drawer)? {
                 return Ok(Some(drawer.source_file.clone()));
             }
-            frontier.push(drawer.id.clone());
+            start.push(drawer.id.clone());
         }
         let store = self.storage.operational_store();
-        for _ in 0..MAX_HELD_LINEAGE_STEPS {
-            let mut next = Vec::new();
-            for id in &frontier {
-                let Some(introduced_by) = store.correction_history(id).map_tool()?.introduced_by
-                else {
-                    continue;
-                };
-                for target in introduced_by.targets {
-                    if visited.insert(target.target_id.clone()) {
-                        next.push(target.target_id);
-                    }
-                }
+        let lineage = lineage_ancestors(&start, MAX_HELD_LINEAGE_DRAWERS, |id| {
+            store.correction_history(id).map(|history| {
+                history.introduced_by.map_or_else(Vec::new, |correction| {
+                    correction.targets.into_iter().map(|target| target.target_id).collect()
+                })
+            })
+        })
+        .map_tool()?;
+        let ancestors = match lineage {
+            Lineage::Complete(ancestors) => ancestors,
+            Lineage::TooLong => {
+                let ids = start.iter().map(DrawerId::as_str).collect::<Vec<_>>().join("`, `");
+                return Err(ToolError::InvalidParams(format!(
+                    "the correction lineage of `{ids}` is longer than \
+                     {MAX_HELD_LINEAGE_DRAWERS} drawers, so this palace cannot tell whether the \
+                     write must stay local; nothing was stored and nothing was sent"
+                )));
             }
-            if next.is_empty() {
-                break;
-            }
-            let ancestors = self
+        };
+        // Nearest ancestors first, so the usual short lineage is one lookup.
+        for chunk in ancestors.chunks(HELD_LINEAGE_LOOKUP_CHUNK) {
+            let drawers = self
                 .storage
                 .drawer_store()
                 .list_drawers(&DrawerFilter {
-                    ids: next,
+                    ids: chunk.to_vec(),
                     include_all_views: true,
                     ..DrawerFilter::default()
                 })
                 .await
                 .map_tool()?;
-            frontier = Vec::with_capacity(ancestors.len());
-            for drawer in &ancestors {
+            for drawer in &drawers {
                 if keeps_local(drawer)? {
                     return Ok(Some(drawer.source_file.clone()));
                 }
-                frontier.push(drawer.id.clone());
             }
         }
         Ok(None)
@@ -8706,9 +8712,56 @@ fn observation_applies_to_runtime(
 const DEFAULT_PROVISIONAL_PACKET_LIMIT: usize = 10;
 /// Largest `provisional_limit` an identity packet accepts.
 const MAX_PROVISIONAL_PACKET_LIMIT: usize = 50;
-/// Rounds of the lineage walk in `held_correction_route`: correct-the-replacement steps
-/// followed back from a held drawer to a labelled target.
-const MAX_HELD_LINEAGE_STEPS: usize = 64;
+/// Most ancestors the lineage walk in `held_routing_label` collects before it gives up. A
+/// longer lineage is refused, not treated as unlabelled.
+#[cfg(not(test))]
+const MAX_HELD_LINEAGE_DRAWERS: usize = 4096;
+/// The same limit in this crate's unit tests, small enough for a test to reach it through the
+/// tools with a short chain of corrections.
+#[cfg(test)]
+const MAX_HELD_LINEAGE_DRAWERS: usize = 8;
+/// Drawers fetched per lookup when `held_routing_label` reads the labels of a lineage.
+const HELD_LINEAGE_LOOKUP_CHUNK: usize = 256;
+
+/// What [`lineage_ancestors`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Lineage {
+    /// Every ancestor, nearest first. The start drawers are not included.
+    Complete(Vec<DrawerId>),
+    /// More than the limit: the search was not finished, so the absence of a label among the
+    /// drawers seen proves nothing. Callers must not route on it.
+    TooLong,
+}
+
+/// The drawers `start` descends from through corrections: `targets_of` gives the targets of
+/// the correction that introduced a drawer as its replacement (none for a drawer no correction
+/// introduced). Each drawer is visited once, so a cycle ends the walk. Collecting more than
+/// `limit` ancestors returns [`Lineage::TooLong`] instead of a partial list.
+fn lineage_ancestors<E>(
+    start: &[DrawerId],
+    limit: usize,
+    mut targets_of: impl FnMut(&DrawerId) -> std::result::Result<Vec<DrawerId>, E>,
+) -> std::result::Result<Lineage, E> {
+    let mut visited = start.iter().cloned().collect::<BTreeSet<_>>();
+    let mut ancestors = Vec::new();
+    let mut frontier = start.to_vec();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for id in &frontier {
+            for target in targets_of(id)? {
+                if visited.insert(target.clone()) {
+                    if ancestors.len() == limit {
+                        return Ok(Lineage::TooLong);
+                    }
+                    ancestors.push(target.clone());
+                    next.push(target);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(Lineage::Complete(ancestors))
+}
 
 /// A self-observation as tool responses and packets list it: the stored record plus its
 /// `effective_status` at `now` (`expired` for a provisional observation past its expiry), and

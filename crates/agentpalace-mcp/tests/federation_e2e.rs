@@ -6275,6 +6275,56 @@ async fn the_replacement_of_a_diary_labelled_drawer_is_deleted_locally() {
     }
 }
 
+/// The lineage walk passes through a deleted drawer. A `diary:`-labelled drawer is corrected,
+/// its replacement is corrected again, and the middle drawer is then deleted. A correction of
+/// the last drawer still finds the label through the deleted drawer's correction records, so
+/// it stays local in a `remote` and a `write: both` wing: nothing reaches the remote and
+/// nothing is queued.
+#[tokio::test]
+async fn a_drawer_descended_through_a_deleted_replacement_is_corrected_locally() {
+    for (wing, rule) in [
+        ("wing_gap_remote", combined_wing_rule_remote_write()),
+        ("wing_gap_both", combined_wing_rule_both_write()),
+    ] {
+        let (addr, all, _) = spawn_counting_stub(&[
+            "drawers",
+            "idempotent_mutations",
+            "drawer_corrections_v1",
+        ])
+        .await;
+        let local_dir = TempDir::new().unwrap();
+        let rules = BTreeMap::from([(wing.to_owned(), rule)]);
+        let server = mcp_server_with_hub(&local_dir, &format!("http://{addr}"), rules, RouteMode::Local, None).await;
+        let seen = all.load(std::sync::atomic::Ordering::SeqCst);
+        let (_, middle) = corrected_diary_drawer(&server, wing).await;
+        let again = call_tool(
+            &server,
+            3,
+            "agentpalace_correct_drawer",
+            json!({"targets": [middle], "kind": "corrected", "reason": "it moved again",
+                   "content": "the demo is on wednesday mornings", "added_by": "e2e"}),
+        )
+        .await;
+        assert_eq!(again["success"], true, "{wing}: {again}");
+        let last = again["replacement_drawer_id"].as_str().unwrap().to_owned();
+        let deleted = call_tool(&server, 4, "agentpalace_delete_drawer", json!({"drawer_id": middle})).await;
+        assert_eq!(deleted["success"], true, "{wing}: {deleted}");
+
+        let corrected = call_tool(
+            &server,
+            5,
+            "agentpalace_correct_drawer",
+            json!({"targets": [last], "kind": "corrected", "reason": "and again",
+                   "content": "the demo is on thursday mornings", "added_by": "e2e"}),
+        )
+        .await;
+        assert_eq!(corrected["success"], true, "{wing}: {corrected}");
+        assert!(corrected.get("replication").is_none(), "{wing}: {corrected}");
+        assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "{wing}: no request reached the remote");
+        assert_eq!(queued_operations(&local_dir), 0, "{wing}: nothing was queued");
+    }
+}
+
 /// After its correction is withdrawn, the former replacement of a `diary:`-labelled drawer is
 /// moved locally to another wing routed like its own (`remote` to `remote`, `write: both` to
 /// `write: both`, one remote), routed by its lineage's label: nothing reaches the remote and

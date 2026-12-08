@@ -953,3 +953,102 @@ async fn an_explicit_operation_id_replays_after_the_first_target_was_deleted() {
     assert_eq!(missing["reason"], "targets_missing", "{missing}");
     assert_eq!(missing["target_ids"], json!([a]));
 }
+
+#[test]
+fn the_lineage_walk_reports_a_lineage_past_its_limit_instead_of_a_partial_one() {
+    // ids[0] was introduced by a correction of ids[1], which was introduced by one of ids[2]...
+    let ids = (0..=5)
+        .map(|index| DrawerId::new(format!("drawer_chain_{index}").as_str()).unwrap())
+        .collect::<Vec<_>>();
+    let targets_of = |id: &DrawerId| -> std::result::Result<Vec<DrawerId>, std::convert::Infallible> {
+        let at = ids.iter().position(|candidate| candidate == id).unwrap();
+        Ok(ids.get(at + 1).cloned().into_iter().collect())
+    };
+    assert_eq!(
+        lineage_ancestors(&ids[..1], 5, targets_of).unwrap(),
+        Lineage::Complete(ids[1..].to_vec()),
+        "nearest ancestor first, the start left out"
+    );
+    assert_eq!(lineage_ancestors(&ids[..1], 4, targets_of).unwrap(), Lineage::TooLong);
+    assert_eq!(lineage_ancestors(&ids[..1], 0, targets_of).unwrap(), Lineage::TooLong);
+    assert_eq!(lineage_ancestors(&ids[5..], 0, targets_of).unwrap(), Lineage::Complete(Vec::new()));
+
+    // A cycle ends the walk: each drawer is visited once.
+    let ring = |id: &DrawerId| -> std::result::Result<Vec<DrawerId>, std::convert::Infallible> {
+        let at = ids.iter().position(|candidate| candidate == id).unwrap();
+        Ok(vec![ids[(at + 1) % ids.len()].clone()])
+    };
+    assert_eq!(lineage_ancestors(&ids[..1], 5, ring).unwrap(), Lineage::Complete(ids[1..].to_vec()));
+}
+
+/// The lineage walk fails closed. Unit tests run it with a small limit
+/// (`MAX_HELD_LINEAGE_DRAWERS`), so a short chain of corrections reaches it through the tools.
+/// Up to the limit every correction of the chain is kept local by the first drawer's `diary:`
+/// label. One step further the walk cannot reach that label, and the write is refused with an
+/// error instead of following the wing's routing to the remote: for a correction, a delete
+/// and a move.
+#[tokio::test]
+async fn a_lineage_past_the_walk_limit_is_refused_instead_of_routed_to_the_remote() {
+    let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
+    remotes.insert("hub".to_owned(), Arc::new(LibMockRemote::default()));
+    let mut router = make_lib_router(remotes);
+    let both = || ResolvedRouteRule {
+        mode: RouteMode::Combined,
+        remote: Some("hub".to_owned()),
+        write: WriteTarget::Both,
+    };
+    router.rules.wings.insert("wing_deep".to_owned(), both());
+    router.rules.wings.insert("wing_deep_to".to_owned(), both());
+    let h = test_harness_with_mock_router(router).await;
+
+    let first = call(
+        &h,
+        "agentpalace_add_drawer",
+        json!({"wing": "wing_deep", "room": "notes", "content": "Deep note: revision 0 of the plan.",
+               "source_file": "diary:deep"}),
+    )
+    .await;
+    assert_eq!(first["success"], true, "{first}");
+    let mut head = first["drawer_id"].as_str().unwrap().to_owned();
+    let mut last_correction = String::new();
+    // Revision 1 corrects the labelled drawer itself. Revision `n` corrects a replacement with
+    // `n - 1` ancestors, so the last one here walks exactly the limit.
+    for revision in 1..=MAX_HELD_LINEAGE_DRAWERS + 1 {
+        let corrected = correct(
+            &h,
+            json!({"targets": [head], "kind": "corrected", "reason": "revised",
+                   "content": format!("Deep note: revision {revision} of the plan.")}),
+        )
+        .await;
+        assert_eq!(corrected["success"], true, "revision {revision}: {corrected}");
+        assert!(corrected.get("replication").is_none(), "revision {revision}: {corrected}");
+        head = corrected["replacement_drawer_id"].as_str().unwrap().to_owned();
+        last_correction = corrected["correction_id"].as_str().unwrap().to_owned();
+    }
+
+    for (tool, arguments) in [
+        (
+            "agentpalace_correct_drawer",
+            json!({"targets": [head], "kind": "corrected", "reason": "revised",
+                   "content": "Deep note: one revision too many."}),
+        ),
+        ("agentpalace_delete_drawer", json!({"drawer_id": head})),
+    ] {
+        let error = call_error(&h, tool, arguments).await;
+        assert!(error.contains("nothing was stored and nothing was sent"), "{tool}: {error}");
+        assert!(error.contains(&head), "{tool}: {error}");
+    }
+    assert_eq!(get_drawer(&h, &head).await["corrections"], json!([]), "nothing was filed");
+
+    // The withdrawal names the last target too, whose lineage is within the limit, so it is
+    // found to be local. The former replacement then moves only if its own lineage can be read.
+    let withdrawn = withdraw_ok(&h, &last_correction).await;
+    assert!(withdrawn.get("replication").is_none(), "{withdrawn}");
+    let error = call_error(
+        &h,
+        "agentpalace_move_drawer",
+        json!({"drawer_id": head, "wing": "wing_deep_to"}),
+    )
+    .await;
+    assert!(error.contains("nothing was stored and nothing was sent"), "move: {error}");
+}

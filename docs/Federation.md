@@ -923,7 +923,12 @@ and `agentpalace_move_drawer`.
   records only. If a drawer on that lineage is kept local by its label (in every wing the
   write touches), so is the write. So the replacement of a `diary:`-labelled drawer, and its
   replacement in turn, is corrected, withdrawn, deleted and (once its correction is
-  withdrawn) moved locally. The walk visits each drawer once and stops after 64 rounds.
+  withdrawn) moved locally. The walk visits each drawer once, and passes through a drawer
+  that was deleted since, because its correction records remain.
+- **The walk fails closed.** It collects at most 4096 ancestors. A longer lineage is not
+  searched to its end, and an unfinished search does not show that no label exists, so the
+  correction, withdrawal, delete or move is refused with an error ("nothing was stored and
+  nothing was sent") in a wing that writes to a remote. It is not sent on the wing's routing.
 - **A correction's targets must agree.** In a wing that writes to a remote, one correction
   cannot name a target that is kept local (by its label or its lineage) together with one
   that is not. It is refused with `success: false`, `reason: "mixed_locality"`, listing
