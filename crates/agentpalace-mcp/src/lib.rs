@@ -4319,7 +4319,12 @@ where
         // has no label of its own) is deleted locally: see `held_routing_label`.
         let lineage_label = match &existing {
             Some(drawer) => {
-                self.held_routing_label(&[(&drawer.wing, Some(&drawer.room))], &[drawer]).await?
+                self.held_routing_label(
+                    &[(&drawer.wing, Some(&drawer.room))],
+                    &[drawer],
+                    TargetHistory::Ignore,
+                )
+                .await?
             }
             None => None,
         };
@@ -4629,6 +4634,7 @@ where
                 self.held_routing_label(
                     &[(&source_wing, source_room.as_ref()), (&wing, destination_room.as_ref())],
                     &[current],
+                    TargetHistory::Ignore,
                 )
                 .await?
             }
@@ -5738,8 +5744,9 @@ where
         wing: &WingId,
         room: Option<&RoomId>,
         held: &[&DrawerRecord],
+        heads: TargetHistory,
     ) -> ToolResult<CorrectionRoute> {
-        if self.held_routing_label(&[(wing, room)], held).await?.is_some() {
+        if self.held_routing_label(&[(wing, room)], held, heads).await?.is_some() {
             return Ok(CorrectionRoute::Local);
         }
         self.correction_route(wing, room)
@@ -5757,10 +5764,17 @@ where
     /// only, visits each drawer once (so a cycle ends it), and stops after
     /// [`MAX_HELD_LINEAGE_STEPS`] rounds; a drawer no longer held locally has no label to read
     /// and ends that branch. Nothing is walked when every place is local anyway.
+    ///
+    /// A correction or withdrawal also depends on the corrections that already name its
+    /// drawers as targets: a correction kept local never reached the remote, so one that
+    /// builds on it would be refused there (`head_mismatch`) after its content was sent. With
+    /// `heads` other than [`TargetHistory::Ignore`] the walk therefore also follows each
+    /// drawer, at every step, to the other targets of the unwithdrawn corrections naming it.
     async fn held_routing_label(
         &self,
         places: &[(&WingId, Option<&RoomId>)],
         held: &[&DrawerRecord],
+        heads: TargetHistory,
     ) -> ToolResult<Option<String>> {
         let mut all_local = true;
         for (wing, room) in places {
@@ -5794,13 +5808,15 @@ where
         for _ in 0..MAX_HELD_LINEAGE_STEPS {
             let mut next = Vec::new();
             for id in &frontier {
-                let Some(introduced_by) = store.correction_history(id).map_tool()?.introduced_by
-                else {
-                    continue;
-                };
-                for target in introduced_by.targets {
-                    if visited.insert(target.target_id.clone()) {
-                        next.push(target.target_id);
+                let history = store.correction_history(id).map_tool()?;
+                let naming_it = history.corrections.into_iter().filter(|correction| {
+                    correction.withdrawal.is_none() && heads.follows(correction)
+                });
+                for correction in history.introduced_by.into_iter().chain(naming_it) {
+                    for target in correction.targets {
+                        if visited.insert(target.target_id.clone()) {
+                            next.push(target.target_id);
+                        }
                     }
                 }
             }
@@ -6146,7 +6162,10 @@ where
         };
         let wing = requested_wing.unwrap_or(wing);
         let held = targets.iter().filter_map(|id| by_id.get(id).copied()).collect::<Vec<_>>();
-        let replicate_to = match self.held_correction_route(&wing, Some(&room), &held).await? {
+        let replicate_to = match self
+            .held_correction_route(&wing, Some(&room), &held, TargetHistory::Live)
+            .await?
+        {
             CorrectionRoute::Local => None,
             CorrectionRoute::Remote(remote) => {
                 // A `remote`-routed wing is written on the remote, even when stale local copies
@@ -6385,7 +6404,12 @@ where
             .await
             .map_tool()?;
         let held = held.iter().collect::<Vec<_>>();
-        let replicate_to = match self.held_correction_route(&wing, Some(&withdrawn.room), &held).await? {
+        // Routed as the withdrawn correction was: by what it built on, not by what came after.
+        let heads = withdrawn.commit_seq.map_or(TargetHistory::Live, TargetHistory::LiveBefore);
+        let replicate_to = match self
+            .held_correction_route(&wing, Some(&withdrawn.room), &held, heads)
+            .await?
+        {
             CorrectionRoute::Local => None,
             CorrectionRoute::Remote(remote) => {
                 return self.correct_on_remote(&remote, remote_request(&wing)).await;
@@ -8638,9 +8662,35 @@ fn observation_applies_to_runtime(
 const DEFAULT_PROVISIONAL_PACKET_LIMIT: usize = 10;
 /// Largest `provisional_limit` an identity packet accepts.
 const MAX_PROVISIONAL_PACKET_LIMIT: usize = 50;
-/// Rounds of the lineage walk in `held_correction_route`: correct-the-replacement steps
+/// Rounds of the lineage walk in `held_routing_label`: correct-the-replacement steps
 /// followed back from a held drawer to a labelled target.
 const MAX_HELD_LINEAGE_STEPS: usize = 64;
+
+/// Which corrections naming a drawer as a target the lineage walk in `held_routing_label`
+/// follows, besides the correction that introduced the drawer as a replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetHistory {
+    /// None. A delete or a move does not build on the drawer's corrections, and the drawer
+    /// itself may be held by the remote too.
+    Ignore,
+    /// Every unwithdrawn one: a new correction builds on the current heads of its targets.
+    Live,
+    /// Unwithdrawn ones committed before this commit sequence: a withdrawal is routed as the
+    /// correction it withdraws was, by what that correction built on.
+    LiveBefore(i64),
+}
+
+impl TargetHistory {
+    /// Whether the walk follows `correction`, an unwithdrawn correction naming a drawer as a
+    /// target. A correction with no commit sequence is not committed and is never followed.
+    fn follows(self, correction: &CorrectionRecord) -> bool {
+        match self {
+            Self::Ignore => false,
+            Self::Live => correction.commit_seq.is_some(),
+            Self::LiveBefore(seq) => correction.commit_seq.is_some_and(|committed| committed < seq),
+        }
+    }
+}
 
 /// A self-observation as tool responses and packets list it: the stored record plus its
 /// `effective_status` at `now` (`expired` for a provisional observation past its expiry), and

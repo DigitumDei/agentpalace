@@ -922,6 +922,19 @@ and `agentpalace_move_drawer`.
   write touches), so is the write. So the replacement of a `diary:`-labelled drawer, and its
   replacement in turn, is corrected, withdrawn, deleted and (once its correction is
   withdrawn) moved locally. The walk visits each drawer once and stops after 64 rounds.
+- **A correction also follows the corrections it builds on.** A correction kept local never
+  reaches the remote. In a `write: both` wing it can name an ordinary drawer, which the
+  remote also holds, beside a labelled one. A later correction of that ordinary drawer names
+  the local correction as its head, and the remote would refuse it (`head_mismatch`) after
+  receiving its content. So for a correction or a withdrawal the walk also follows each
+  drawer, at every step, to the other targets of the unwithdrawn corrections that name it as
+  a target. A withdrawal follows only corrections committed before the one it withdraws, so
+  it is routed as that correction was. Until the local correction is withdrawn, corrections
+  of that ordinary drawer stay local and the two palaces show different accounts of it.
+  Delete and move do not follow these corrections: they do not build on one, and the
+  ordinary drawer has a copy on the remote. A delete or move of a replacement that only
+  this rule kept local is therefore still sent or queued; it carries the drawer ID, no
+  content.
 - **Known limit: deleted drawers carry no label.** Labels are read only from drawers the
   local palace still holds. If every labelled drawer on a lineage was deleted, nothing is
   left to keep the write local, and it follows the wing's routing again. In a `remote` or
