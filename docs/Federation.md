@@ -429,10 +429,11 @@ On the MCP side, corrections follow the wing's write routing:
   refused before anything is stored; an unreachable one does not block the local write.
   Withdrawals replicate the same way, under a withdrawal ID chosen before the local write.
 - **Diary drawers** are always corrected locally.
-- **Source labels and lineage route too.** A correction or withdrawal of drawers the local
-  palace holds is kept local by a `diary:` label on any of them, or on the lineage of a
-  replacement among them, even in a `remote` or `write: both` wing: nothing is sent and
-  nothing is queued. See
+- **Source labels and lineage route too.** A correction of drawers the local palace holds
+  is kept local by a `diary:` label on them, or on the lineage of a replacement among them,
+  even in a `remote` or `write: both` wing: nothing is sent and nothing is queued. So is a
+  withdrawal of such a correction. Targets that disagree, some kept local and some not, are
+  refused (`mixed_locality`) and nothing is stored. See
   [Writes to drawers the local palace holds](#writes-to-drawers-the-local-palace-holds-label-and-correction-lineage),
   which also states the known limit for deleted drawers.
 
@@ -910,9 +911,10 @@ and `agentpalace_move_drawer`.
 - **The drawer's own source label routes it**, as it routed the drawer's add. A drawer kept
   local by a `diary:` label is corrected, withdrawn, deleted and moved locally even in a
   `remote` or `write: both` wing: nothing is sent and nothing is queued. A move applies the
-  label to both wings. A correction or withdrawal names several drawers (its targets; for a
-  withdrawal, the withdrawn correction's targets and replacement): if any of them is kept
-  local, the whole write is, because sending is the harm.
+  label to both wings. A correction's targets must agree on this (see "A correction's
+  targets must agree" below), so a correction is either wholly local or wholly routed by its
+  wing. A withdrawal names the withdrawn correction's targets and replacement: if any of
+  them is kept local, the withdrawal is, because sending is the harm.
 - **A replacement routes by its correction lineage.** A correction's replacement is filed
   without a source label, so it shows no `source_file` in search or wake-up, and duplicate
   checks that compare source labels do not match it with the labelled drawer. Instead, a
@@ -922,19 +924,17 @@ and `agentpalace_move_drawer`.
   write touches), so is the write. So the replacement of a `diary:`-labelled drawer, and its
   replacement in turn, is corrected, withdrawn, deleted and (once its correction is
   withdrawn) moved locally. The walk visits each drawer once and stops after 64 rounds.
-- **A correction also follows the corrections it builds on.** A correction kept local never
-  reaches the remote. In a `write: both` wing it can name an ordinary drawer, which the
-  remote also holds, beside a labelled one. A later correction of that ordinary drawer names
-  the local correction as its head, and the remote would refuse it (`head_mismatch`) after
-  receiving its content. So for a correction or a withdrawal the walk also follows each
-  drawer, at every step, to the other targets of the unwithdrawn corrections that name it as
-  a target. A withdrawal follows only corrections committed before the one it withdraws, so
-  it is routed as that correction was. Until the local correction is withdrawn, corrections
-  of that ordinary drawer stay local and the two palaces show different accounts of it.
-  Delete and move do not follow these corrections: they do not build on one, and the
-  ordinary drawer has a copy on the remote. A delete or move of a replacement that only
-  this rule kept local is therefore still sent or queued; it carries the drawer ID, no
-  content.
+- **A correction's targets must agree.** In a wing that writes to a remote, one correction
+  cannot name a target that is kept local (by its label or its lineage) together with one
+  that is not. It is refused with `success: false`, `reason: "mixed_locality"`, listing
+  `kept_local` and `not_kept_local`; nothing is stored and nothing is sent. In a `remote`
+  wing a target the local palace does not hold counts as not kept local, because it lives
+  on the remote; in a `write: both` wing such a target is simply missing
+  (`targets_missing`). Kept wholly local, a mixed correction would be missing from the
+  remote's copy of the other targets, and later corrections of them would be refused there
+  (`head_mismatch`) after their content was sent. Sent, it would name a drawer that never
+  left this palace. Correct each group in its own call. A retry under an explicit
+  `operation_id` that already filed a correction is not checked again: it replays.
 - **Known limit: deleted drawers carry no label.** Labels are read only from drawers the
   local palace still holds. If every labelled drawer on a lineage was deleted, nothing is
   left to keep the write local, and it follows the wing's routing again. In a `remote` or

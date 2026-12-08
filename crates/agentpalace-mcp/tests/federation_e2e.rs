@@ -6324,13 +6324,12 @@ async fn a_former_replacement_of_a_diary_labelled_drawer_moves_locally() {
     }
 }
 
-/// A correction kept local because one of its targets carries a `diary:` label never reaches
-/// the remote, so a later correction of its other, ordinary target builds on a head the remote
-/// does not have. In a `write: both` wing that later correction, a correction of its
-/// replacement, and both withdrawals stay local too: nothing is queued. An ordinary drawer of
-/// the same wing that shares no correction with the labelled one still replicates.
+/// In a `write: both` wing, one correction cannot name a drawer kept local by its `diary:`
+/// label together with one that is not: it is refused with `mixed_locality` in either target
+/// order, names both groups, stores nothing and queues nothing. Each group is then corrected
+/// on its own: the ordinary drawer replicates, the labelled one stays local.
 #[tokio::test]
-async fn a_correction_building_on_a_locally_kept_correction_stays_local() {
+async fn a_correction_of_local_and_shared_targets_together_is_refused() {
     let wing = "wing_mixed_both";
     let (addr, _, _) =
         spawn_counting_stub(&["drawers", "idempotent_mutations", "drawer_corrections_v1"]).await;
@@ -6358,82 +6357,87 @@ async fn a_correction_building_on_a_locally_kept_correction_stays_local() {
     assert_eq!(labelled["success"], true, "{labelled}");
     let labelled = labelled["drawer_id"].as_str().unwrap().to_owned();
 
-    // One correction names both: the label keeps the whole correction local.
-    let mixed = call_tool(
-        &server,
-        3,
-        "agentpalace_correct_drawer",
-        json!({"targets": [ordinary, labelled], "kind": "corrected", "reason": "merged and fixed",
-               "content": "the standup starts at ten; I set a reminder", "added_by": "e2e"}),
-    )
-    .await;
-    assert_eq!(mixed["success"], true, "{mixed}");
-    assert!(mixed.get("replication").is_none(), "{mixed}");
-    let mixed_id = mixed["correction_id"].as_str().unwrap().to_owned();
-
-    // A later correction of the ordinary target alone builds on that local head.
-    let later = call_tool(
-        &server,
-        4,
-        "agentpalace_correct_drawer",
-        json!({"targets": [ordinary], "kind": "superseded", "reason": "the time moved again",
-               "content": "the standup starts at eleven", "added_by": "e2e",
-               "expected_heads": {ordinary.as_str(): mixed_id}}),
-    )
-    .await;
-    assert_eq!(later["success"], true, "{later}");
-    assert!(later.get("replication").is_none(), "the remote never saw its head: {later}");
-    let later_id = later["correction_id"].as_str().unwrap().to_owned();
-    let later_replacement = later["replacement_drawer_id"].as_str().unwrap().to_owned();
-
-    // So does a correction of that correction's replacement, which the remote never held.
-    let next = call_tool(
-        &server,
-        5,
-        "agentpalace_correct_drawer",
-        json!({"targets": [later_replacement], "kind": "superseded", "reason": "and once more",
-               "content": "the standup starts at noon", "added_by": "e2e"}),
-    )
-    .await;
-    assert_eq!(next["success"], true, "{next}");
-    assert!(next.get("replication").is_none(), "{next}");
-    let next_id = next["correction_id"].as_str().unwrap().to_owned();
-
-    // Each withdrawal is routed as the correction it withdraws was.
-    for (request, correction_id) in [(6, next_id), (7, later_id)] {
-        let withdrawn = call_tool(
+    for (request, targets) in [(3, [&ordinary, &labelled]), (4, [&labelled, &ordinary])] {
+        let refused = call_tool(
             &server,
             request,
             "agentpalace_correct_drawer",
-            json!({"action": "withdraw", "correction_id": correction_id, "reason": "not after all",
-                   "added_by": "e2e"}),
+            json!({"targets": targets, "kind": "corrected", "reason": "merged and fixed",
+                   "content": "the standup starts at ten; I set a reminder", "added_by": "e2e"}),
         )
         .await;
-        assert_eq!(withdrawn["success"], true, "{withdrawn}");
-        assert!(withdrawn.get("replication").is_none(), "{withdrawn}");
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["reason"], "mixed_locality", "{refused}");
+        assert_eq!(refused["kept_local"], json!([labelled]), "{refused}");
+        assert_eq!(refused["not_kept_local"], json!([ordinary]), "{refused}");
     }
-    assert_eq!(queued_corrections(&local_dir), 0, "nothing was queued");
+    assert_eq!(queued_corrections(&local_dir), 0, "a refused correction queues nothing");
 
-    // An ordinary drawer with no correction in common with the labelled one still replicates.
-    let other = call_tool(
+    // Nothing was stored: neither drawer has a head, so each is corrected with no
+    // `expected_heads`, and each follows its own routing.
+    let shared = call_tool(
         &server,
-        8,
-        "agentpalace_add_drawer",
-        json!({"wing": wing, "room": "facts", "content": "the retro happens once a month", "added_by": "e2e",
-               "allow_near_duplicate": true}),
-    )
-    .await;
-    assert_eq!(other["success"], true, "{other}");
-    let replicated = call_tool(
-        &server,
-        9,
+        5,
         "agentpalace_correct_drawer",
-        json!({"targets": [other["drawer_id"]], "kind": "retracted", "reason": "there is no retro"}),
+        json!({"targets": [ordinary], "kind": "superseded", "reason": "the time moved",
+               "content": "the standup starts at ten", "added_by": "e2e"}),
     )
     .await;
-    assert_eq!(replicated["success"], true, "{replicated}");
-    assert_eq!(replicated["replication"]["status"], "queued", "{replicated}");
-    assert_eq!(queued_corrections(&local_dir), 1, "only the unrelated correction was queued");
+    assert_eq!(shared["success"], true, "{shared}");
+    assert_eq!(shared["replication"]["status"], "queued", "{shared}");
+    let private = call_tool(
+        &server,
+        6,
+        "agentpalace_correct_drawer",
+        json!({"targets": [labelled], "kind": "corrected", "reason": "I set a reminder",
+               "content": "private note: I have a reminder for the standup", "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(private["success"], true, "{private}");
+    assert!(private.get("replication").is_none(), "{private}");
+    assert_eq!(queued_corrections(&local_dir), 1, "only the ordinary drawer's correction was queued");
+}
+
+/// In a wing written on the remote, a target the local palace does not hold lives on the
+/// remote. Naming it in one correction with a drawer kept local by its `diary:` label is
+/// refused with `mixed_locality` before anything is sent, in either target order.
+#[tokio::test]
+async fn a_correction_of_local_and_remote_targets_together_is_refused_unsent() {
+    let wing = "wing_mixed_remote";
+    let (addr, all, _) =
+        spawn_counting_stub(&["drawers", "idempotent_mutations", "drawer_corrections_v1"]).await;
+    let local_dir = TempDir::new().unwrap();
+    let rules = BTreeMap::from([(wing.to_owned(), combined_wing_rule_remote_write())]);
+    let server = mcp_server_with_hub(&local_dir, &format!("http://{addr}"), rules, RouteMode::Local, None).await;
+    let labelled = call_tool(
+        &server,
+        1,
+        "agentpalace_add_drawer",
+        json!({"wing": wing, "room": "facts", "content": "private note: I keep missing the standup",
+               "source_file": "diary:standup", "added_by": "e2e"}),
+    )
+    .await;
+    assert_eq!(labelled["success"], true, "{labelled}");
+    let labelled = labelled["drawer_id"].as_str().unwrap().to_owned();
+    let on_remote = "drawer_wing_mixed_remote_facts_0123456789abcdef".to_owned();
+    let seen = all.load(std::sync::atomic::Ordering::SeqCst);
+
+    for (request, targets) in [(2, [&on_remote, &labelled]), (3, [&labelled, &on_remote])] {
+        let refused = call_tool(
+            &server,
+            request,
+            "agentpalace_correct_drawer",
+            json!({"targets": targets, "wing": wing, "kind": "corrected", "reason": "merged and fixed",
+                   "content": "the standup starts at ten; I set a reminder", "added_by": "e2e"}),
+        )
+        .await;
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["reason"], "mixed_locality", "{refused}");
+        assert_eq!(refused["kept_local"], json!([labelled]), "{refused}");
+        assert_eq!(refused["not_kept_local"], json!([on_remote]), "{refused}");
+    }
+    assert_eq!(all.load(std::sync::atomic::Ordering::SeqCst), seen, "no request reached the remote");
+    assert_eq!(queued_operations(&local_dir), 0, "nothing was queued");
 }
 
 /// Two `write: both` wings of one remote: the local move commits, then the outbox moves the
