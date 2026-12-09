@@ -525,6 +525,30 @@ mod tests {
         assert_eq!(into.1, json!({"wing": "wing_beta", "room": "archive", "direction": "in"}));
     }
 
+    /// A row a newer build wrote can carry top-level provenance members this build does not
+    /// know. The row is read, not refused, and a rewrite of the row (here a move) writes
+    /// those members back unchanged.
+    #[tokio::test]
+    async fn unknown_provenance_members_survive_a_read_and_a_move() {
+        let (_dir, engine) = open().await;
+        let mut record = drawer("drawer_newer", "wing_alpha", "notes", "mcp");
+        let mut provenance = serde_json::to_value(record.provenance.as_ref().unwrap()).unwrap();
+        let derived = json!([{"palace_id": "palace-test", "drawer_id": "drawer_a", "relation": "cites"}]);
+        provenance["derived_from"] = derived.clone();
+        record.provenance = Some(serde_json::from_value(provenance.clone()).unwrap());
+        file(&engine, &record).await;
+
+        let read = stored(&engine, "drawer_newer").await;
+        assert_eq!(serde_json::to_value(read.provenance.as_ref().unwrap()).unwrap(), provenance);
+
+        engine.move_drawer(&request("drawer_newer", "wing_beta", None)).await.unwrap();
+        let moved = stored(&engine, "drawer_newer").await;
+        assert_eq!(moved.wing, wing("wing_beta"));
+        let kept = moved.provenance.as_ref().unwrap().unknown_members();
+        assert_eq!(kept.get("derived_from"), Some(&derived), "{kept:?}");
+        assert_eq!(serde_json::to_value(moved.provenance.as_ref().unwrap()).unwrap(), provenance);
+    }
+
     #[tokio::test]
     async fn a_known_actor_is_recorded_as_by_on_both_events() {
         let (_dir, engine) = open().await;
