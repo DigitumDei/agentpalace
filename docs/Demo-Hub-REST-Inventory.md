@@ -147,18 +147,30 @@ for it; the gateway and server must fail closed rather than forward it (normally
 **Registered after this audit (not demo-enabled):** `POST /v1/drawers/corrections` (issue #156,
 `write` on the targets' wing; see [Federation.md](Federation.md#drawer-corrections-drawer_corrections_v1))
 is a 35th production registration in `build_router`. It is not in the table above, so under the
-fail-closed rule the demo gateway rejects it. The gateway still forwards `GET /v1/info`, which
-advertises `drawer_corrections_v1`, so a client of a demo hub sees the capability but gets
-`404 Not Found` from the route. Adding it to the allowlist needs the same contract review as the
-other rows.
+fail-closed rule the demo gateway rejects it. The answer is `405 Method Not Allowed`, because the
+path matches the gateway's `/v1/drawers/{id}` route, which takes only `GET` and `DELETE`. Adding it
+to the allowlist needs the same contract review as the other rows.
 
 `POST /v1/drawers/moves` (issue #88, `write` on the drawer's current wing and on the destination
 wing; see [Federation.md](Federation.md#drawer-moves-drawer_moves_v1)) is a 36th production
 registration in `build_router`, in the same position: not in the table, so the demo gateway
-rejects it, while `GET /v1/info` advertises `drawer_moves_v1`. A client of a demo hub sees the
-capability but gets `404 Not Found` from the route; a `write: both` move to a demo hub is
-therefore moved locally and its outbox operation fails permanently (a dead letter in
-`agentpalace_status`). Adding it to the allowlist needs the same contract review as the other rows.
+rejects it, also with `405 Method Not Allowed`. Adding it to the allowlist needs the same contract
+review as the other rows.
+
+**Capabilities the gateway advertises.** The gateway does not pass the engine's `GET /v1/info`
+on unchanged. It reduces `capabilities` to the ones it forwards: a capability is advertised only
+when the gateway lists it with a route (`CAPABILITY_ROUTES` in
+`crates/agentpalace-demo-hub/src/forwarding.rs`) and that route is in the table above. Every
+other member of the response is passed on as the engine sent it.
+
+- `drawer_corrections_v1` and `drawer_moves_v1` are not advertised by a demo hub, because their
+  routes are not forwarded. A client therefore refuses a correction or a move on a `remote` or
+  `write: both` wing of that hub before anything is stored or sent, instead of having the
+  request rejected by the route or leaving a failed operation in the outbox.
+- A capability the gateway does not list is not advertised either. A capability added to the
+  engine is added to the list in the same review that decides whether its route is forwarded.
+- A successful info response that is not a JSON object, or whose `capabilities` is not a list,
+  is answered with `502 Bad Gateway` rather than passed on.
 
 Each numbered route specification below preserves the same contract fields:
 operation privilege and scope authorization, request and retrieval surfaces,
