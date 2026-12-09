@@ -138,6 +138,7 @@ async fn round_trip_drawers_and_changes() {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         })
         .await
         .unwrap();
@@ -288,6 +289,7 @@ async fn duplicate_add_is_remote_rejected_409() {
         operation_id: None,
         allow_near_duplicate: false,
         origin_palace_id: None,
+        origin_filed_at: None,
     };
 
     // First add — must succeed
@@ -332,6 +334,7 @@ async fn diary_write_is_remote_rejected() {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         })
         .await;
 
@@ -782,6 +785,7 @@ async fn correct_drawer_round_trip_and_corrected_search() {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
             source_author: None,
             source_refs: Vec::new(),
         })
@@ -909,6 +913,7 @@ async fn move_drawer_round_trip() {
             source_author: None,
             source_refs: Vec::new(),
             origin_palace_id: None,
+            origin_filed_at: None,
         })
         .await
         .unwrap();
@@ -1277,6 +1282,7 @@ async fn replication_wire_fields_accepted_by_server() {
             operation_id: Some("op-add-e2e-1".to_owned()),
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         })
         .await
         .unwrap();
@@ -1299,6 +1305,7 @@ async fn replication_wire_fields_accepted_by_server() {
         operation_id: None,
         allow_near_duplicate: false,
         origin_palace_id: None,
+        origin_filed_at: None,
     });
     let second = again.await.unwrap();
     assert!(second.success);

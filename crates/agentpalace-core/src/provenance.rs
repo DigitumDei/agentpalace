@@ -2458,6 +2458,10 @@ pub struct FederatedOriginalProvenance {
     /// Original source references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<SourceReference>,
+    /// When the record was first filed at that origin, as the sender of a replica stated it
+    /// (issue #212). Asserted, not authenticated. `None` when the sender stated none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_at: Option<RecordingTime>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2471,6 +2475,8 @@ struct FederatedOriginalProvenanceWire {
     source_author: Option<SourceAuthor>,
     #[serde(default)]
     source_refs: Vec<SourceReference>,
+    #[serde(default)]
+    filed_at: Option<RecordingTime>,
 }
 
 impl TryFrom<FederatedOriginalProvenanceWire> for FederatedOriginalProvenance {
@@ -2483,6 +2489,7 @@ impl TryFrom<FederatedOriginalProvenanceWire> for FederatedOriginalProvenance {
             creator: wire.creator,
             source_author: wire.source_author,
             source_refs: wire.source_refs,
+            filed_at: wire.filed_at,
         };
         value.validate().map_err(|error| error.to_string())?;
         Ok(value)
@@ -2518,6 +2525,9 @@ impl FederatedOriginalProvenance {
         }
         for reference in &self.source_refs {
             reference.validate()?;
+        }
+        if let Some(filed_at) = &self.filed_at {
+            filed_at.validate()?;
         }
         Ok(())
     }
@@ -4205,6 +4215,7 @@ mod tests {
             creator: OwnerIdentity::Unknown,
             source_author: None,
             source_refs: vec![SourceReference::new("https://source.example/item/7").unwrap()],
+            filed_at: None,
         };
         original.validate().unwrap();
         let json = serde_json::to_string(&original).unwrap();
@@ -4373,6 +4384,7 @@ mod tests {
             creator: OwnerIdentity::Unknown,
             source_author: None,
             source_refs: Vec::new(),
+            filed_at: None,
         };
 
         let mut local_origin = serde_json::to_value(&valid).unwrap();

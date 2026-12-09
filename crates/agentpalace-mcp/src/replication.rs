@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use agentpalace_core::DrawerId;
 use agentpalace_federation::{
     AddDrawerRequest, DrawerCorrectionRequest, DrawerMoveRequest, KgAddFactRequest,
     KgInvalidateRequest,
 };
 use agentpalace_remote::{RemoteApi, RemoteError};
-use agentpalace_storage::{OutboxOperation, OutboxStore, RevisionedWrite};
+use agentpalace_storage::{
+    DrawerStore, LanceDrawerStore, OutboxOperation, OutboxStore, RevisionedWrite,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -100,21 +103,23 @@ impl ReplicationMutation {
 ///
 /// Delivery is sequential per configured remote. SQLite claim leases provide cross-process
 /// exclusion, while the outbox's ordering key keeps mutations for one logical entity ordered.
-/// `local_palace_id` is this palace's ID, sent as a replica's first-filing palace (#212).
+/// `local_palace_id` is this palace's ID, sent as a replica's first-filing palace (#212);
+/// `drawers` is where a replica's first filing time is read (see [`LocalPalace`]).
 pub(crate) async fn run_replication_worker(
     outbox: OutboxStore,
     remotes: BTreeMap<String, Arc<dyn RemoteApi>>,
     metrics: PhaseMeter,
     local_palace_id: String,
+    drawers: LanceDrawerStore,
 ) {
+    let local = LocalPalace { palace_id: &local_palace_id, drawers: Some(&drawers) };
     loop {
         let mut did_work = false;
         for (remote_name, remote) in &remotes {
             match claim_one(&outbox, remote_name) {
                 Ok(Some(operation)) => {
                     did_work = true;
-                    deliver_claimed(&outbox, remote.as_ref(), operation, &metrics, &local_palace_id)
-                        .await;
+                    deliver_claimed(&outbox, remote.as_ref(), operation, &metrics, local).await;
                 }
                 Ok(None) => {}
                 Err(error) => tracing::warn!(
@@ -126,6 +131,52 @@ pub(crate) async fn run_replication_worker(
         }
         if !did_work {
             tokio::time::sleep(IDLE_POLL).await;
+        }
+    }
+}
+
+/// This palace as delivery sees it (issue #212): what a replica says about its first filing.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalPalace<'a> {
+    /// This palace's ID, sent as `origin_palace_id`.
+    palace_id: &'a str,
+    /// This palace's drawers, read for `origin_filed_at`. `None` sends no first filing time.
+    drawers: Option<&'a LanceDrawerStore>,
+}
+
+/// A palace known by its ID alone: replicas are delivered without a first filing time.
+impl<'a> From<&'a str> for LocalPalace<'a> {
+    fn from(palace_id: &'a str) -> Self {
+        Self { palace_id, drawers: None }
+    }
+}
+
+impl LocalPalace<'_> {
+    /// When this palace filed `drawer_id`, for a replica's `origin_filed_at`, and only when
+    /// an origin is sent with it (`origin`).
+    ///
+    /// Read at delivery, like the origin, so a mutation queued before the member existed
+    /// carries it too, and the queued payload stays the same on every retry. `None` when the
+    /// drawer is no longer held here (it was deleted before delivery), cannot be read, or its
+    /// time cannot be written as RFC 3339. The replica is then delivered without the member:
+    /// a missing first filing time is not a reason to hold a write back.
+    async fn first_filed_at(
+        &self,
+        origin: Option<&String>,
+        drawer_id: Option<&String>,
+    ) -> Option<String> {
+        let (_, drawers, drawer_id) = (origin?, self.drawers?, drawer_id?);
+        let id = DrawerId::new(drawer_id).ok()?;
+        match drawers.get_drawer(&id).await {
+            Ok(drawer) => drawer?
+                .filed_at
+                .to_offset(time::UtcOffset::UTC)
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok(),
+            Err(error) => {
+                tracing::warn!(%drawer_id, %error, "could not read a replica's first filing time");
+                None
+            }
         }
     }
 }
@@ -147,15 +198,16 @@ async fn deliver_claimed(
     remote: &dyn RemoteApi,
     operation: OutboxOperation,
     metrics: &PhaseMeter,
-    local_palace_id: &str,
+    local: impl Into<LocalPalace<'_>>,
 ) {
+    let local = local.into();
     let started_at = std::time::Instant::now();
     let queue_age_ms = (OffsetDateTime::now_utc() - operation.created_at).whole_milliseconds();
     metrics.record("outbox_wait", std::time::Duration::from_millis(queue_age_ms.max(0) as u64));
     let disposition = match earlier_operation_disposition(outbox, &operation) {
         // Held back before anything is sent.
         Some(disposition) => disposition,
-        None => match deliver_outcome(remote, &operation, local_palace_id).await {
+        None => match deliver_outcome(remote, &operation, local).await {
             Ok(()) => Disposition::Delivered,
             Err(DeliveryFailure::Remote(error)) if error.is_retryable() => {
                 Disposition::Retry(bounded_error(&error))
@@ -445,9 +497,9 @@ fn target_in_another_wing_disposition(
 async fn deliver(
     remote: &dyn RemoteApi,
     operation: &OutboxOperation,
-    local_palace_id: &str,
+    local: impl Into<LocalPalace<'_>>,
 ) -> Result<(), RemoteError> {
-    deliver_outcome(remote, operation, local_palace_id).await.map_err(|failure| match failure {
+    deliver_outcome(remote, operation, local.into()).await.map_err(|failure| match failure {
         DeliveryFailure::Remote(error) => error,
         DeliveryFailure::TargetsMissing { target_ids } => RemoteError::InvalidResponse {
             remote: operation.destination_remote.clone(),
@@ -472,6 +524,9 @@ async fn deliver(
 /// remote that advertises `replica_origin_v1`. Any other remote gets the request without
 /// the member, exactly as before. Filled at delivery, not when the mutation was queued, so
 /// mutations queued before this member existed carry it too.
+///
+/// The first filing time (`origin_filed_at`) is filled at delivery too, and only when an
+/// origin is sent: see [`LocalPalace::first_filed_at`].
 fn replica_origin_for(
     info: &agentpalace_federation::InfoResponse,
     local_palace_id: &str,
@@ -485,7 +540,7 @@ fn replica_origin_for(
 async fn deliver_outcome(
     remote: &dyn RemoteApi,
     operation: &OutboxOperation,
-    local_palace_id: &str,
+    local: LocalPalace<'_>,
 ) -> Result<(), DeliveryFailure> {
     let info = remote.info().await?;
     if !info.capabilities.iter().any(|value| value == "idempotent_mutations") {
@@ -507,7 +562,7 @@ async fn deliver_outcome(
             return deliver_move(remote, operation, request).await;
         }
         other => {
-            return deliver_mutation(remote, operation, &info, other, local_palace_id)
+            return deliver_mutation(remote, operation, &info, other, local)
                 .await
                 .map_err(DeliveryFailure::from);
         }
@@ -521,7 +576,13 @@ async fn deliver_outcome(
         request.origin_palace_id = request
             .replacement_drawer_id
             .as_ref()
-            .and_then(|_| replica_origin_for(&info, local_palace_id));
+            .and_then(|_| replica_origin_for(&info, local.palace_id));
+        request.origin_filed_at = local
+            .first_filed_at(
+                request.origin_palace_id.as_ref(),
+                request.replacement_drawer_id.as_ref(),
+            )
+            .await;
         let targets = request.targets.clone();
         let answer = remote.correct_drawer(request).await?;
         if answer["success"] == true {
@@ -585,7 +646,7 @@ async fn deliver_mutation(
     operation: &OutboxOperation,
     info: &agentpalace_federation::InfoResponse,
     mutation: ReplicationMutation,
-    local_palace_id: &str,
+    local: LocalPalace<'_>,
 ) -> Result<(), RemoteError> {
     match mutation {
         ReplicationMutation::IngestFile { request } => {
@@ -642,7 +703,10 @@ async fn deliver_mutation(
                 });
             }
             request.operation_id = Some(operation.operation_id.clone());
-            request.origin_palace_id = replica_origin_for(info, local_palace_id);
+            request.origin_palace_id = replica_origin_for(info, local.palace_id);
+            request.origin_filed_at = local
+                .first_filed_at(request.origin_palace_id.as_ref(), request.drawer_id.as_ref())
+                .await;
             let response = remote.add_drawer(request).await?;
             if response.success {
                 Ok(())
@@ -967,6 +1031,7 @@ mod tests {
             operation_id: None,
             allow_near_duplicate: true,
             origin_palace_id: None,
+            origin_filed_at: None,
             source_author: None,
             source_refs: Vec::new(),
         }
@@ -1914,6 +1979,134 @@ mod tests {
         handle.abort();
     }
 
+    /// When the local drawers of [`local_drawers`] were filed: well before any delivery.
+    const FIRST_FILED: &str = "2026-11-20T06:00:00Z";
+
+    /// A local drawer store holding `ids`, each filed at [`FIRST_FILED`].
+    #[allow(clippy::unwrap_used)]
+    async fn local_drawers(directory: &std::path::Path, ids: &[&str]) -> LanceDrawerStore {
+        use agentpalace_core::{DrawerRecord, EmbeddingProfile, RoomId, WingId};
+        let profile = EmbeddingProfile::Balanced;
+        let store = LanceDrawerStore::new(directory.join("local_lance"), profile);
+        store.ensure_schema().await.unwrap();
+        let records = ids
+            .iter()
+            .map(|id| DrawerRecord {
+                id: DrawerId::new(*id).unwrap(),
+                wing: WingId::new("wing_corr").unwrap(),
+                room: RoomId::new("facts").unwrap(),
+                hall: None,
+                date: None,
+                source_file: String::new(),
+                chunk_index: 0,
+                ingest_mode: "mcp".to_owned(),
+                extract_mode: None,
+                added_by: "seed".to_owned(),
+                filed_at: time::macros::datetime!(2026-11-20 06:00:00 UTC),
+                importance: None,
+                emotional_weight: None,
+                weight: None,
+                content: format!("held locally as {id}"),
+                content_hash: format!("hash-{id}"),
+                embedding: vec![0.25; profile.metadata().dimensions],
+                locator: None,
+                view_metadata: None,
+                provenance: None,
+            })
+            .collect::<Vec<_>>();
+        store.put_drawers(&records, agentpalace_storage::DuplicateStrategy::Error).await.unwrap();
+        store
+    }
+
+    /// The first filing time the hub reports for `drawer_id` (`content_origin.filed_at` of a
+    /// search hit: `GET /v1/drawers/{id}` answers in the older shape, which has no such member).
+    #[allow(clippy::unwrap_used)]
+    async fn reported_first_filing(remote: &dyn RemoteApi, drawer_id: &str) -> Option<String> {
+        let found = remote
+            .search_drawers(agentpalace_federation::DrawerSearchRequest {
+                query: "what the hub holds".into(),
+                wing: Some("wing_corr".into()),
+                room: None,
+                view: None,
+                limit: Some(50),
+                prefer: None,
+            })
+            .await
+            .unwrap();
+        let hit = found
+            .results
+            .iter()
+            .find(|hit| hit.drawer_id == drawer_id)
+            .unwrap_or_else(|| panic!("`{drawer_id}` is not among the hub's hits: {found:?}"));
+        let provenance = hit.provenance.as_ref().expect("a 0.3 hub reports provenance");
+        assert_eq!(provenance["content_origin"]["palace_id"], LOCAL_PALACE, "{provenance}");
+        provenance["content_origin"]["filed_at"].as_str().map(str::to_owned)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_replica_is_delivered_with_the_time_this_palace_first_filed_it() {
+        use agentpalace_storage::OutboxState;
+        let directory = tempfile::tempdir().unwrap();
+        let (remote, handle) = correction_hub(directory.path()).await;
+        let target = hub_drawer(&remote, "the gym opens at six").await;
+        let added = "drawer_wing_corr_facts_000000000000000000000000000000d1";
+        let gone = "drawer_wing_corr_facts_000000000000000000000000000000d2";
+        let record_id = "corr_000000000000000000000000000000d3";
+        let replacement = "drawer_wing_corr_facts_000000000000000000000000000000d3";
+        // `gone` was deleted here before its replica was delivered.
+        let drawers = local_drawers(directory.path(), &[added, replacement]).await;
+        let local = LocalPalace { palace_id: LOCAL_PALACE, drawers: Some(&drawers) };
+        let outbox = OutboxStore::new(directory.path().join("outbox.sqlite3"));
+        outbox.ensure_schema().unwrap();
+        let queued = [
+            queue(
+                &outbox,
+                "drawer-add:d1",
+                "drawer_added",
+                added,
+                added,
+                ReplicationMutation::DrawerAdd {
+                    request: add_request("the pool is cleaned on fridays", Some(added)),
+                },
+            ),
+            queue(
+                &outbox,
+                "drawer-add:d2",
+                "drawer_added",
+                gone,
+                gone,
+                ReplicationMutation::DrawerAdd {
+                    request: add_request("the sauna is closed in august", Some(gone)),
+                },
+            ),
+            queue(
+                &outbox,
+                "drawer_correction:d3",
+                "drawer_correction",
+                record_id,
+                &target,
+                correction(record_id, &[&target], "the gym opens at seven", replacement),
+            ),
+        ];
+        // The queued payload carries no time: it is read when the replica is delivered.
+        for operation in &queued {
+            assert!(!operation.payload.to_string().contains("origin_filed_at"), "{operation:?}");
+        }
+        for _ in 0..queued.len() {
+            let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
+            deliver_claimed(&outbox, &remote, claimed, &PhaseMeter::default(), local).await;
+        }
+        for operation in &queued {
+            assert_eq!(state_of(&outbox, operation), OutboxState::Replicated);
+        }
+        assert_eq!(reported_first_filing(&remote, added).await.as_deref(), Some(FIRST_FILED));
+        assert_eq!(reported_first_filing(&remote, replacement).await.as_deref(), Some(FIRST_FILED));
+        // A drawer no longer held here is still delivered, with its origin and without a time.
+        assert_eq!(reported_first_filing(&remote, gone).await, None);
+        handle.abort();
+    }
+
     /// A real hub seen through a client that hides `replica_origin_v1`, as an older hub would,
     /// and records every add and correction request it is asked to send.
     struct OlderHub {
@@ -2026,6 +2219,9 @@ mod tests {
         let added = "drawer_wing_corr_facts_000000000000000000000000000000c3";
         let record_id = "corr_000000000000000000000000000000c3";
         let replacement = "drawer_wing_corr_facts_000000000000000000000000000000c4";
+        // Both drawers are held here, so only the missing capability keeps their time back.
+        let drawers = local_drawers(directory.path(), &[added, replacement]).await;
+        let local = LocalPalace { palace_id: LOCAL_PALACE, drawers: Some(&drawers) };
         let outbox = OutboxStore::new(directory.path().join("outbox.sqlite3"));
         outbox.ensure_schema().unwrap();
         let add = queue(
@@ -2048,13 +2244,14 @@ mod tests {
         );
         for _ in 0..2 {
             let claimed = claim_one(&outbox, "hub").unwrap().unwrap();
-            deliver_claimed(&outbox, &older, claimed, &PhaseMeter::default(), LOCAL_PALACE).await;
+            deliver_claimed(&outbox, &older, claimed, &PhaseMeter::default(), local).await;
         }
         assert_eq!(state_of(&outbox, &add), OutboxState::Replicated);
         assert_eq!(state_of(&outbox, &corr), OutboxState::Replicated);
         let sent = older.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent.iter().all(|request| request.get("origin_palace_id").is_none()), "{sent:?}");
+        assert!(sent.iter().all(|request| request.get("origin_filed_at").is_none()), "{sent:?}");
         // The hub received both and, without the member, records itself as the origin.
         assert_eq!(recorded_origin(&older, added).await, None);
         assert_eq!(recorded_origin(&older, replacement).await, None);

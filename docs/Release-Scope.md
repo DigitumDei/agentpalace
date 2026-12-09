@@ -197,7 +197,7 @@ Drawer results carry provenance format 1 (issue #157, see [Provenance.md](Proven
 Every `agentpalace_search` result, local or remote and legacy rows included, and every
 `agentpalace_check_duplicate` match has a `provenance` object. It records:
 - `held_by`: the palace that answered;
-- `content_origin`: where the content was first filed;
+- `content_origin`: where the content was first filed, and on a replica when;
 - `filed`: time, mode, owner status (`authenticated`, `local` or `unknown`), the
   credential and the caller-asserted agent, kept apart;
 - `source`: file, author, references, date, staleness;

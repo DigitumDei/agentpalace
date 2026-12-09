@@ -1582,6 +1582,7 @@ where
                     router.remotes.clone(),
                     runtime.metrics.clone(),
                     runtime.storage.palace_id().to_owned(),
+                    runtime.storage.drawer_store().clone(),
                 )
             })
         });
@@ -1590,8 +1591,8 @@ where
         ));
         let leases = Arc::new(LeaseRuntime::from_runtime(&runtime));
         let runtime = Arc::new(Mutex::new(runtime));
-        if let Some((outbox, remotes, metrics, palace_id)) = federation_worker {
-            tokio::spawn(run_replication_worker(outbox, remotes, metrics, palace_id));
+        if let Some((outbox, remotes, metrics, palace_id, drawers)) = federation_worker {
+            tokio::spawn(run_replication_worker(outbox, remotes, metrics, palace_id, drawers));
             tokio::spawn(run_staged_reconciliation(runtime.clone()));
         }
         Ok(Self {
@@ -4039,6 +4040,7 @@ where
                                     operation_id: None,
                                     allow_near_duplicate,
                                     origin_palace_id: None,
+                                    origin_filed_at: None,
                                 },
                             },
                         )
@@ -4181,6 +4183,7 @@ where
                             operation_id: None,
                             allow_near_duplicate,
                             origin_palace_id: None,
+                            origin_filed_at: None,
                         },
                     },
                 )
@@ -18324,6 +18327,7 @@ mod tests {
                         operation_id: None,
                         allow_near_duplicate: false,
                         origin_palace_id: None,
+                        origin_filed_at: None,
                     },
                 },
             )
@@ -18405,6 +18409,7 @@ mod tests {
                         operation_id: None,
                         allow_near_duplicate: false,
                         origin_palace_id: None,
+                        origin_filed_at: None,
                     },
                 },
             )

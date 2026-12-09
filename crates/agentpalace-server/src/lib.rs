@@ -1889,6 +1889,13 @@ where
     // delivery time, so a retry of the same queued add may carry it when the first attempt
     // did not. A replay returns the stored response and never changes a stored origin.
     let replica_palace = replica_origin(state.storage.palace_id(), body.origin_palace_id.as_deref())?;
+    // When the replica was first filed there. Not part of the receipt hash either: it
+    // travels only with the origin.
+    let replica_filed_at = replica_filed_at(
+        body.origin_palace_id.as_deref(),
+        replica_palace.as_deref(),
+        body.origin_filed_at.as_deref(),
+    )?;
     let mut body = body;
     body.source_author = body.source_author.map(|author| author.trim().to_owned());
     body.source_refs = body.source_refs.iter().map(|reference| reference.trim().to_owned()).collect();
@@ -2093,7 +2100,7 @@ where
         &body.source_refs,
     )?;
     if let Some(origin) = &replica_palace {
-        record_replica_origin(&mut provenance, origin, &drawer_id)?;
+        record_replica_origin(&mut provenance, origin, &drawer_id, replica_filed_at)?;
     }
     record.provenance = Some(provenance);
 
@@ -2509,6 +2516,11 @@ where
     // The replacement's first-filing palace (#212). Not part of the operation's identity, so
     // a retry that gained it replays the stored correction unchanged.
     let replica_palace = replica_origin(state.storage.palace_id(), body.origin_palace_id.as_deref())?;
+    let replica_filed_at = replica_filed_at(
+        body.origin_palace_id.as_deref(),
+        replica_palace.as_deref(),
+        body.origin_filed_at.as_deref(),
+    )?;
     let valid_to = body.valid_to.as_deref().map(parse_date).transpose()?;
     let expected_heads = body
         .expected_heads
@@ -2681,7 +2693,7 @@ where
             let mut provenance =
                 drawer_provenance(state.storage.palace_id(), auth, body.added_by.as_deref(), None, &[])?;
             if let Some(origin) = &replica_palace {
-                record_replica_origin(&mut provenance, origin, drawer_id)?;
+                record_replica_origin(&mut provenance, origin, drawer_id, replica_filed_at)?;
             }
             drawer.provenance = Some(provenance);
             Some(IngestCommitRequest {
@@ -2721,6 +2733,7 @@ where
         ("expected_heads", !body.expected_heads.is_empty()),
         ("replacement_drawer_id", body.replacement_drawer_id.is_some()),
         ("origin_palace_id", body.origin_palace_id.is_some()),
+        ("origin_filed_at", body.origin_filed_at.is_some()),
     ];
     if let Some((field, _)) = misplaced.iter().find(|(_, present)| *present) {
         return Err(ServerError::InvalidParams(format!(
@@ -3373,6 +3386,32 @@ fn replica_origin(own_palace_id: &str, origin: Option<&str>) -> Result<Option<St
     Ok((origin != own_palace_id).then(|| origin.to_owned()))
 }
 
+/// Validate a replica's `origin_filed_at` (issue #212): when the content was first filed on
+/// the palace `origin_palace_id` names. It is asserted by the sender, like the origin.
+///
+/// The member is refused without `origin_palace_id`, because there is then no first-filing
+/// palace for it to describe, and when it is not an RFC 3339 time. `recorded` is what
+/// [`replica_origin`] decided: when it is `None` (the origin names this palace itself) no
+/// origin is recorded, and so no time is either.
+fn replica_filed_at(
+    origin: Option<&str>,
+    recorded: Option<&str>,
+    filed_at: Option<&str>,
+) -> Result<Option<RecordingTime>, ServerError> {
+    let Some(filed_at) = filed_at else {
+        return Ok(None);
+    };
+    if origin.is_none() {
+        return Err(ServerError::InvalidParams(
+            "`origin_filed_at` applies only with `origin_palace_id`".to_owned(),
+        ));
+    }
+    let parsed = RecordingTime::from_rfc3339(filed_at).map_err(|error| {
+        ServerError::InvalidParams(format!("origin_filed_at: must be an RFC 3339 time: {error}"))
+    })?;
+    Ok(recorded.map(|_| parsed))
+}
+
 /// Refuse, before any receipt or correction row is written, a replica whose drawer ID could
 /// not be stored as the first-filing palace's record ID (it is longer than a record ID may be).
 fn check_replica_record_id(origin: Option<&str>, drawer_id: &str) -> Result<(), ServerError> {
@@ -3390,10 +3429,12 @@ fn check_replica_record_id(origin: Option<&str>, drawer_id: &str) -> Result<(), 
 ///
 /// The creator entry, owner and credential are left as they are: they describe the
 /// authenticated delivery to this palace. The original filer's owner is unknown here.
+/// `filed_at` is when the sender says the drawer was first filed there, when it said.
 fn record_replica_origin(
     provenance: &mut PersistedProvenance,
     origin: &str,
     drawer_id: &DrawerId,
+    filed_at: Option<RecordingTime>,
 ) -> Result<(), ServerError> {
     let invalid =
         |error: ProvenanceError| ServerError::InvalidParams(format!("invalid provenance: {error}"));
@@ -3404,6 +3445,7 @@ fn record_replica_origin(
         creator: OwnerIdentity::Unknown,
         source_author: None,
         source_refs: Vec::new(),
+        filed_at,
     });
     provenance.validate().map_err(invalid)
 }
@@ -8745,7 +8787,8 @@ mod tests {
         assert_eq!(provenance["held_by"], json!({"origin": "local", "palace_id": hub}));
         assert_eq!(
             provenance["content_origin"],
-            json!({"kind": "federated", "palace_id": REPLICA_FILER, "record_id": drawer_id, "via": null}),
+            json!({"kind": "federated", "palace_id": REPLICA_FILER, "record_id": drawer_id, "via": null,
+                   "filed_at": null}),
             "{provenance}"
         );
         // `filed` describes the authenticated delivery to this palace.
@@ -8811,10 +8854,81 @@ mod tests {
             let provenance = searched_provenance(&harness, content, content).await;
             assert_eq!(
                 provenance["content_origin"],
-                json!({"kind": "local", "palace_id": hub, "record_id": null, "via": null}),
+                json!({"kind": "local", "palace_id": hub, "record_id": null, "via": null, "filed_at": null}),
                 "{provenance}"
             );
         }
+    }
+
+    /// `origin_filed_at` is stored beside the first-filing palace and reported as
+    /// `content_origin.filed_at`, normalised to UTC, while `filed.at` stays the delivery to
+    /// this palace. A replay that names another time changes nothing.
+    #[tokio::test]
+    async fn replica_add_records_the_first_filing_time_apart_from_the_delivery() {
+        let harness = make_harness().await;
+        let drawer_id = "drawer_wing_code_prov_00000000000000000000000000000a11";
+        let content = "replicated note about the yearly inventory count";
+        let request = json!({
+            "wing": "wing_code", "room": "prov", "content": content, "added_by": "claude",
+            "drawer_id": drawer_id, "operation_id": "op-replica-time",
+            "origin_palace_id": REPLICA_FILER, "origin_filed_at": "2026-11-20T08:00:00+02:00",
+        });
+        let (status, added) = post_add(&harness, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+
+        let provenance = searched_provenance(&harness, "yearly inventory count", content).await;
+        assert_eq!(provenance["content_origin"]["palace_id"], REPLICA_FILER, "{provenance}");
+        assert_eq!(provenance["content_origin"]["filed_at"], "2026-11-20T06:00:00Z", "{provenance}");
+        let delivered = provenance["filed"]["at"].as_str().expect("delivery time");
+        assert_ne!(delivered, "2026-11-20T06:00:00Z", "`filed.at` is the delivery: {provenance}");
+        let stored = stored_provenance(&harness, drawer_id).await.unwrap();
+        let recorded = stored.federated_original.as_ref().and_then(|original| original.filed_at);
+        assert_eq!(recorded, Some(RecordingTime::from_rfc3339("2026-11-20T06:00:00Z").unwrap()));
+
+        let mut other = request.clone();
+        other["origin_filed_at"] = json!("2026-01-01T00:00:00Z");
+        let (status, replay) = post_add(&harness, other).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay, added);
+        let stored = stored_provenance(&harness, drawer_id).await.unwrap();
+        assert_eq!(stored.federated_original.and_then(|original| original.filed_at), recorded);
+    }
+
+    /// `origin_filed_at` is refused when it is not an RFC 3339 time and when no
+    /// `origin_palace_id` comes with it, before anything is stored. With an origin that names
+    /// this palace itself it is ignored together with the origin.
+    #[tokio::test]
+    async fn replica_filing_time_is_refused_when_invalid_or_alone_and_ignored_for_this_palace() {
+        let harness = make_harness().await;
+        let hub = harness.state.storage.palace_id().to_owned();
+        let drawer_id = "drawer_wing_code_prov_00000000000000000000000000000a12";
+        let base = json!({"wing": "wing_code", "room": "prov", "content": "replica note with a filing time",
+                          "drawer_id": drawer_id, "operation_id": "op-bad-time"});
+        for (origin, filed_at) in [
+            (Some(REPLICA_FILER), json!("yesterday")),
+            (Some(REPLICA_FILER), json!("2026-11-20")),
+            (Some(REPLICA_FILER), json!("")),
+            (None, json!("2026-11-20T06:00:00Z")),
+        ] {
+            let mut request = base.clone();
+            request["origin_filed_at"] = filed_at.clone();
+            if let Some(origin) = origin {
+                request["origin_palace_id"] = json!(origin);
+            }
+            let (status, body) = post_add(&harness, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{origin:?} {filed_at}: {body}");
+            assert_eq!(body["code"], "invalid_params", "{origin:?} {filed_at}: {body}");
+        }
+        let (status, _) = get_drawer_as(&harness, ALICE_TOKEN, drawer_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let mut own = base.clone();
+        own["origin_palace_id"] = json!(hub);
+        own["origin_filed_at"] = json!("2026-11-20T06:00:00Z");
+        let (status, body) = post_add(&harness, own).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored = stored_provenance(&harness, drawer_id).await.unwrap();
+        assert_eq!(stored.federated_original, None);
     }
 
     #[tokio::test]
@@ -8861,7 +8975,8 @@ mod tests {
             ALICE_TOKEN,
             json!({"kind": "corrected", "targets": [target], "content": content, "reason": "moved",
                    "record_id": "corr_00000000000000000000000000000b01",
-                   "replacement_drawer_id": replacement, "origin_palace_id": REPLICA_FILER}),
+                   "replacement_drawer_id": replacement, "origin_palace_id": REPLICA_FILER,
+                   "origin_filed_at": "2026-11-21T10:30:00Z"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{filed}");
@@ -8869,6 +8984,7 @@ mod tests {
         assert_eq!(filed["replacement_drawer_id"], replacement);
         let stored = stored_provenance(&harness, replacement).await.unwrap();
         let original = stored.federated_original.expect("replica origin recorded");
+        assert_eq!(original.filed_at, Some(RecordingTime::from_rfc3339("2026-11-21T10:30:00Z").unwrap()));
         assert_eq!(original.origin.origin_id(), REPLICA_FILER);
         assert_eq!(original.record_id.as_deref(), Some(replacement));
         assert_eq!(original.creator, OwnerIdentity::Unknown);
@@ -8885,6 +9001,12 @@ mod tests {
                    "reason": "r", "origin_palace_id": "remote:beta"}),
             json!({"action": "withdraw", "correction_id": filed["correction_id"], "reason": "r",
                    "origin_palace_id": REPLICA_FILER}),
+            json!({"action": "withdraw", "correction_id": filed["correction_id"], "reason": "r",
+                   "origin_filed_at": "2026-11-21T10:30:00Z"}),
+            json!({"kind": "corrected", "targets": [other], "content": "the office opens at seven",
+                   "reason": "r", "origin_filed_at": "2026-11-21T10:30:00Z"}),
+            json!({"kind": "corrected", "targets": [other], "content": "the office opens at seven",
+                   "reason": "r", "origin_palace_id": REPLICA_FILER, "origin_filed_at": "not a time"}),
         ] {
             let (status, answer) = post_correction(&harness, ALICE_TOKEN, body.clone()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");

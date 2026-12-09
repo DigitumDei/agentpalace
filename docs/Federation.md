@@ -309,14 +309,15 @@ terminal failure, rather than storing a replica without its attribution.
 
 #### Replica origin: `replica_origin_v1`
 
-The `"replica_origin_v1"` capability (issue #212) means the server honours one optional
-member on two requests, for replication only:
+The `"replica_origin_v1"` capability (issue #212) means the server honours two optional
+members on two requests, for replication only:
 
-- `AddDrawerRequest.origin_palace_id`, on `POST /v1/drawers`;
-- `DrawerCorrectionRequest.origin_palace_id`, on `POST /v1/drawers/corrections`. It applies
-  only to a correction with `content`. On a retraction or a withdrawal it is a 400.
+- `AddDrawerRequest.origin_palace_id` and `.origin_filed_at`, on `POST /v1/drawers`;
+- `DrawerCorrectionRequest.origin_palace_id` and `.origin_filed_at`, on
+  `POST /v1/drawers/corrections`. They apply only to a correction with `content`. On a
+  retraction or a withdrawal either one is a 400.
 
-The member is the palace ID of the palace where the content was first filed. It is
+`origin_palace_id` is the palace ID of the palace where the content was first filed. It is
 omitted from the JSON when absent. The server validates it with the rule it applies to its
 own palace ID when it stores a content origin: non-empty, at most 256 characters, printable
 ASCII without spaces. It also refuses `local` (the pre-0.3 sentinel) and any value starting
@@ -326,20 +327,31 @@ drawer, or with the correction's replacement, as content first filed on that pal
 [Provenance.md](Provenance.md#replicas)). The drawer's owner, credential, agent and
 `filed_at` stay what they are for any write to this server: they describe the delivery.
 
-The value is asserted by the writer, not authenticated, like `drawer_id` and `added_by`:
-any token allowed to write the wing may send it. It is not part of an add's receipt hash or
-of a correction's operation identity. A retry that gains or changes it replays the stored
-response, and a replay never changes a stored origin.
+`origin_filed_at` is when that palace first filed the content, as an RFC 3339 time. It is
+also omitted when absent. A value that is not an RFC 3339 time is a 400 and stores nothing,
+and so is the member without `origin_palace_id`. The server records it, in UTC, next to the
+origin, and reports it as `content_origin.filed_at`. It does not compare it with its own
+clock. With an `origin_palace_id` equal to the server's own palace ID it is ignored together
+with the origin. A server that advertised `replica_origin_v1` before this member existed
+ignores it, as it ignores any unknown request member, and stores the origin without a time.
+
+Both values are asserted by the writer, not authenticated, like `drawer_id` and `added_by`:
+any token allowed to write the wing may send them. They are not part of an add's receipt
+hash or of a correction's operation identity. A retry that gains or changes one replays the
+stored response, and a replay never changes a stored origin or its time.
 
 The sender is the durable replication worker. When it delivers a `write: both` drawer add,
 or a `write: both` correction that files a replacement, it sets `origin_palace_id` to the
-local palace's ID if the remote advertises `replica_origin_v1`. The member is filled at
-delivery, so operations queued before this change carry it too. A remote without the
-capability gets the request without the member, as before, and still stores the replica,
-with itself as the origin. Unlike the source fields above, this is not refused: the member
-describes the replica, not data the caller supplied. A live write to a `remote`-routed
-wing never sends it, because the remote is the palace that filed that drawer. No MCP tool
-gained an argument.
+local palace's ID if the remote advertises `replica_origin_v1`, and `origin_filed_at` to
+the filing time of the local drawer with the replica's ID (for a correction, the
+replacement). Both members are filled at delivery, so operations queued before this change
+carry them too, and the queued operation is the same on every retry. If the local drawer is
+no longer held when the replica is delivered, or cannot be read, the replica goes out with
+the origin and without the time. A remote without the capability gets the request without
+either member, as before, and still stores the replica, with itself as the origin. Unlike
+the source fields above, this is not refused: the members describe the replica, not data
+the caller supplied. A live write to a `remote`-routed wing never sends them, because the
+remote is the palace that filed that drawer. No MCP tool gained an argument.
 
 #### Drawer corrections: `drawer_corrections_v1`
 
@@ -352,8 +364,8 @@ corrections and applies them to what it returns:
   `valid_to`, `expected_heads`, `correction_id` (withdraw), and the optional `wing`,
   `added_by` and `operation_id`. Two members are for replication only: `record_id` (the ID
   to store the new correction or withdrawal under, `corr_` and 32 lowercase hex digits)
-  and `replacement_drawer_id` (the ID to file the replacement under). A third,
-  `origin_palace_id`, is described under
+  and `replacement_drawer_id` (the ID to file the replacement under). Two more,
+  `origin_palace_id` and `origin_filed_at`, are described under
   [Replica origin](#replica-origin-replica_origin_v1). The rules are the
   local tool's: 1 to 32 targets in one wing, authored or diary drawers only, the
   `expected_heads` check, and the exact-duplicate refusal of the replacement.

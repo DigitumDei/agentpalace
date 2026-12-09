@@ -1690,6 +1690,7 @@ mod tests {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         }
     }
 
@@ -2389,6 +2390,7 @@ mod tests {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         }
     }
 

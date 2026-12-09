@@ -672,7 +672,8 @@ async fn add_remote_search_combined_delete_remote_roundtrip() {
             "kind": "federated",
             "palace_id": hub_palace_id,
             "record_id": remote_drawer_id,
-            "via": "remote:hub"
+            "via": "remote:hub",
+            "filed_at": null
         }),
         "{provenance}"
     );
@@ -2143,26 +2144,33 @@ async fn replicated_drawer_reports_the_filing_palace_to_other_readers() {
         json!({"origin": "remote:shared", "palace_id": hub_palace_id}),
         "{provenance}"
     );
+    // A's own copy says when A filed it; the replica carries that time, apart from the
+    // delivery to the hub in `filed.at`.
+    let local = call_tool(&a, 3, "agentpalace_get_drawer", json!({"drawer_id": drawer_id})).await;
+    let local_provenance = local
+        .get("provenance")
+        .or_else(|| local.get("drawer").and_then(|drawer| drawer.get("provenance")))
+        .unwrap_or_else(|| panic!("get_drawer returns provenance: {local}"));
+    let first_filed = local_provenance["filed"]["at"].as_str().expect("A's filing time").to_owned();
     assert_eq!(
         provenance["content_origin"],
-        json!({"kind": "federated", "palace_id": a_palace_id, "record_id": drawer_id, "via": "remote:shared"}),
+        json!({"kind": "federated", "palace_id": a_palace_id, "record_id": drawer_id,
+               "via": "remote:shared", "filed_at": first_filed}),
         "{provenance}"
     );
+    let delivered = provenance["filed"]["at"].as_str().expect("the delivery time");
+    assert!(delivered >= first_filed.as_str(), "{provenance}");
     // The hub's object said nothing the translation dropped.
     assert_eq!(provenance["upstream"], Value::Null, "{provenance}");
     // `filed` describes the delivery to the hub, by the replication token.
     assert_eq!(provenance["filed"]["credential"]["name"], "e2e-fed-user", "{provenance}");
 
     // A's own copy still reports A as the palace that filed it.
-    let local = call_tool(&a, 3, "agentpalace_get_drawer", json!({"drawer_id": drawer_id})).await;
-    let local_provenance = local
-        .get("provenance")
-        .or_else(|| local.get("drawer").and_then(|drawer| drawer.get("provenance")))
-        .unwrap_or_else(|| panic!("get_drawer returns provenance: {local}"));
     assert_eq!(local_provenance["held_by"]["origin"], "local", "{local}");
     assert_eq!(
         local_provenance["content_origin"],
-        json!({"kind": "local", "palace_id": a_palace_id, "record_id": null, "via": null}),
+        json!({"kind": "local", "palace_id": a_palace_id, "record_id": null, "via": null,
+               "filed_at": null}),
         "{local}"
     );
 
@@ -5941,6 +5949,7 @@ async fn a_move_between_remote_wings_is_made_on_the_remote() {
             source_author: None,
             source_refs: Vec::new(),
             origin_palace_id: None,
+            origin_filed_at: None,
         })
         .await
         .unwrap();

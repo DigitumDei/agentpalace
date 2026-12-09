@@ -93,11 +93,23 @@ pub struct ContentOrigin {
     /// through. `null` for content first filed on the holding palace, and for a
     /// replica held by the answering palace (its first-filing palace is `palace_id`).
     pub via: Option<String>,
+    /// For a replica (issue #212): when the content was first filed on `palace_id` (RFC
+    /// 3339, UTC), as the palace that replicated it stated. Asserted, not authenticated.
+    /// `null` when the sender stated none, and for everything that is not a replica: there
+    /// `filed.at` already is the first filing. On a replica `filed.at` is the delivery.
+    #[serde(default)]
+    pub filed_at: Option<String>,
 }
 
 impl ContentOrigin {
     fn unknown() -> Self {
-        Self { kind: ContentOriginKind::Unknown, palace_id: None, record_id: None, via: None }
+        Self {
+            kind: ContentOriginKind::Unknown,
+            palace_id: None,
+            record_id: None,
+            via: None,
+            filed_at: None,
+        }
     }
 }
 
@@ -221,8 +233,13 @@ fn legacy_agent(added_by: &str) -> Option<AgentLabel> {
 /// [`remote_origin`]). So a stored `origin_id` that starts with `remote:` is the label the
 /// content came through and is reported as `via`, with no palace ID. Any other value is the
 /// palace ID of the palace that first filed the content (a replica, recorded from the
-/// sender's `origin_palace_id`) and is reported as `palace_id`, with `via: null`.
-fn stored_federated_origin(origin_id: &str, record_id: Option<&str>) -> ContentOrigin {
+/// sender's `origin_palace_id`) and is reported as `palace_id`, with `via: null`. `filed_at`
+/// is the first filing time the sender stated (`origin_filed_at`), when it stated one.
+fn stored_federated_origin(
+    origin_id: &str,
+    record_id: Option<&str>,
+    filed_at: Option<OffsetDateTime>,
+) -> ContentOrigin {
     let (palace_id, via) = if origin_id.starts_with(REMOTE_ORIGIN_PREFIX) {
         (None, Some(origin_id.to_owned()))
     } else {
@@ -233,12 +250,17 @@ fn stored_federated_origin(origin_id: &str, record_id: Option<&str>) -> ContentO
         palace_id,
         record_id: record_id.map(str::to_owned),
         via,
+        filed_at: filed_at.and_then(format_utc),
     }
 }
 
 fn content_origin_from_stored(stored: &PersistedProvenance) -> ContentOrigin {
     if let Some(original) = &stored.federated_original {
-        return stored_federated_origin(original.origin.origin_id(), original.record_id.as_deref());
+        return stored_federated_origin(
+            original.origin.origin_id(),
+            original.record_id.as_deref(),
+            original.filed_at.map(|filed_at| filed_at.as_offset_date_time()),
+        );
     }
     match &stored.storage_origin {
         StorageOrigin::Local(local) => ContentOrigin {
@@ -251,9 +273,10 @@ fn content_origin_from_stored(stored: &PersistedProvenance) -> ContentOrigin {
             },
             record_id: None,
             via: None,
+            filed_at: None,
         },
         StorageOrigin::Federated(federated) => {
-            stored_federated_origin(federated.origin_id(), federated.original_record_id())
+            stored_federated_origin(federated.origin_id(), federated.original_record_id(), None)
         }
     }
 }
@@ -418,18 +441,22 @@ impl RecordProvenance {
                         .or_else(|| remote_palace_id.map(str::to_owned)),
                     record_id: non_empty(remote_drawer_id),
                     via: Some(via),
+                    // The remote's `filed` is the first filing and is copied below.
+                    filed_at: None,
                 },
                 ContentOriginKind::Federated => ContentOrigin {
                     kind: ContentOriginKind::Federated,
                     palace_id: remote.content_origin.palace_id.clone(),
                     record_id: remote.content_origin.record_id.clone(),
                     via: Some(via),
+                    filed_at: remote.content_origin.filed_at.clone(),
                 },
                 ContentOriginKind::Unknown => ContentOrigin {
                     kind: ContentOriginKind::Unknown,
                     palace_id: None,
                     record_id: None,
                     via: Some(via),
+                    filed_at: None,
                 },
             };
             return Self {
@@ -493,6 +520,7 @@ impl RecordProvenance {
                 palace_id: None,
                 record_id: None,
                 via: Some(via),
+                filed_at: None,
             },
             filed: FiledProvenance {
                 at: facts.filed_at.clone(),
@@ -524,10 +552,16 @@ impl RecordProvenance {
 
 /// `value` without the top-level members that a format-1 object may leave out
 /// (`#[serde(default)]` on [`RecordProvenance`]) when they hold their default.
-/// For the lossless check, an absent member and its default compare equal; any
-/// other difference, nested nulls included, counts as loss.
+/// For the lossless check, an absent member and its default compare equal; so do an absent
+/// and a `null` `content_origin.filed_at`, which a remote built before that member existed
+/// leaves out. Any other difference, other nested nulls included, counts as loss.
 fn without_defaulted_members(value: &Value) -> Value {
     let mut value = value.clone();
+    if let Some(origin) = value.get_mut("content_origin").and_then(Value::as_object_mut)
+        && origin.get("filed_at").is_some_and(Value::is_null)
+    {
+        origin.remove("filed_at");
+    }
     if let Some(object) = value.as_object_mut() {
         object.retain(|key, member| {
             let defaulted = match key.as_str() {
@@ -566,14 +600,20 @@ fn translated_without_loss(
     let origin_kept = match origin.kind {
         // The translation writes the remote's drawer ID as `record_id`; without
         // one the result would read like an older remote's.
+        // A first filing time on a `local` or `unknown` origin is not copied (the remote's
+        // `filed` is the first filing), so one keeps `upstream`.
         ContentOriginKind::Local => {
             origin.record_id.is_none()
                 && origin.via.is_none()
+                && origin.filed_at.is_none()
                 && !remote_drawer_id.is_empty()
                 && origin.palace_id.as_deref().is_none_or(|id| Some(id) == remote_palace_id)
         }
         ContentOriginKind::Unknown => {
-            origin.palace_id.is_none() && origin.record_id.is_none() && origin.via.is_none()
+            origin.palace_id.is_none()
+                && origin.record_id.is_none()
+                && origin.via.is_none()
+                && origin.filed_at.is_none()
         }
         // A remote `via` exists only in the remote's object, so it keeps `upstream`. A
         // replica (#212) reports `via: null` with the first-filing palace and its record ID,
@@ -851,7 +891,7 @@ mod tests {
         expected["held_by"] = json!({"origin": "remote:beta", "palace_id": "palace-c"});
         expected["content_origin"] = json!({
             "kind": "federated", "palace_id": "palace-c",
-            "record_id": "drawer_c", "via": "remote:beta"
+            "record_id": "drawer_c", "via": "remote:beta", "filed_at": null
         });
         expected["upstream"] = Value::Null;
         assert_eq!(result, expected);
@@ -890,6 +930,7 @@ mod tests {
                 palace_id: None,
                 record_id: None,
                 via: Some("remote:beta".to_owned()),
+                filed_at: None,
             }
         );
         assert_eq!(result.filed, at_c.filed);
@@ -1139,6 +1180,7 @@ mod tests {
             creator: OwnerIdentity::Unknown,
             source_author: None,
             source_refs: Vec::new(),
+            filed_at: None,
         });
         provenance.validate().expect("valid replica provenance");
         provenance
@@ -1159,6 +1201,7 @@ mod tests {
                 palace_id: Some("palace-a".to_owned()),
                 record_id: Some("drawer_test".to_owned()),
                 via: None,
+                filed_at: None,
             }
         );
         // The delivery facts stay the hub's authenticated ones.
@@ -1188,6 +1231,7 @@ mod tests {
                     palace_id: None,
                     record_id: Some("drawer_b".to_owned()),
                     via: Some("remote:beta".to_owned()),
+                    filed_at: None,
                 }
             );
         }
@@ -1230,6 +1274,101 @@ mod tests {
         assert_eq!(result.content_origin.kind, ContentOriginKind::Local);
         assert_eq!(result.content_origin.palace_id.as_deref(), Some("palace-hub"));
         assert_eq!(result.content_origin.via, None);
+    }
+
+    /// A replica whose sender stated when the content was first filed (`origin_filed_at`).
+    fn replica_stored_with_time(origin_id: &str, record_id: &str) -> PersistedProvenance {
+        let mut provenance = replica_stored(origin_id, record_id);
+        if let Some(original) = provenance.federated_original.as_mut() {
+            original.filed_at = Some(
+                crate::provenance::RecordingTime::from_rfc3339("2026-11-20T08:00:00+02:00")
+                    .expect("time"),
+            );
+        }
+        provenance.validate().expect("valid replica provenance");
+        provenance
+    }
+
+    /// The first filing time is stored beside the first-filing palace and reported as
+    /// `content_origin.filed_at` in UTC. `filed.at` stays the delivery to the holding palace.
+    /// A replica without it, and every row that is not a replica, reports `null`.
+    #[test]
+    fn stored_replica_reports_the_first_filing_time_apart_from_the_delivery() {
+        let stored_form = replica_stored_with_time("palace-a", "drawer_test");
+        let json = serde_json::to_value(&stored_form).expect("serialize");
+        assert_eq!(json["federated_original"]["filed_at"], "2026-11-20T06:00:00Z");
+        let restored: PersistedProvenance = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(restored, stored_form);
+
+        let delivered = record("alice", "federation_write", Some(stored_form));
+        let delivery = format_utc(delivered.filed_at);
+        let result = RecordProvenance::for_local_record(&delivered, false).to_value();
+        assert_eq!(result["content_origin"]["filed_at"], "2026-11-20T06:00:00Z");
+        assert_eq!(result["filed"]["at"], json!(delivery), "the delivery, not the first filing");
+
+        let without = RecordProvenance::for_local_record(
+            &record("alice", "federation_write", Some(replica_stored("palace-a", "drawer_test"))),
+            false,
+        )
+        .to_value();
+        assert_eq!(without["content_origin"]["filed_at"], Value::Null);
+        let local = RecordProvenance::for_local_record(
+            &record("claude", "mcp", Some(stored(OwnerIdentity::Local, StorageOrigin::local("palace-a").expect("origin"), |entry| entry))),
+            false,
+        )
+        .to_value();
+        assert_eq!(local["content_origin"]["filed_at"], Value::Null);
+        assert!(local["content_origin"].as_object().is_some_and(|origin| origin.contains_key("filed_at")));
+    }
+
+    /// Read through the remote that holds the replica, the first filing time is carried
+    /// over unchanged and nothing is lost, so `upstream` stays `null`. A remote built before
+    /// the member existed leaves it out; that still compares lossless and reads as `null`.
+    #[test]
+    fn remote_replica_keeps_the_first_filing_time_without_loss() {
+        let mut at_hub = RecordProvenance::for_local_record(
+            &record("alice", "federation_write", Some(replica_stored_with_time("palace-a", "drawer_test"))),
+            false,
+        );
+        at_hub.apply_local_palace_id("palace-hub");
+        let reported = at_hub.to_value();
+        let result = RecordProvenance::from_remote(
+            "hub",
+            Some("palace-hub"),
+            "drawer_test",
+            Some(&reported),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(result.upstream, None);
+        assert_eq!(result.content_origin.filed_at.as_deref(), Some("2026-11-20T06:00:00Z"));
+        assert_eq!(result.filed, at_hub.filed, "`filed` is still the hub's delivery");
+
+        let mut older = hub_replica_result();
+        older["content_origin"].as_object_mut().expect("object").remove("filed_at");
+        let result = RecordProvenance::from_remote(
+            "hub",
+            Some("palace-hub"),
+            "drawer_test",
+            Some(&older),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(result.upstream, None, "an absent `filed_at` is a null one");
+        assert_eq!(result.content_origin.filed_at, None);
+
+        // A first filing time on a `local` origin is not copied, so the remote's object stays.
+        let mut local = RecordProvenance::for_local_record(&record("alice", "mcp", None), false);
+        local.apply_local_palace_id("palace-hub");
+        local.content_origin.filed_at = Some("2026-11-20T06:00:00Z".to_owned());
+        let reported = local.to_value();
+        let result = RecordProvenance::from_remote(
+            "hub",
+            Some("palace-hub"),
+            "drawer_test",
+            Some(&reported),
+            &RemoteRowFacts::default(),
+        );
+        assert_eq!(result.content_origin.filed_at, None);
+        assert_eq!(result.upstream, Some(reported));
     }
 
     fn hub_replica_result() -> Value {
