@@ -28,6 +28,18 @@ From 0.3 every newly written drawer stores provenance in the drawer table's null
 `filed_at` is the new mining time. That is not a statement that their content was checked
 again.
 
+**Members a build does not know.** The stored object can gain members in a later release. A
+build keeps every top-level member it does not know: the row is read, and when the row is
+written back (a move, a diary update, a knowledge-graph invalidation) those members are
+written back unchanged. The build gives them no meaning and does not report them on any
+result. This is what lets 0.3 open a palace that a later release has written to. Two limits:
+
+- Only top-level members are kept. An unknown member nested inside a known one (for example
+  inside `creator` or `federated_original`), or an unknown value of a known member, still
+  fails the read of that row. A later release that must stay readable by 0.3 adds stored
+  members at the top level.
+- Releases before 0.3 that read `provenance_json` reject unknown members.
+
 The palace's stable ID lives in the SQLite `config` table under the key `palace_id`. It is a
 UUIDv4 created with `INSERT OR IGNORE` the first time any binary opens the palace and never
 rewritten. A copied palace keeps its ID.

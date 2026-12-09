@@ -37,6 +37,12 @@ translated survives every hop; (10) a binary without `derived_from` cannot read 
 (section 6), so it should ship with phase A; evidence is new surface and can wait. Option c is
 safe only if 0.3 first learns to keep, not reject, stored provenance members it does not know.
 
+**Decision 10 is answered: c** (owner, 2026-12-09, on PR #235). All five PRs move to 0.4. 0.3
+keeps unknown top-level members of the stored provenance object and writes them back unchanged
+(`PersistedProvenance::unknown_members`, see [Mined-Storage.md](../Mined-Storage.md)), so
+`derived_from` must be stored as a top-level member of `provenance_json`. Decisions 1 to 9 are
+still open.
+
 ## 2. Current behaviour (`core/` is `crates/agentpalace-core/src`, and so on)
 
 - `PersistedProvenance` (`core/provenance.rs:2213`) holds `source_author: Option<SourceAuthor>` and
@@ -174,9 +180,10 @@ prompt-injection defence.
 - **Older readers.** `RemoteDrawerResult` (`federation/lib.rs:180`) and `SourceProvenance` ignore
   unknown members: an older client drops `derived_from` and `evidence` from its own view, cannot
   round-trip the remote's object, and so keeps it whole in `upstream` under the #213 rule.
-- **Downgrade.** `derived_from` lives in `provenance_json`; no LanceDB schema change. A binary
-  without it rejects such rows (`core/provenance.rs:2244`, `storage/lance.rs:1331`). Shipping it in
-  0.3 means no released binary has that problem (decision 10).
+- **Downgrade.** `derived_from` lives in `provenance_json`; no LanceDB schema change. When this
+  was written, a binary without it rejected such rows. Since decision 10 was answered, 0.3 keeps
+  unknown top-level members instead, so a 0.3 binary reads those rows as long as `derived_from`
+  is a top-level member. 0.3 does not show it to readers.
 - **Migration.** One additive SQLite migration for assessments. Existing rows report
   `derived_from: []` (none recorded) and `evidence.status: "unassessed"`.
 - **#212.** Its fix adds the origin palace to a replicated add. That changes `content_origin`, not
