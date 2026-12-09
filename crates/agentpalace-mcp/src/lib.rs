@@ -772,7 +772,7 @@ impl ToolName {
             },
             Self::MoveDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. A move never changes which palaces hold a drawer, so the drawer's wing and the destination wing must be stored in the same palaces: both local moves locally; both routed `remote` to the same remote sends the move to that remote, which answers (the result names it in `origin` and `applied_to`); both `write: both` with the same remote moves locally first and then replicates the move through the durable outbox (the result carries `replication`; a remote known not to support moves is refused before anything is stored). Any other pair (a local wing with a remote-routed one, `remote` with `write: both`, or two different remotes) is refused with `success: false`, `reason: \"cross_palace_move\"`, and nothing is stored. For a drawer the local palace does not hold, pass `from_wing` (its current wing) to choose the remote; without it the answer is `not_found` with a hint. When the local palace holds the drawer, its own wing (and its source label, as for adds: a `diary:` label keeps it local) decides the routing, and a `from_wing` naming another wing is refused (`reason: \"drawer_in_another_wing\"`) with nothing sent anywhere. Moves one drawer; there is no wing rename.",
+                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. A move never changes which palaces hold a drawer, so the drawer's wing and the destination wing must be stored in the same palaces: both local moves locally; both routed `remote` to the same remote sends the move to that remote, which answers (the result names it in `origin` and `applied_to`); both `write: both` with the same remote moves locally first and then replicates the move through the durable outbox (the result carries `replication`; a remote known not to support moves is refused before anything is stored). Any other pair (a local wing with a remote-routed one, `remote` with `write: both`, or two different remotes) is refused with `success: false`, `reason: \"cross_palace_move\"`, and nothing is stored. For a drawer the local palace does not hold, pass `from_wing` (its current wing) to choose the remote; without it the answer is `not_found` with a hint. When the local palace holds the drawer, its own wing (and its source label, as for adds: a `diary:` label keeps it local, as does one on the correction lineage of a former replacement) decides the routing, and a `from_wing` naming another wing is refused (`reason: \"drawer_in_another_wing\"`) with nothing sent anywhere. Moves one drawer; there is no wing rename.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -787,7 +787,7 @@ impl ToolName {
             },
             Self::CorrectDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. Only an explicit `operation_id` replays after the first target was deleted (a derived one needs the target's wing). `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Corrections follow the wing's write routing: a wing that writes to a remote palace sends the correction (or withdrawal) to that remote, which must advertise `drawer_corrections_v1` or nothing is stored; a `write: both` wing files it locally and replicates the same correction ID and replacement ID to the remote through the outbox (reported under `replication`). Diary drawers are always corrected locally. A target or correction held only by a remote needs `wing`.",
+                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. Only an explicit `operation_id` replays after the first target was deleted (a derived one needs the target's wing). `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Corrections follow the wing's write routing: a wing that writes to a remote palace sends the correction (or withdrawal) to that remote, which must advertise `drawer_corrections_v1` or nothing is stored; a `write: both` wing files it locally and replicates the same correction ID and replacement ID to the remote through the outbox (reported under `replication`). Diary drawers are always corrected locally, and so is a correction (or withdrawal) of a local drawer kept local by its `diary:` source label, as its add was, or of a replacement descended from such a drawer through local corrections: nothing is sent or queued. In a wing that writes to a remote, targets kept local in this way and targets that are not cannot share one correction: it is refused with `reason: \"mixed_locality\"`, listing `kept_local` and `not_kept_local`, nothing is stored or sent, and each group is corrected in its own call. A target or correction held only by a remote needs `wing`.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -4315,12 +4315,23 @@ where
         // docs/Federation.md §1.5), so leaving it out here would make every
         // local deletion silently invisible to scoped remote readers.
         let existing = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()?;
+        // A held drawer kept local by its label or by its correction lineage (a replacement
+        // has no label of its own) is deleted locally: see `held_routing_label`.
+        let lineage_label = match &existing {
+            Some(drawer) => {
+                self.held_routing_label(&[(&drawer.wing, Some(&drawer.room))], &[drawer]).await?
+            }
+            None => None,
+        };
         let route = existing.as_ref().and_then(|drawer| {
             self.federation.as_ref().map(|router| {
+                let label = lineage_label.as_deref().or_else(|| {
+                    (!drawer.source_file.is_empty()).then_some(drawer.source_file.as_str())
+                });
                 router.resolve_drawer_route(
                     Some(drawer.wing.as_str()),
                     Some(drawer.room.as_str()),
-                    (!drawer.source_file.is_empty()).then_some(drawer.source_file.as_str()),
+                    label,
                 )
             })
         });
@@ -4480,9 +4491,11 @@ where
     /// changes which palaces hold a drawer, so it is supported only when both wings are local,
     /// both `remote` to the same remote, or both `write: both` with the same remote.
     ///
-    /// `source_file` is the drawer's stored source label when the local palace holds it. It
-    /// is applied to both places, as the add applied it, so a drawer kept local by its label
-    /// (`diary:`) is routed local on both sides and moved locally.
+    /// `source_file` is the label that routes the drawer when the local palace holds it: the
+    /// label that keeps it local by its own label or its correction lineage
+    /// (`held_routing_label`), else its stored label. It is applied to both places, as the add
+    /// applied it, so a drawer kept local (`diary:`) is routed local on both sides and moved
+    /// locally.
     fn move_plan(
         &self,
         drawer_id: &DrawerId,
@@ -4609,9 +4622,23 @@ where
                 MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination),
             );
         }
+        // A held drawer kept local in both places by its label or by its correction lineage (a
+        // former replacement has no label of its own) moves locally: see `held_routing_label`.
+        let lineage_label = match &current {
+            Some(current) => {
+                self.held_routing_label(
+                    &[(&source_wing, source_room.as_ref()), (&wing, destination_room.as_ref())],
+                    &[current],
+                )
+                .await?
+            }
+            None => None,
+        };
         let route = match self.move_plan(
             &drawer_id,
-            current.as_ref().map(|current| current.source_file.as_str()),
+            lineage_label
+                .as_deref()
+                .or_else(|| current.as_ref().map(|current| current.source_file.as_str())),
             (&source_wing, source_room.as_ref()),
             (&wing, destination_room.as_ref()),
         )? {
@@ -5702,6 +5729,164 @@ where
         self.drawer_write_route(wing, room, None)
     }
 
+    /// [`Self::correction_route`] for a correction (or withdrawal) whose drawers the local
+    /// palace holds: see [`Self::held_routing_label`]. If any held drawer is kept local, by its
+    /// own label or by its lineage, the write is local: nothing is sent and nothing is queued.
+    /// A new correction's targets already agree ([`Self::mixed_locality_refusal`]); for a
+    /// withdrawal, whose drawers can disagree once some were deleted, local wins, because
+    /// sending is the harm.
+    async fn held_correction_route(
+        &self,
+        wing: &WingId,
+        room: Option<&RoomId>,
+        held: &[&DrawerRecord],
+    ) -> ToolResult<CorrectionRoute> {
+        if self.held_routing_label(&[(wing, room)], held).await?.is_some() {
+            return Ok(CorrectionRoute::Local);
+        }
+        self.correction_route(wing, room)
+    }
+
+    /// The refusal for a correction whose targets disagree on locality, or `None` when they
+    /// agree. In a wing that writes to a remote, a target the local palace holds and keeps
+    /// local (by its `diary:` label or its correction lineage, see
+    /// [`Self::held_routing_label`]) cannot share a correction with a target that is not kept
+    /// local. Kept wholly local, the correction would be missing from the remote's copy of the
+    /// other targets, and every later correction of them would be refused there after its
+    /// content was sent. Sent, it would name a drawer that never left this palace. Nothing is
+    /// stored and nothing is sent; the caller corrects the two groups separately.
+    async fn mixed_locality_refusal(
+        &self,
+        wing: &WingId,
+        room: Option<&RoomId>,
+        targets: &[DrawerId],
+        held: &HashMap<DrawerId, &DrawerRecord>,
+    ) -> ToolResult<Option<Value>> {
+        // A target the local palace does not hold lives on the remote in a wing written there.
+        // A `write: both` wing holds every drawer locally, so there it is simply missing, and
+        // storage answers for it (`targets_missing`, or a replay).
+        let absent_is_remote = match self.correction_route(wing, room)? {
+            CorrectionRoute::Local => return Ok(None),
+            CorrectionRoute::Remote(_) => true,
+            CorrectionRoute::Both(_) => false,
+        };
+        let mut kept_local = Vec::new();
+        let mut not_kept_local = Vec::new();
+        for id in targets {
+            let kept = match held.get(id) {
+                Some(drawer) => {
+                    self.held_routing_label(&[(wing, room)], &[*drawer]).await?.is_some()
+                }
+                None if absent_is_remote => false,
+                None => continue,
+            };
+            if kept {
+                kept_local.push(id.as_str());
+            } else {
+                not_kept_local.push(id.as_str());
+            }
+        }
+        if kept_local.is_empty() || not_kept_local.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(json!({
+            "success": false,
+            "reason": "mixed_locality",
+            "message": "this wing writes to a remote palace, and these targets disagree on where they live: `kept_local` are held only by the local palace (a `diary:` source label, or a replacement descended from such a drawer), `not_kept_local` are not. One correction cannot name both; nothing was stored and nothing was sent. Correct each group in its own call.",
+            "kept_local": kept_local,
+            "not_kept_local": not_kept_local,
+        })))
+    }
+
+    /// The source label that keeps a write to `held` (drawers the local palace holds) local in
+    /// every one of `places`, or `None` when no label does. The one rule for every tool that
+    /// routes a write for a held drawer: correct, withdraw, delete and move.
+    ///
+    /// A held drawer's own stored label counts, as it did when the drawer was added. A
+    /// correction's replacement is filed without a label, so a held drawer that is the
+    /// replacement of a local correction carries its lineage instead: the walk follows it back
+    /// to the targets of the correction that introduced it, and on to theirs, and the first
+    /// label among them that keeps the write local is returned. The walk reads local correction
+    /// records only and visits each drawer once (so a cycle ends it). It passes through a
+    /// drawer that was deleted, which has no label to read but whose records remain.
+    ///
+    /// The walk fails closed. A lineage of more than [`MAX_HELD_LINEAGE_DRAWERS`] drawers is
+    /// not searched to its end, and an unfinished search is not proof that no label exists, so
+    /// the write is refused with an error before anything is stored or sent. Nothing is walked
+    /// when every place is local anyway.
+    async fn held_routing_label(
+        &self,
+        places: &[(&WingId, Option<&RoomId>)],
+        held: &[&DrawerRecord],
+    ) -> ToolResult<Option<String>> {
+        let mut all_local = true;
+        for (wing, room) in places {
+            all_local &= self.drawer_write_route(wing, *room, None)? == CorrectionRoute::Local;
+        }
+        if all_local {
+            return Ok(None);
+        }
+        let keeps_local = |drawer: &DrawerRecord| -> ToolResult<bool> {
+            if drawer.source_file.is_empty() {
+                return Ok(false);
+            }
+            for (wing, room) in places {
+                if self.drawer_write_route(wing, *room, Some(drawer.source_file.as_str()))?
+                    != CorrectionRoute::Local
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let mut start = Vec::with_capacity(held.len());
+        for drawer in held {
+            if keeps_local(drawer)? {
+                return Ok(Some(drawer.source_file.clone()));
+            }
+            start.push(drawer.id.clone());
+        }
+        let store = self.storage.operational_store();
+        let lineage = lineage_ancestors(&start, MAX_HELD_LINEAGE_DRAWERS, |id| {
+            store.correction_history(id).map(|history| {
+                history.introduced_by.map_or_else(Vec::new, |correction| {
+                    correction.targets.into_iter().map(|target| target.target_id).collect()
+                })
+            })
+        })
+        .map_tool()?;
+        let ancestors = match lineage {
+            Lineage::Complete(ancestors) => ancestors,
+            Lineage::TooLong => {
+                let ids = start.iter().map(DrawerId::as_str).collect::<Vec<_>>().join("`, `");
+                return Err(ToolError::InvalidParams(format!(
+                    "the correction lineage of `{ids}` is longer than \
+                     {MAX_HELD_LINEAGE_DRAWERS} drawers, so this palace cannot tell whether the \
+                     write must stay local; nothing was stored and nothing was sent"
+                )));
+            }
+        };
+        // Nearest ancestors first, so the usual short lineage is one lookup.
+        for chunk in ancestors.chunks(HELD_LINEAGE_LOOKUP_CHUNK) {
+            let drawers = self
+                .storage
+                .drawer_store()
+                .list_drawers(&DrawerFilter {
+                    ids: chunk.to_vec(),
+                    include_all_views: true,
+                    ..DrawerFilter::default()
+                })
+                .await
+                .map_tool()?;
+            for drawer in &drawers {
+                if keeps_local(drawer)? {
+                    return Ok(Some(drawer.source_file.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// [`Self::correction_route`] for a drawer whose source label is known: the label goes to
     /// the router too, so a `diary:` label keeps a drawer local exactly as it did when it was
     /// added (see `tool_add_drawer`).
@@ -5966,6 +6151,9 @@ where
             }
             None => None,
         };
+        // An explicit operation that already filed a correction here is a retry: it replays
+        // whatever was decided then, even if a target was deleted since.
+        let replaying = earlier_local.is_some();
         let (wing, room) = match (targets.first().and_then(|id| by_id.get(id)), earlier_local) {
             (Some(first), _) => (first.wing.clone(), first.room.clone()),
             // The first target is gone. A retry under an explicit operation_id that already
@@ -6007,6 +6195,12 @@ where
                 if let Some((wing, room)) = routing
                     && let CorrectionRoute::Remote(remote) = self.correction_route(&wing, room.as_ref())?
                 {
+                    // A later target held here and kept local must not be named to the remote.
+                    if let Some(refusal) =
+                        self.mixed_locality_refusal(&wing, room.as_ref(), &targets, &by_id).await?
+                    {
+                        return Ok(refusal);
+                    }
                     let mut request = remote_request();
                     request.wing = Some(wing.as_str().to_owned());
                     return self.correct_on_remote(&remote, request).await;
@@ -6019,7 +6213,14 @@ where
             }
         };
         let wing = requested_wing.unwrap_or(wing);
-        let replicate_to = match self.correction_route(&wing, Some(&room))? {
+        if !replaying
+            && let Some(refusal) =
+                self.mixed_locality_refusal(&wing, Some(&room), &targets, &by_id).await?
+        {
+            return Ok(refusal);
+        }
+        let held = targets.iter().filter_map(|id| by_id.get(id).copied()).collect::<Vec<_>>();
+        let replicate_to = match self.held_correction_route(&wing, Some(&room), &held).await? {
             CorrectionRoute::Local => None,
             CorrectionRoute::Remote(remote) => {
                 // A `remote`-routed wing is written on the remote, even when stale local copies
@@ -6248,7 +6449,17 @@ where
             );
         }
         let wing = withdrawn.wing.clone();
-        let replicate_to = match self.correction_route(&wing, Some(&withdrawn.room))? {
+        // The drawers the withdrawn correction names, as the local palace holds them: their
+        // source labels route the withdrawal as they routed the correction.
+        let named = agentpalace_search::correction_named_drawers(&withdrawn).cloned().collect::<Vec<_>>();
+        let held = self
+            .storage
+            .drawer_store()
+            .list_drawers(&DrawerFilter { ids: named, include_all_views: true, ..DrawerFilter::default() })
+            .await
+            .map_tool()?;
+        let held = held.iter().collect::<Vec<_>>();
+        let replicate_to = match self.held_correction_route(&wing, Some(&withdrawn.room), &held).await? {
             CorrectionRoute::Local => None,
             CorrectionRoute::Remote(remote) => {
                 return self.correct_on_remote(&remote, remote_request(&wing)).await;
@@ -8501,6 +8712,56 @@ fn observation_applies_to_runtime(
 const DEFAULT_PROVISIONAL_PACKET_LIMIT: usize = 10;
 /// Largest `provisional_limit` an identity packet accepts.
 const MAX_PROVISIONAL_PACKET_LIMIT: usize = 50;
+/// Most ancestors the lineage walk in `held_routing_label` collects before it gives up. A
+/// longer lineage is refused, not treated as unlabelled.
+#[cfg(not(test))]
+const MAX_HELD_LINEAGE_DRAWERS: usize = 4096;
+/// The same limit in this crate's unit tests, small enough for a test to reach it through the
+/// tools with a short chain of corrections.
+#[cfg(test)]
+const MAX_HELD_LINEAGE_DRAWERS: usize = 8;
+/// Drawers fetched per lookup when `held_routing_label` reads the labels of a lineage.
+const HELD_LINEAGE_LOOKUP_CHUNK: usize = 256;
+
+/// What [`lineage_ancestors`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Lineage {
+    /// Every ancestor, nearest first. The start drawers are not included.
+    Complete(Vec<DrawerId>),
+    /// More than the limit: the search was not finished, so the absence of a label among the
+    /// drawers seen proves nothing. Callers must not route on it.
+    TooLong,
+}
+
+/// The drawers `start` descends from through corrections: `targets_of` gives the targets of
+/// the correction that introduced a drawer as its replacement (none for a drawer no correction
+/// introduced). Each drawer is visited once, so a cycle ends the walk. Collecting more than
+/// `limit` ancestors returns [`Lineage::TooLong`] instead of a partial list.
+fn lineage_ancestors<E>(
+    start: &[DrawerId],
+    limit: usize,
+    mut targets_of: impl FnMut(&DrawerId) -> std::result::Result<Vec<DrawerId>, E>,
+) -> std::result::Result<Lineage, E> {
+    let mut visited = start.iter().cloned().collect::<BTreeSet<_>>();
+    let mut ancestors = Vec::new();
+    let mut frontier = start.to_vec();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for id in &frontier {
+            for target in targets_of(id)? {
+                if visited.insert(target.clone()) {
+                    if ancestors.len() == limit {
+                        return Ok(Lineage::TooLong);
+                    }
+                    ancestors.push(target.clone());
+                    next.push(target);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(Lineage::Complete(ancestors))
+}
 
 /// A self-observation as tool responses and packets list it: the stored record plus its
 /// `effective_status` at `now` (`expired` for a provisional observation past its expiry), and
