@@ -440,7 +440,9 @@ candidates and promoted observations are unchanged: the migration changes no row
 | `agentpalace_graph_stats` `top_tunnels` | the 10 tunnels with the most drawers, mined rooms included | the 10 highest-ranked curated tunnels; mined tunnels are listed after them only with `include_mined: true` |
 
 **Migrating:** a caller that wants mined tunnels in `top_tunnels` passes `include_mined: true`.
-`total_rooms`, `tunnel_rooms` and `total_edges` still count every room.
+`total_rooms`, `tunnel_rooms` and `total_edges` still count every room. `agentpalace_traverse`
+and `agentpalace_find_tunnels` also take `include_mined`, which defaults to `true` there; pass
+`false` to leave mined rooms out.
 
 ### 0.3 — change feed ordered by commit sequence (issue #191)
 
