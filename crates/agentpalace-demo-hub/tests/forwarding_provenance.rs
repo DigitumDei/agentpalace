@@ -76,11 +76,74 @@ async fn forwarding_writes_and_reads_back_authenticated_owner_provenance() {
 
     let forwarder =
         Forwarder::new(&format!("http://{engine_addr}")).expect("configured private engine origin");
+    let engine_token = provisioned.token.clone();
     let trusted_owner = AuthorizedOwner {
         owner_id: expected_owner_id.clone(),
         upstream_token: provisioned.token,
         role: DemoRole::Write,
     };
+
+    // `GET /v1/info` through the forwarder advertises what the engine advertises, minus the
+    // capabilities whose routes the gateway does not forward. Comparing with the engine's own
+    // answer also fails when the engine gains a capability the gateway has not listed.
+    let engine_info: Value = reqwest::Client::new()
+        .get(format!("http://{engine_addr}/v1/info"))
+        .bearer_auth(&engine_token)
+        .send()
+        .await
+        .expect("engine info")
+        .json()
+        .await
+        .expect("engine info JSON");
+    let info = forwarder
+        .forward(
+            &trusted_owner,
+            ForwardRequest {
+                method: Method::GET,
+                path_and_query: "/v1/info".into(),
+                headers: HeaderMap::new(),
+                body: Vec::new(),
+            },
+        )
+        .await
+        .expect("forward info");
+    assert_eq!(info.status, StatusCode::OK, "{}", String::from_utf8_lossy(&info.body));
+    assert!(!info.headers.contains_key(header::CONTENT_LENGTH), "the body was rewritten");
+    let forwarded_info: Value = serde_json::from_slice(&info.body).expect("forwarded info JSON");
+    let unforwarded = ["drawer_corrections_v1", "drawer_moves_v1"];
+    let engine_capabilities = engine_info["capabilities"].as_array().expect("engine capabilities");
+    for capability in unforwarded {
+        assert!(engine_capabilities.contains(&json!(capability)), "{engine_info}");
+    }
+    let expected: Vec<Value> = engine_capabilities
+        .iter()
+        .filter(|capability| !unforwarded.iter().any(|name| *capability == name))
+        .cloned()
+        .collect();
+    assert_eq!(forwarded_info["capabilities"], Value::Array(expected), "{forwarded_info}");
+    let mut rest = forwarded_info.clone();
+    let mut engine_rest = engine_info.clone();
+    for value in [&mut rest, &mut engine_rest] {
+        value.as_object_mut().expect("info object").remove("capabilities");
+    }
+    assert_eq!(rest, engine_rest, "every other member is passed on unchanged");
+    for path in ["/v1/drawers/corrections", "/v1/drawers/moves"] {
+        let refused = forwarder
+            .forward(
+                &trusted_owner,
+                ForwardRequest {
+                    method: Method::POST,
+                    path_and_query: path.into(),
+                    headers: HeaderMap::new(),
+                    body: b"{}".to_vec(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(agentpalace_demo_hub::forwarding::ForwardError::UnsupportedRoute)),
+            "{path}"
+        );
+    }
     let create_body = json!({
         "wing": "wing_hub_provenance",
         "room": "room_test",

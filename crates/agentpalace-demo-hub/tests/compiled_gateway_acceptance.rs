@@ -437,6 +437,33 @@ async fn public_gateway_enforces_current_roles_and_persists_owner_provenance() {
         owner_a.admission.owner.id.as_str()
     );
 
+    // The gateway advertises no capability whose route it rejects.
+    let info = client
+        .get(format!("{gateway_base}/v1/info"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .expect("gateway info");
+    assert_eq!(info.status(), StatusCode::OK);
+    let info: Value = info.json().await.expect("gateway info JSON");
+    let capabilities = info["capabilities"].as_array().expect("capabilities");
+    assert!(capabilities.contains(&json!("provenance_v1")), "{info}");
+    for (capability, path) in [
+        ("drawer_corrections_v1", "/v1/drawers/corrections"),
+        ("drawer_moves_v1", "/v1/drawers/moves"),
+    ] {
+        assert!(!capabilities.contains(&json!(capability)), "{info}");
+        // Not forwarded. The path matches `/v1/drawers/{id}`, which takes no `POST`.
+        let rejected = client
+            .post(format!("{gateway_base}{path}"))
+            .bearer_auth(&token_a)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("unforwarded route");
+        assert_eq!(rejected.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+    }
+
     let reader_write = client
         .post(format!("{gateway_base}/v1/drawers"))
         .bearer_auth(&token_reader)

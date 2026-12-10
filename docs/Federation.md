@@ -237,6 +237,11 @@ required role or hard-delete permission is HTTP 403 with
 `{"error":"insufficient_scope"}`. These bodies apply consistently to forwarded
 read-only/write failures and hard-delete refusal.
 
+The demo gateway forwards a closed list of routes, and its `GET /v1/info` advertises only the
+capabilities whose routes are on that list. A demo hub therefore does not advertise
+`drawer_corrections_v1` or `drawer_moves_v1`; see
+[Demo-Hub-REST-Inventory.md](Demo-Hub-REST-Inventory.md).
+
 | Method & path | Purpose |
 |---|---|
 | `GET /v1/health` | Liveness probe (no auth) |
