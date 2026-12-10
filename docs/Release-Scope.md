@@ -369,6 +369,85 @@ See [Federation](Federation.md) for the full guide.
 Changes that alter an already-shipped surface, newest first. A consumer written against the
 previous shape must be updated; nothing here is additive.
 
+### 0.3 — downgrading a palace that 0.3 has written to
+
+This is about opening one palace directory with an older binary. A 0.2 palace and a 0.3 palace
+talking over federation is a different case and works in both directions: see
+[Federation → Mixed versions](Federation.md#mixed-versions-02-and-03).
+
+Downgrading is not supported, and nothing prevents it. The migration runner of an older binary
+applies the migrations it knows and does not check for ones it does not know, so the older
+binary opens the palace. This is what it then does, besides the change-feed behaviour described
+under [change feed ordered by commit sequence](#03--change-feed-ordered-by-commit-sequence-issue-191):
+
+- **Drawers written by 0.3 cannot be read.** Every drawer 0.3 files locally (add, diary write,
+  mining) stores provenance with the owner status `local`, and hub rows carry `credential`. An
+  older binary rejects both. A read that returns such a drawer fails as a whole with
+  `invalid drawer provenance`.
+- **A provisional self-observation breaks reads of its lineage (issue #155).** Migration
+  `0016_provisional_self_observations` adds the status `provisional`. An older binary decodes
+  every observation of a lineage before it filters by status, so while one row has that status,
+  listing the lineage's observations and compiling an identity packet from them fail with
+  `unknown self-observation status`. Expiry rewrites nothing, so an expired provisional row
+  still has the status; only promoting or retiring it changes it.
+- **Corrections are ignored (issue #156).** An older binary does not read the
+  `drawer_corrections` tables. A superseded or corrected drawer and its replacement both come
+  back as ordinary results, and a retracted drawer comes back with its body. The correction
+  rows themselves are left as they are.
+- **Queued corrections and moves are failed (issues #156, #88).** An older replication worker
+  cannot decode a queued correction or move. Once it reaches the remote it marks the operation
+  failed (`invalid durable replication payload`) and does not deliver it.
+
+The same holds for a process of an older binary that still has the palace open when a 0.3
+process starts writing to it. When upgrading, restart every process that has the palace open.
+Back up before upgrading, and do not downgrade a palace that 0.3 has written to.
+
+### 0.3 — `agentpalace_wake_up` returns a bounded response (issue #146)
+
+Arguments and response members keep their meaning. What changed is how much comes back when
+the caller asks for nothing more:
+
+| | Before | After |
+|---|---|---|
+| Whole response | each section sized on its own, no overall limit | targets `budget_bytes` (default 16384, clamped to 4096–262144), reported in a top-level `budget` object |
+| Diary | every entry in the window | the newest `max(diary_max, diary_limit)` entries (`diary_max` default 20, at most 100) |
+| `status.wings` in wake-up | every wing | the 30 wings with the most drawers; `total_drawers` stays exact |
+| `latest_changes` | could repeat an event shown under `current_project` | does not repeat it |
+| `status.replication.recent_terminal_failures` in wake-up | one entry per failed operation | one entry per group of remote and `last_error`, at most 5 groups, each with `count` and `newest_failed_at`; `agentpalace_status` still lists operations |
+| Over the budget | nothing dropped | whole entries are dropped, oldest first within each section, from `remote_changes`, `latest_changes`, the replication failure groups, `status.wings`, `current_project.changes` and last the diary, never below each section's floor |
+
+Identity, the identity packet, the protocol and AAAK text and `palace_id` are never trimmed.
+Each section that dropped entries says how many and gives a `retrieve` call that returns them.
+
+**Migrating:** a caller that relied on receiving every diary entry of the window passes a
+larger `budget_bytes` and `diary_max`, or follows the `retrieve` call of the `diary.omitted`
+object. Policy: [Operator guide](Operator-Standard.md#wake-up-response-budget).
+
+### 0.3 — a new self-observation is active by default (issue #155)
+
+| | Before | After |
+|---|---|---|
+| `agentpalace_self_observation_propose` without `provisional` | files a `candidate`, which shapes no identity packet until it is promoted | files a `provisional` observation: it is in the next compiled packet, labelled tentative, and lapses after 14 days unless it is promoted or retired |
+| Identity packet | promoted observations; candidates only with `include_candidates: true` | the same, plus a `provisional_observations` section that is in the default packet |
+
+**Migrating:** pass `provisional: false` to file a plain candidate as before. Existing
+candidates and promoted observations are unchanged: the migration changes no row's status. See
+[Self-Continuity → Compatibility](Self-Continuity.md#compatibility).
+
+### 0.3 — palace graph order and `top_tunnels` (issue #132)
+
+| | Before | After |
+|---|---|---|
+| `agentpalace_traverse`, order within a hop | drawer count, then name | curated rooms before mined ones, then wings shared with the room they were reached from, wings spanned, drawer count and name |
+| `agentpalace_traverse`, size | a fixed cap of 50 steps | `limit` (default 50, clamped to 1–200); when steps are cut, the start step carries `omitted` |
+| `agentpalace_find_tunnels`, order | drawer count, then name | curated tunnels before mined ones, then wings, drawer count and name |
+| `agentpalace_graph_stats` `top_tunnels` | the 10 tunnels with the most drawers, mined rooms included | the 10 highest-ranked curated tunnels; mined tunnels are listed after them only with `include_mined: true` |
+
+**Migrating:** a caller that wants mined tunnels in `top_tunnels` passes `include_mined: true`.
+`total_rooms`, `tunnel_rooms` and `total_edges` still count every room. `agentpalace_traverse`
+and `agentpalace_find_tunnels` also take `include_mined`, which defaults to `true` there; pass
+`false` to leave mined rooms out.
+
 ### 0.3 — change feed ordered by commit sequence (issue #191)
 
 The response shape is additive (`resume_cursor` is a new field; `next_cursor` keeps its meaning,
@@ -392,8 +471,9 @@ applies migrations it knows and does not check for unknown ones, so an older bin
 an upgraded palace: its change-log writes leave out `seq` and SQLite assigns it, and its
 `(occurred_at, rowid)` feed reads `seq` as `rowid`. While an older server is running, its feed has
 the old ordering race and issues legacy cursors, and it rejects `cs1:` cursors as invalid (400),
-so followers must restart from a full read or a `since` timestamp. This adds no new downgrade
-hazard beyond the provenance note below.
+so followers must restart from a full read or a `since` timestamp. The other things an older
+binary does with an upgraded palace are listed under
+[downgrading a palace that 0.3 has written to](#03--downgrading-a-palace-that-03-has-written-to).
 
 Migration `0015_change_log_fixed_width_occurred_at` (issue #215) rewrites `change_log.occurred_at`
 into a fixed-width UTC form so that `since` filters and timestamp order are chronological; see
@@ -418,7 +498,8 @@ now live under `provenance.upstream` when a remote predates 0.3.
 **Downgrade:** 0.3 writes stored provenance that older binaries reject: the owner status
 `local`, the `credential` field and the `creator_credential` response field. Opening a palace
 written by 0.3 with an older binary can fail on those rows. Back up before upgrading, and do not
-downgrade a palace that 0.3 has written to.
+downgrade a palace that 0.3 has written to. See
+[downgrading a palace that 0.3 has written to](#03--downgrading-a-palace-that-03-has-written-to).
 
 ### v0.1.26 — coordination task-write responses (issue #102 Stage 4)
 

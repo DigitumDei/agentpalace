@@ -1988,6 +1988,51 @@ palaces.
 - Choosing a destination explicitly at `task_create` time, rather than discovering it here, is
   a related but separate capability and is not part of this change.
 
+## Mixed versions: 0.2 and 0.3
+
+A 0.2 client can use a 0.3 server, and a 0.3 client can use a 0.2 server. The federation API
+version is `1` in both. 0.3 changed no existing route, and every member it added to an
+existing request or response is optional. What 0.3 added is gated on five capabilities that a
+0.2 server does not advertise: `provenance_v1`, `replica_origin_v1`, `changes_commit_order`,
+`drawer_corrections_v1` and `drawer_moves_v1`.
+
+"0.2" here means 0.2.23, the release this was checked against.
+
+This section is about two palaces of different versions talking over HTTP. Opening one palace
+directory with an older build is a different case and is not supported: see
+[Release Scope](Release-Scope.md#03--downgrading-a-palace-that-03-has-written-to).
+
+### A 0.2 client with a 0.3 server
+
+Every call a 0.2 client makes works as before. What the client can notice:
+
+- **Search.** A result's `provenance` is in [provenance format 1](Provenance.md#the-object-format-1);
+  the client passes it through unchanged. The server applies its own corrections to search,
+  so the client gets the corrected results, without the `replaces` and `retracted` members,
+  which it does not know.
+- **Replicas.** A `write: both` add from a 0.2 client names no origin, so the server records
+  itself as the palace where the content was first filed.
+- **Change feed.** Cursors look like `cs1:<seq>`; the client passes them back unchanged. A
+  cursor saved before the server was upgraded is read as a `since` time, which can deliver
+  some events again and never skips one. The feed can carry three event types the client has
+  not seen before: `drawer_corrected`, `drawer_correction_withdrawn` and `drawer_moved`. See
+  [the change feed](#the-change-feed-get-v1changes).
+- **Corrections and moves.** A 0.2 client has no tool for either.
+
+### A 0.3 client with a 0.2 server
+
+Everything 0.2 has works. Each 0.3 feature the server lacks is refused with an error that
+names it, or is left out; none is silently dropped.
+
+| 0.3 feature | Against a 0.2 server |
+|---|---|
+| `agentpalace_correct_drawer`, `agentpalace_move_drawer` | Refused before anything is sent, with an error that names the missing capability. In a `write: both` wing a remote known to lack the capability is refused before anything is stored locally. See [corrections](#drawer-corrections-drawer_corrections_v1) and [moves](#drawer-moves-drawer_moves_v1). |
+| An add with `source_author` or `source_refs` | Refused, because the server would drop the attribution. A remote-only add fails with `InvalidParams`. A `write: both` add fails up front when the remote is known to lack `provenance_v1`; otherwise the replication worker records `CapabilityMissing` as a terminal failure at delivery. |
+| An add without those members, KG writes, deletes, mining | Work. A replica is sent without `origin_palace_id` and `origin_filed_at`, so the server is its origin. See [replica origin](#replica-origin-replica_origin_v1). |
+| Search | Works. The server's results pass through uncorrected, and their provenance is what [following provenance across hops](Provenance.md#following-provenance-across-hops) describes for an older remote. |
+| `agentpalace_get_drawer` | Works: the fallback to a remote uses `GET /v1/drawers/{id}`, which 0.2 serves. |
+| Change feed | Works with the server's older cursors. That remote's `resume_cursor` is `null`, and its feed is not in commit order. |
+
 ## Troubleshooting
 
 ### `remote '<name>' is unreachable ... writes do not fall back to local`
