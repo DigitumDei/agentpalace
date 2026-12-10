@@ -371,6 +371,10 @@ previous shape must be updated; nothing here is additive.
 
 ### 0.3 — downgrading a palace that 0.3 has written to
 
+This is about opening one palace directory with an older binary. A 0.2 palace and a 0.3 palace
+talking over federation is a different case and works in both directions: see
+[Federation → Mixed versions](Federation.md#mixed-versions-02-and-03).
+
 Downgrading is not supported, and nothing prevents it. The migration runner of an older binary
 applies the migrations it knows and does not check for ones it does not know, so the older
 binary opens the palace. This is what it then does, besides the change-feed behaviour described
