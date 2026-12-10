@@ -18875,7 +18875,8 @@ mod tests {
             coordination_default_wing: None,
         };
 
-        let harness = test_harness_with_federation(federation).await;
+        // The test claims the queued op itself, so no background worker may lease it first.
+        let harness = test_harness_with_manual_replication(federation).await;
 
         // Add a fact directly to the local KG. Using the tool would queue a
         // replication op for the add too; the point here is to inspect only the
