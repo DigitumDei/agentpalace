@@ -794,6 +794,7 @@ impl FederationRouter {
             operation_id: effective_operation_id.clone(),
             allow_near_duplicate,
             origin_palace_id: None,
+            origin_filed_at: None,
         };
         match api.add_drawer(req).await {
             Ok(resp) => {
@@ -953,6 +954,7 @@ impl FederationRouter {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         };
         match api.add_drawer(req).await {
             Ok(resp) if resp.success => {
@@ -6494,6 +6496,7 @@ mod tests {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         };
         assert!(serde_json::to_value(&add).unwrap().get("allow_near_duplicate").is_none());
         let response = agentpalace_federation::AddDrawerResponse {

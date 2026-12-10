@@ -40,7 +40,7 @@ were checked again. Phase A records no evidence status at all.
 "provenance": {
   "format": 1,
   "held_by": { "origin": "local", "palace_id": "6f1c…" },
-  "content_origin": { "kind": "local", "palace_id": "6f1c…", "record_id": null, "via": null },
+  "content_origin": { "kind": "local", "palace_id": "6f1c…", "record_id": null, "via": null, "filed_at": null },
   "filed": {
     "at": "2026-11-27T09:15:00Z",
     "mode": "mcp",
@@ -69,6 +69,7 @@ below).
 | `content_origin.palace_id` | Palace ID of the palace where the content was first filed, or `null`. It travels end to end across hops. |
 | `content_origin.record_id` | The record's ID on that palace, or `null`. `null` for local content. A [replica](#replicas) shares its drawer ID with the record on the filing palace, so there it equals this copy's ID. |
 | `content_origin.via` | For content that crossed a hop: the `remote:<name>` it reached you through. `null` for local content, and for a [replica](#replicas) held by the palace that answered. |
+| `content_origin.filed_at` | On a [replica](#replicas): when the content was first filed on `content_origin.palace_id` (RFC 3339, UTC), as the sender of the replica stated it. `null` everywhere else, including on a replica whose sender stated no time. For content that is not a replica, `filed.at` is the first filing. |
 | `filed.at` | When the row was filed (RFC 3339, UTC). For mined rows (`mode` `projects`, `projects-branch`, `convos`) this is the **mining** time, not when the content was authored. On a [replica](#replicas), `filed` describes the delivery to the holding palace. |
 | `filed.mode` | How the row was written: `mcp`, `diary`, `projects`, `convos`, `federation_write`, and so on. |
 | `filed.owner.status` | `authenticated`: an account identity from the hub's authentication, with `id` and `email_at_write`. `local`: filed through this palace's own local interface (stdio MCP or the CLI) with **no** account identity. That is not a verified user. `unknown`: no owner recorded. Never inferred from an agent name. |
@@ -116,8 +117,8 @@ view and keeps the remote's own statement intact:
 - `held_by` becomes `{ origin: "remote:<name>", palace_id: <the remote's palace ID> }`.
 - `content_origin` is translated from the remote's:
   - the remote says `local`: you see `federated`, with the remote's palace ID and its drawer ID;
-  - the remote says `federated`: you see `federated` with the **first-filing** palace's ID and
-    record ID unchanged, and `via` naming your remote;
+  - the remote says `federated`: you see `federated` with the **first-filing** palace's ID,
+    record ID and `filed_at` unchanged, and `via` naming your remote;
   - the remote says `unknown`: you see `unknown` with `via` set.
 - `filed`, `source` and the events are copied from the remote's object. They are the remote's
   statements, not something your palace checked. A remote's `owner.status: "authenticated"` or
@@ -133,16 +134,16 @@ repeating it would add nothing. That is the case only when all of these hold:
 
 - the remote sent a format-1 object, and re-serializing what this build parsed gives back the
   same JSON value (a member the remote added that this build does not know keeps `upstream`;
-  `history`, `deleted_by`, `invalidated_by`, `upstream` and `truncated` left out compare equal
-  to their empty or `null` defaults);
+  `history`, `deleted_by`, `invalidated_by`, `upstream`, `truncated` and
+  `content_origin.filed_at` left out compare equal to their empty or `null` defaults);
 - the remote's object has no `upstream` of its own and is not `truncated`;
 - the remote's `held_by.origin` is `local`, and its `held_by.palace_id` is `null` or the palace
   ID in your `held_by`;
 - the remote's `content_origin` is one of:
-  - `local` with `record_id` and `via` `null` and `palace_id` `null` or the holding palace's
-    ID (and the remote returned a drawer ID, which becomes your `record_id`);
+  - `local` with `record_id`, `via` and `filed_at` `null` and `palace_id` `null` or the
+    holding palace's ID (and the remote returned a drawer ID, which becomes your `record_id`);
   - `federated` with a `palace_id`, a `record_id` and `via: null`: a [replica](#replicas) the
-    remote holds. Both IDs are copied to your object unchanged;
+    remote holds. Both IDs and `filed_at` are copied to your object unchanged;
   - `unknown` with every other member `null`.
 
 A remote `content_origin` of kind `federated` with a `via` keeps `upstream`: the content crossed
@@ -184,17 +185,21 @@ shape. Its results report `content_origin.kind: "federated"` with `palace_id` an
 A drawer filed into a `write: both` wing is filed locally, then replicated to the remote. The
 same happens to the replacement of a `write: both` correction. From issue #212, when the remote
 advertises `replica_origin_v1`, replication tells it which palace first filed the content
-(`origin_palace_id`, see [Federation.md](Federation.md#replica-origin-replica_origin_v1)). The
-remote then records the replica as content first filed elsewhere. Read from the remote, the
-replica reports:
+(`origin_palace_id`) and when that palace filed it (`origin_filed_at`); see
+[Federation.md](Federation.md#replica-origin-replica_origin_v1). The remote then records the
+replica as content first filed elsewhere. Read from the remote, the replica reports:
 
 - `held_by`: the remote;
 - `content_origin`: `kind: "federated"`, `palace_id` = the palace that filed it, `record_id`
-  = the drawer ID (replication keeps the ID), `via: null`;
+  = the drawer ID (replication keeps the ID), `via: null`, and `filed_at` = when that palace
+  filed it;
 - `filed`: the **delivery** to the remote: the owner and credential of the token that
   replicated it, the agent it claimed, mode `federation_write`, and the time the remote
-  received it. The original filing time is not carried. The filing palace's owner is not
-  recorded on the replica.
+  received it. The filing palace's owner is not recorded on the replica.
+
+A replica can be delivered long after it was filed, for example when the remote was
+unreachable. `content_origin.filed_at` is the time to read for "when was this written";
+`filed.at` on a replica only says when the remote got it.
 
 Any other palace reading the replica through that remote sees the filing palace's ID in
 `content_origin.palace_id`, with `via` naming its own remote. The palace that filed the drawer
@@ -207,13 +212,19 @@ Limits:
   write the wing can name any palace, as it can name any `added_by` or `drawer_id`. The remote
   checks only that the value looks like a palace ID. It ignores its own ID, and refuses `local`
   and any value starting with `remote:`.
-- A remote without `replica_origin_v1` still receives the replica, without the filing palace.
-  It records itself as the origin, as before.
-- Replicas already on a remote before this change keep the remote's ID as their origin.
-  Nothing rewrites them.
+- The first filing time is asserted the same way. The remote checks only that it is an
+  RFC 3339 time. It does not compare it with its own clock.
+- `content_origin.filed_at` is `null` on a replica when the sender stated no time: the drawer
+  was deleted on the filing palace before its replica was delivered, or the replica was
+  delivered by a build from before the member existed.
+- A remote without `replica_origin_v1` still receives the replica, without the filing palace
+  and its filing time. It records itself as the origin, as before.
+- Replicas already on a remote before this change keep what they had: the remote's ID as
+  their origin, or a filing palace with no filing time. Nothing rewrites them.
 
 In storage, a replica keeps the remote's own ID as its stored origin, and the filing palace in
-the stored provenance's `federated_original` member. When a stored federated origin is read,
+the stored provenance's `federated_original` member, with the first filing time in that
+member's `filed_at` when the sender stated one. When a stored federated origin is read,
 the rule is: a value starting with `remote:` is a reader-relative label, reported as `via`; any
 other value is the palace ID of the first-filing palace, reported as `content_origin.palace_id`
 with `via: null`. A build older than 0.3 already cannot read hub rows written by 0.3: their

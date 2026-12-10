@@ -356,6 +356,7 @@ delegation/telemetry surfaces remain excluded.
   - `drawer_id`: Option<string> (optional client-pinned drawer ID for replication)
   - `operation_id`: Option<string> (idempotency key)
   - `origin_palace_id`: Option<string> (added after this audit, issue #212: replication only, the palace that first filed the content; caller-asserted, not part of the receipt hash; see [Federation.md](Federation.md#replica-origin-replica_origin_v1))
+  - `origin_filed_at`: Option<string> (added after this audit, issue #212: replication only, when that palace first filed the content, RFC 3339; only with `origin_palace_id`; caller-asserted, not part of the receipt hash)
 - **Retrieval Surface:** `200 OK`, JSON `AddDrawerResponse` (`success`, `drawer_id`, `wing`, `room`).
   - Errors: `409 Conflict` on near-duplicate content; `409 Conflict` on reused `operation_id` with differing payload; `403 Forbidden`; `422 Unprocessable Entity`.
 - **Durable Store:** LanceDB (vector embeddings + drawer content record), SQLite (`receipts` table, `changes` table, operational metadata).

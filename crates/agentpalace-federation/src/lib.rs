@@ -128,8 +128,9 @@ pub const PROVENANCE_V1_CAPABILITY: &str = "provenance_v1";
 
 /// `/v1/info` capability (issue #212): the server honours
 /// `AddDrawerRequest.origin_palace_id` and `DrawerCorrectionRequest.origin_palace_id`,
-/// recording a replicated drawer as first filed on the named palace. Replication sends the
-/// member only to servers that advertise it; an older server gets the request without it.
+/// recording a replicated drawer as first filed on the named palace, and `origin_filed_at`
+/// beside it, recording when. Replication sends the members only to servers that advertise
+/// it; an older server gets the request without them.
 pub const REPLICA_ORIGIN_V1_CAPABILITY: &str = "replica_origin_v1";
 
 /// `/v1/info` capability: the server classifies duplicate matches
@@ -326,6 +327,11 @@ pub struct DrawerCorrectionRequest {
     /// [`REPLICA_ORIGIN_V1_CAPABILITY`]; omitted from the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_palace_id: Option<String>,
+    /// Replication only, with `origin_palace_id`: when the replacement was first filed on
+    /// that palace (RFC 3339). Asserted by the caller, not authenticated. Sent only with
+    /// `origin_palace_id`; omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_filed_at: Option<String>,
 }
 
 // ─── Drawer moves ─────────────────────────────────────────────────────────────
@@ -421,6 +427,13 @@ pub struct AddDrawerRequest {
     /// wire when `None` so old servers see no new field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_palace_id: Option<String>,
+    /// Replication only, with `origin_palace_id`: when the content was first filed on that
+    /// palace (RFC 3339). Asserted by the caller, not authenticated. The receiving palace
+    /// stores it beside the first-filing palace; its own `filed_at` stays the delivery time.
+    ///
+    /// Sent only with `origin_palace_id`; omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_filed_at: Option<String>,
 }
 
 /// Response body for `POST /drawers`.
@@ -1514,6 +1527,7 @@ mod tests {
             operation_id: Some("op-add-42".to_owned()),
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         };
         let json = serde_json::to_string(&original).unwrap();
         assert!(json.contains("drw_stable_local_id"), "drawer_id must serialize: {json}");
@@ -1538,11 +1552,13 @@ mod tests {
             operation_id: None,
             allow_near_duplicate: false,
             origin_palace_id: None,
+            origin_filed_at: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("drawer_id"), "None drawer_id must be omitted: {json}");
         assert!(!json.contains("operation_id"), "None operation_id must be omitted: {json}");
         assert!(!json.contains("origin_palace_id"), "None origin_palace_id must be omitted: {json}");
+        assert!(!json.contains("origin_filed_at"), "None origin_filed_at must be omitted: {json}");
     }
 
     #[test]
@@ -1552,9 +1568,12 @@ mod tests {
         let mut add: AddDrawerRequest =
             serde_json::from_str(r#"{"wing":"w","room":"r","content":"c"}"#).unwrap();
         assert_eq!(add.origin_palace_id, None);
+        assert_eq!(add.origin_filed_at, None);
         add.origin_palace_id = Some("palace-a".to_owned());
+        add.origin_filed_at = Some("2026-11-20T06:00:00Z".to_owned());
         let value = serde_json::to_value(&add).unwrap();
         assert_eq!(value["origin_palace_id"], "palace-a");
+        assert_eq!(value["origin_filed_at"], "2026-11-20T06:00:00Z");
         assert_eq!(serde_json::from_value::<AddDrawerRequest>(value).unwrap(), add);
 
         let correction = DrawerCorrectionRequest {
