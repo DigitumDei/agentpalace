@@ -470,6 +470,124 @@ CREATE INDEX IF NOT EXISTS idx_replication_outbox_claim
             .map_err(Into::into)
     }
 
+    /// Whether the outbox still holds an undelivered operation (staged, pending, leased or
+    /// retryable) bound for `destination_remote` that would create drawer `drawer_id` there:
+    /// a `drawer_added` operation for that drawer, or a `drawer_correction` operation whose
+    /// pinned replacement (`request.replacement_drawer_id` in its payload) is that drawer.
+    ///
+    /// This is the "target missing" retry rule of replicated corrections (issue #156): a
+    /// correction that reached the remote before the mutation creating one of its targets is
+    /// retried while such a mutation is still on its way, and fails permanently otherwise.
+    pub fn holds_undelivered_creator(
+        &self,
+        destination_remote: &str,
+        drawer_id: &str,
+    ) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox \
+             WHERE destination_remote=?1 \
+               AND state IN ('staged','pending','leased','retryable') \
+               AND ((mutation_kind='drawer_added' AND entity_id=?2) \
+                 OR (mutation_kind='drawer_correction' \
+                     AND json_extract(payload_json,'$.request.replacement_drawer_id')=?2)))",
+            params![destination_remote, drawer_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether the outbox still holds an undelivered `drawer_correction` operation bound for
+    /// `destination_remote` that bears on drawer `drawer_id` there: a correction naming it as a
+    /// target (`request.targets`) or as its pinned replacement, or a withdrawal
+    /// (`request.action = "withdraw"`) of correction `correction_id`. With `correction_id`
+    /// `None` (the remote did not name the correction), any undelivered withdrawal counts.
+    /// Only operations queued before `before_sequence` (the asking operation's own sequence)
+    /// count.
+    ///
+    /// This is the "in correction" retry rule of replicated moves (issue #88): a move that
+    /// reached the remote while a withdrawal (or correction) touching its drawer, queued
+    /// before it, was still on its way is retried, and fails permanently otherwise. Counting
+    /// only earlier operations keeps every wait between moves and corrections pointing at a
+    /// smaller sequence, so two operations can never wait for each other.
+    pub fn holds_undelivered_correction_of(
+        &self,
+        destination_remote: &str,
+        drawer_id: &str,
+        correction_id: Option<&str>,
+        before_sequence: i64,
+    ) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox o \
+             WHERE o.destination_remote=?1 \
+               AND o.state IN ('staged','pending','leased','retryable') \
+               AND o.mutation_kind='drawer_correction' AND o.sequence < ?4 \
+               AND (json_extract(o.payload_json,'$.request.replacement_drawer_id')=?2 \
+                 OR EXISTS(SELECT 1 FROM json_each(o.payload_json,'$.request.targets') t \
+                           WHERE t.value=?2) \
+                 OR (json_extract(o.payload_json,'$.request.action')='withdraw' \
+                     AND (?3 IS NULL \
+                          OR json_extract(o.payload_json,'$.request.correction_id')=?3))))",
+            params![destination_remote, drawer_id, correction_id, before_sequence],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether the outbox still holds an undelivered correction (a `drawer_correction`
+    /// operation, not a withdrawal) bound for `destination_remote`, queued before
+    /// `before_sequence`, that names drawer `drawer_id` as a target (`request.targets`) or as
+    /// its pinned replacement.
+    ///
+    /// A replicated correction (issue #88 follow-up) is held back before sending while such
+    /// an earlier correction is undelivered: locally it was filed first, and a later
+    /// correction naming the same drawer usually expects it as the drawer's head.
+    pub fn holds_earlier_undelivered_correction_naming(
+        &self,
+        destination_remote: &str,
+        drawer_id: &str,
+        before_sequence: i64,
+    ) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox o \
+             WHERE o.destination_remote=?1 \
+               AND o.state IN ('staged','pending','leased','retryable') \
+               AND o.mutation_kind='drawer_correction' AND o.sequence < ?3 \
+               AND (json_extract(o.payload_json,'$.request.replacement_drawer_id')=?2 \
+                 OR EXISTS(SELECT 1 FROM json_each(o.payload_json,'$.request.targets') t \
+                           WHERE t.value=?2)))",
+            params![destination_remote, drawer_id, before_sequence],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether the outbox still holds an undelivered `drawer_move` operation bound for
+    /// `destination_remote` that moves drawer `drawer_id` (its `entity_id`) and was queued
+    /// before `before_sequence` (the asking correction's own sequence).
+    ///
+    /// Replicated corrections (issue #88) use it twice: before sending, a correction waits for
+    /// an earlier queued move of one of its targets, so the remote sees the move first, as the
+    /// local palace did; and a correction refused with `target_in_another_wing` is retried
+    /// while such a move is still on its way. A move queued after the correction is never
+    /// waited for: it was made after the correction locally, and it may itself be waiting for
+    /// the correction's withdrawal.
+    pub fn holds_undelivered_move_of(
+        &self,
+        destination_remote: &str,
+        drawer_id: &str,
+        before_sequence: i64,
+    ) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_outbox \
+             WHERE destination_remote=?1 \
+               AND state IN ('staged','pending','leased','retryable') \
+               AND mutation_kind='drawer_move' AND entity_id=?2 AND sequence < ?3)",
+            params![destination_remote, drawer_id, before_sequence],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Confirm that the local mutation behind a staged operation committed, moving it to
     /// [`OutboxState::Pending`] where it becomes deliverable.
     ///

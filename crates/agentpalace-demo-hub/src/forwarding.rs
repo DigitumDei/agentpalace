@@ -111,6 +111,9 @@ pub enum ForwardError {
     #[error("upstream request failed")]
     /// Configured engine request failed.
     Upstream(#[from] reqwest::Error),
+    #[error("engine info response is not a JSON object with a capability list")]
+    /// A successful `GET /v1/info` could not be read, so its capabilities could not be checked.
+    InvalidInfo,
 }
 
 /// A fixed-origin client. Redirects are disabled so the private credential can
@@ -159,6 +162,10 @@ impl Forwarder {
         }
         reject_identity_headers(&request.headers)?;
         reject_payload_owner_claims(&request.body)?;
+        // `GET /v1/info` is rewritten below; `HEAD` describes the same body.
+        let is_info = request.path_and_query.split('?').next() == Some("/v1/info");
+        let rewrites_body = is_info && request.method == Method::GET;
+        let describes_rewritten_body = is_info && request.method == Method::HEAD;
 
         let url = self
             .origin
@@ -195,7 +202,14 @@ impl Forwarder {
                 headers.append(name.clone(), value.clone());
             }
         }
-        let body = response.bytes().await?.to_vec();
+        let mut body = response.bytes().await?.to_vec();
+        if status.is_success() && (rewrites_body || describes_rewritten_body) {
+            if rewrites_body {
+                body = info_with_forwarded_capabilities(&body)?;
+            }
+            // The engine's length describes its own body, not the rewritten one.
+            headers.remove(header::CONTENT_LENGTH);
+        }
         Ok(ForwardResponse { status, headers, body })
     }
 }
@@ -219,6 +233,63 @@ impl DemoRole {
             Self::Admin => true,
         }
     }
+}
+
+/// Every capability the gateway may pass on from the engine's `GET /v1/info`, each with one
+/// method and path that a client uses the capability through.
+///
+/// A capability is advertised only while it is listed here **and** its route is in the
+/// closed inventory ([`route_operation`]). A client that reads a capability then never gets
+/// `404 Not Found` from the route behind it. A capability that is not listed is not
+/// advertised: when the engine gains one, it is added here in the same review that decides
+/// whether its route is forwarded.
+const CAPABILITY_ROUTES: &[(&str, &str, &str)] = &[
+    ("drawers", "POST", "/v1/drawers"),
+    ("kg", "POST", "/v1/kg/query"),
+    ("changes", "GET", "/v1/changes"),
+    ("taxonomy", "GET", "/v1/taxonomy"),
+    ("ingest", "POST", "/v1/ingest/batch"),
+    ("coordination", "POST", "/v1/coordination/tasks"),
+    ("coordination_task_list", "GET", "/v1/coordination/tasks"),
+    ("idempotent_mutations", "POST", "/v1/drawers"),
+    ("resumable_ingest", "POST", "/v1/ingest/batch"),
+    ("ingest_preflight", "POST", "/v1/ingest/preflight"),
+    ("search_freshness", "POST", "/v1/drawers/search"),
+    ("duplicate_series", "POST", "/v1/drawers/check_duplicate"),
+    ("provenance_v1", "POST", "/v1/drawers/search"),
+    ("replica_origin_v1", "POST", "/v1/drawers"),
+    ("changes_commit_order", "GET", "/v1/changes"),
+    ("drawer_corrections_v1", "POST", "/v1/drawers/corrections"),
+    ("drawer_moves_v1", "POST", "/v1/drawers/moves"),
+];
+
+/// Whether the gateway advertises `capability`: it is listed in [`CAPABILITY_ROUTES`] and
+/// the route listed with it is one the gateway forwards.
+fn forwards_capability(capability: &str) -> bool {
+    CAPABILITY_ROUTES.iter().any(|(name, method, path)| {
+        *name == capability
+            && Method::from_bytes(method.as_bytes())
+                .is_ok_and(|method| route_operation(&method, path).is_some())
+    })
+}
+
+/// The engine's `GET /v1/info` body with `capabilities` reduced to those the gateway
+/// forwards. Every other member is passed on as it is.
+///
+/// A body that is not a JSON object, or whose `capabilities` is not a list, is an error
+/// rather than a pass-through: the gateway does not advertise what it could not check. A
+/// body with no `capabilities` member advertises nothing and is passed on.
+fn info_with_forwarded_capabilities(body: &[u8]) -> Result<Vec<u8>, ForwardError> {
+    let mut info: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ForwardError::InvalidInfo)?;
+    let object = info.as_object_mut().ok_or(ForwardError::InvalidInfo)?;
+    match object.get_mut("capabilities") {
+        None => {}
+        Some(serde_json::Value::Array(capabilities)) => capabilities
+            .retain(|capability| capability.as_str().is_some_and(forwards_capability)),
+        Some(_) => return Err(ForwardError::InvalidInfo),
+    }
+    serde_json::to_vec(&info).map_err(|_| ForwardError::InvalidInfo)
 }
 
 fn route_operation(method: &Method, path_query: &str) -> Option<Operation> {
@@ -500,6 +571,52 @@ mod tests {
                 Operation::CoordinationClaim => "coordination_claim",
             };
             assert_eq!(actual, op, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn info_advertises_only_capabilities_whose_route_is_forwarded() {
+        // Every listed capability names a real method, and today exactly the two capabilities
+        // whose routes are outside the inventory are held back.
+        for (name, method, _) in CAPABILITY_ROUTES {
+            assert!(Method::from_bytes(method.as_bytes()).is_ok(), "{name}: {method}");
+        }
+        let held_back: Vec<&str> = CAPABILITY_ROUTES
+            .iter()
+            .map(|(name, _, _)| *name)
+            .filter(|name| !forwards_capability(name))
+            .collect();
+        assert_eq!(held_back, ["drawer_corrections_v1", "drawer_moves_v1"]);
+        assert!(route_operation(&m("POST"), "/v1/drawers/corrections").is_none());
+        assert!(route_operation(&m("POST"), "/v1/drawers/moves").is_none());
+
+        let engine = serde_json::json!({
+            "palace_id": "6f1c0000-0000-4000-8000-000000000000",
+            "server_version": "0.3.0",
+            "federation_api_version": 1,
+            "capabilities": ["drawers", "provenance_v1", "drawer_corrections_v1",
+                             "drawer_moves_v1", "not_reviewed_yet", 7],
+            "maintenance_enabled": false
+        });
+        let body = info_with_forwarded_capabilities(engine.to_string().as_bytes())
+            .expect("a well-formed info body");
+        let passed_on: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        let mut expected = engine.clone();
+        expected["capabilities"] = serde_json::json!(["drawers", "provenance_v1"]);
+        assert_eq!(passed_on, expected);
+
+        // Nothing advertised: passed on. Unreadable, or not a list: refused, not passed on.
+        let bare = serde_json::json!({"server_version": "0.1.0"});
+        let body = info_with_forwarded_capabilities(bare.to_string().as_bytes()).expect("bare");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"), bare);
+        for unreadable in ["", "not json", "[]", r#"{"capabilities": "drawer_moves_v1"}"#] {
+            assert!(
+                matches!(
+                    info_with_forwarded_capabilities(unreadable.as_bytes()),
+                    Err(ForwardError::InvalidInfo)
+                ),
+                "{unreadable}"
+            );
         }
     }
 

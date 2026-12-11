@@ -22,6 +22,7 @@
 //! 7. **Separation of Concerns:** Evidence status (claim truth/verification) and execution
 //!    authority (roles/permissions) are kept strictly outside this slice.
 
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
 use std::str::FromStr;
@@ -2208,6 +2209,11 @@ fn require_provenance_action(
 /// model for ordinary shared reads.  `federated_original` is kept separate
 /// from `authenticated_submitter`, so importing a remote record never makes
 /// the local submitter appear to be its original creator.
+///
+/// A stored object may carry top-level members this build does not know, written by a newer
+/// build. They are kept and written back unchanged (see [`Self::unknown_members`]); they are
+/// never rejected, interpreted or reported to readers. A member nested inside a known member
+/// is still strict: an unknown one there fails the read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PersistedProvenanceWire")]
 pub struct PersistedProvenance {
@@ -2238,10 +2244,14 @@ pub struct PersistedProvenance {
     /// Attributed invalidation event, if the record was invalidated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_by: Option<ProvenanceHistoryEntry>,
+    /// Top-level members of the stored object that this build does not know, by name. Not
+    /// public, so that only a stored object can supply them: nothing in this build creates one.
+    #[serde(flatten)]
+    unknown_members: BTreeMap<String, serde_json::Value>,
 }
 
+// No `deny_unknown_fields`: `unknown_members` collects every member not named here.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PersistedProvenanceWire {
     creator: ProvenanceHistoryEntry,
     authenticated_submitter: OwnerIdentity,
@@ -2258,13 +2268,15 @@ struct PersistedProvenanceWire {
     deleted_by: Option<ProvenanceHistoryEntry>,
     #[serde(default)]
     invalidated_by: Option<ProvenanceHistoryEntry>,
+    #[serde(flatten)]
+    unknown_members: BTreeMap<String, serde_json::Value>,
 }
 
 impl TryFrom<PersistedProvenanceWire> for PersistedProvenance {
     type Error = ProvenanceError;
 
     fn try_from(wire: PersistedProvenanceWire) -> Result<Self, Self::Error> {
-        Self::new(
+        let mut value = Self::new(
             wire.creator,
             wire.authenticated_submitter,
             wire.source_author,
@@ -2274,7 +2286,9 @@ impl TryFrom<PersistedProvenanceWire> for PersistedProvenance {
             wire.history,
             wire.deleted_by,
             wire.invalidated_by,
-        )
+        )?;
+        value.unknown_members = wire.unknown_members;
+        Ok(value)
     }
 }
 
@@ -2302,9 +2316,21 @@ impl PersistedProvenance {
             history,
             deleted_by,
             invalidated_by,
+            unknown_members: BTreeMap::new(),
         };
         value.validate()?;
         Ok(value)
+    }
+
+    /// Top-level members of the stored object that this build does not know, by name, as a
+    /// newer build wrote them. Empty for everything this build creates.
+    ///
+    /// They exist so that an older build can open a palace a newer build has written to: the
+    /// row is read, and when it is written back (a move, a diary update, a KG invalidation)
+    /// these members go with it unchanged. This build gives them no meaning, applies no
+    /// bounds to them, and leaves them out of [`Self::response`] and every other reader shape.
+    pub fn unknown_members(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.unknown_members
     }
 
     /// Provenance for a record filed through this palace's own local interface
@@ -2458,6 +2484,10 @@ pub struct FederatedOriginalProvenance {
     /// Original source references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<SourceReference>,
+    /// When the record was first filed at that origin, as the sender of a replica stated it
+    /// (issue #212). Asserted, not authenticated. `None` when the sender stated none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_at: Option<RecordingTime>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2471,6 +2501,8 @@ struct FederatedOriginalProvenanceWire {
     source_author: Option<SourceAuthor>,
     #[serde(default)]
     source_refs: Vec<SourceReference>,
+    #[serde(default)]
+    filed_at: Option<RecordingTime>,
 }
 
 impl TryFrom<FederatedOriginalProvenanceWire> for FederatedOriginalProvenance {
@@ -2483,6 +2515,7 @@ impl TryFrom<FederatedOriginalProvenanceWire> for FederatedOriginalProvenance {
             creator: wire.creator,
             source_author: wire.source_author,
             source_refs: wire.source_refs,
+            filed_at: wire.filed_at,
         };
         value.validate().map_err(|error| error.to_string())?;
         Ok(value)
@@ -2518,6 +2551,9 @@ impl FederatedOriginalProvenance {
         }
         for reference in &self.source_refs {
             reference.validate()?;
+        }
+        if let Some(filed_at) = &self.filed_at {
+            filed_at.validate()?;
         }
         Ok(())
     }
@@ -4169,6 +4205,7 @@ mod tests {
             )],
             deleted_by: None,
             invalidated_by: None,
+            unknown_members: BTreeMap::new(),
         };
         persisted.validate().unwrap();
 
@@ -4205,11 +4242,65 @@ mod tests {
             creator: OwnerIdentity::Unknown,
             source_author: None,
             source_refs: vec![SourceReference::new("https://source.example/item/7").unwrap()],
+            filed_at: None,
         };
         original.validate().unwrap();
         let json = serde_json::to_string(&original).unwrap();
         assert!(json.contains("\"status\":\"unknown"));
         assert!(json.contains("drawer-7"));
+    }
+
+    /// A stored object written by a newer build can carry top-level members this build does
+    /// not know. They are kept through a read and a write, a later change to a known member
+    /// does not drop them, and no reader shape reports them.
+    #[test]
+    fn persisted_provenance_keeps_unknown_top_level_members() {
+        let known = serde_json::to_value(
+            PersistedProvenance::local_write(
+                "palace-test",
+                "filer",
+                Some("Original Author"),
+                &["git:commit:abc123".to_owned()],
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut newer = known.clone();
+        newer["derived_from"] = serde_json::json!([
+            {"palace_id": "palace-test", "drawer_id": "drawer_a", "relation": "summarizes"}
+        ]);
+        newer["a_later_scalar"] = serde_json::json!(7);
+
+        let mut stored: PersistedProvenance = serde_json::from_value(newer.clone()).unwrap();
+        assert_eq!(
+            stored.unknown_members().keys().map(String::as_str).collect::<Vec<_>>(),
+            ["a_later_scalar", "derived_from"]
+        );
+        assert_eq!(serde_json::to_value(&stored).unwrap(), newer, "written back unchanged");
+        let reported = serde_json::to_string(&stored.response()).unwrap();
+        assert!(!reported.contains("derived_from") && !reported.contains("a_later_scalar"), "{reported}");
+
+        // A change this build makes to a known member keeps the unknown ones.
+        stored
+            .append_history(ProvenanceHistoryEntry::new(
+                ProvenanceAction::Modified,
+                OwnerIdentity::Local,
+                RecordingTime::from_rfc3339("2026-09-18T12:00:00Z").unwrap(),
+            ))
+            .unwrap();
+        let rewritten = serde_json::to_value(&stored).unwrap();
+        assert_eq!(rewritten["derived_from"], newer["derived_from"]);
+        assert_eq!(rewritten["a_later_scalar"], 7);
+        assert_eq!(rewritten["history"].as_array().unwrap().len(), 1);
+        let reread: PersistedProvenance = serde_json::from_value(rewritten).unwrap();
+        assert_eq!(reread, stored);
+
+        // Nothing changes for an object without such members.
+        let plain: PersistedProvenance = serde_json::from_value(known.clone()).unwrap();
+        assert!(plain.unknown_members().is_empty());
+        assert_eq!(serde_json::to_value(&plain).unwrap(), known);
+        assert_ne!(plain, serde_json::from_value::<PersistedProvenance>(newer).unwrap());
     }
 
     #[test]
@@ -4237,15 +4328,18 @@ mod tests {
             history: Vec::new(),
             deleted_by: None,
             invalidated_by: None,
+            unknown_members: BTreeMap::new(),
         };
 
         let mut creator = serde_json::to_value(&valid).unwrap();
         creator["creator"]["action"] = serde_json::json!("modified");
         assert!(serde_json::from_value::<PersistedProvenance>(creator).is_err());
 
-        let mut unknown = serde_json::to_value(&valid).unwrap();
-        unknown["unexpected"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<PersistedProvenance>(unknown).is_err());
+        // An unknown member nested inside a known one is still refused. (An unknown top-level
+        // member is kept: see `persisted_provenance_keeps_unknown_top_level_members`.)
+        let mut nested = serde_json::to_value(&valid).unwrap();
+        nested["creator"]["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<PersistedProvenance>(nested).is_err());
 
         let history_entry = serde_json::json!({
             "action": "created",
@@ -4291,6 +4385,7 @@ mod tests {
             history: Vec::new(),
             deleted_by: None,
             invalidated_by: None,
+            unknown_members: BTreeMap::new(),
         };
 
         for _ in 0..MAX_PROVENANCE_HISTORY {
@@ -4357,6 +4452,7 @@ mod tests {
             history: Vec::new(),
             deleted_by: None,
             invalidated_by: None,
+            unknown_members: BTreeMap::new(),
         };
         let mut legacy = serde_json::to_value(&persisted).unwrap();
         legacy.as_object_mut().unwrap().remove("history");
@@ -4373,6 +4469,7 @@ mod tests {
             creator: OwnerIdentity::Unknown,
             source_author: None,
             source_refs: Vec::new(),
+            filed_at: None,
         };
 
         let mut local_origin = serde_json::to_value(&valid).unwrap();

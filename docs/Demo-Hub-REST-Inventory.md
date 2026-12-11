@@ -144,6 +144,34 @@ table (including each listed HEAD operation) is not demo-enabled, even if an int
 for it; the gateway and server must fail closed rather than forward it (normally
 `404 Not Found`; unsupported methods may surface as `405 Method Not Allowed`).
 
+**Registered after this audit (not demo-enabled):** `POST /v1/drawers/corrections` (issue #156,
+`write` on the targets' wing; see [Federation.md](Federation.md#drawer-corrections-drawer_corrections_v1))
+is a 35th production registration in `build_router`. It is not in the table above, so under the
+fail-closed rule the demo gateway rejects it. The answer is `405 Method Not Allowed`, because the
+path matches the gateway's `/v1/drawers/{id}` route, which takes only `GET` and `DELETE`. Adding it
+to the allowlist needs the same contract review as the other rows.
+
+`POST /v1/drawers/moves` (issue #88, `write` on the drawer's current wing and on the destination
+wing; see [Federation.md](Federation.md#drawer-moves-drawer_moves_v1)) is a 36th production
+registration in `build_router`, in the same position: not in the table, so the demo gateway
+rejects it, also with `405 Method Not Allowed`. Adding it to the allowlist needs the same contract
+review as the other rows.
+
+**Capabilities the gateway advertises.** The gateway does not pass the engine's `GET /v1/info`
+on unchanged. It reduces `capabilities` to the ones it forwards: a capability is advertised only
+when the gateway lists it with a route (`CAPABILITY_ROUTES` in
+`crates/agentpalace-demo-hub/src/forwarding.rs`) and that route is in the table above. Every
+other member of the response is passed on as the engine sent it.
+
+- `drawer_corrections_v1` and `drawer_moves_v1` are not advertised by a demo hub, because their
+  routes are not forwarded. A client therefore refuses a correction or a move on a `remote` or
+  `write: both` wing of that hub before anything is stored or sent, instead of having the
+  request rejected by the route or leaving a failed operation in the outbox.
+- A capability the gateway does not list is not advertised either. A capability added to the
+  engine is added to the list in the same review that decides whether its route is forwarded.
+- A successful info response that is not a JSON object, or whose `capabilities` is not a list,
+  is answered with `502 Bad Gateway` rather than passed on.
+
 Each numbered route specification below preserves the same contract fields:
 operation privilege and scope authorization, request and retrieval surfaces,
 durable store, receipt/idempotency behavior, crash/recovery invariant, and the
@@ -271,7 +299,7 @@ delegation/telemetry surfaces remain excluded.
   - `server_version`: string (e.g., `"0.2.0"`)
   - `federation_api_version`: u32 (`1`)
   - `embedding_profile`: string (e.g., `"balanced"`)
-  - `capabilities`: array of strings (`["drawers", "kg", "changes", "taxonomy", "ingest", "coordination", "coordination_task_list", "idempotent_mutations", "resumable_ingest", "ingest_preflight"]`)
+  - `capabilities`: array of strings (`["drawers", "kg", "changes", "taxonomy", "ingest", "coordination", "coordination_task_list", "idempotent_mutations", "resumable_ingest", "ingest_preflight"]` at this audit; the current server also advertises `search_freshness`, `duplicate_series`, `provenance_v1`, `replica_origin_v1`, `changes_commit_order` and `drawer_corrections_v1`, see [Federation.md](Federation.md))
   - `maintenance_enabled`: bool
   - `maintenance_background_enabled`: bool
   - `maintenance_idle_secs`: u64
@@ -339,6 +367,8 @@ delegation/telemetry surfaces remain excluded.
   - `added_by`: Option<string> (caller-asserted agent name)
   - `drawer_id`: Option<string> (optional client-pinned drawer ID for replication)
   - `operation_id`: Option<string> (idempotency key)
+  - `origin_palace_id`: Option<string> (added after this audit, issue #212: replication only, the palace that first filed the content; caller-asserted, not part of the receipt hash; see [Federation.md](Federation.md#replica-origin-replica_origin_v1))
+  - `origin_filed_at`: Option<string> (added after this audit, issue #212: replication only, when that palace first filed the content, RFC 3339; only with `origin_palace_id`; caller-asserted, not part of the receipt hash)
 - **Retrieval Surface:** `200 OK`, JSON `AddDrawerResponse` (`success`, `drawer_id`, `wing`, `room`).
   - Errors: `409 Conflict` on near-duplicate content; `409 Conflict` on reused `operation_id` with differing payload; `403 Forbidden`; `422 Unprocessable Entity`.
 - **Durable Store:** LanceDB (vector embeddings + drawer content record), SQLite (`receipts` table, `changes` table, operational metadata).

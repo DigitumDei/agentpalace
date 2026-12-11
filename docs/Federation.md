@@ -49,7 +49,9 @@ it all locally for dev testing.
   result, local or remote, legacy rows included, carries `provenance` format 1
   (issue #157): who holds the copy, where the content was first filed, who filed
   it (credential and caller-asserted agent kept apart), and its cited sources. A
-  remote's own provenance object is kept verbatim as `upstream`. Provider issuer
+  remote's own provenance object is kept verbatim as `upstream`, unless it was
+  translated without loss (one hop, nothing dropped), when `upstream` is `null`
+  (issue #213). Provider issuer
   and subject are never returned. See [Provenance.md](Provenance.md) for the
   contract and how the client translates a remote's object.
 - **Reads degrade, writes do not (except `both`).** A remote that is unreachable
@@ -235,6 +237,11 @@ required role or hard-delete permission is HTTP 403 with
 `{"error":"insufficient_scope"}`. These bodies apply consistently to forwarded
 read-only/write failures and hard-delete refusal.
 
+The demo gateway forwards a closed list of routes, and its `GET /v1/info` advertises only the
+capabilities whose routes are on that list. A demo hub therefore does not advertise
+`drawer_corrections_v1` or `drawer_moves_v1`; see
+[Demo-Hub-REST-Inventory.md](Demo-Hub-REST-Inventory.md).
+
 | Method & path | Purpose |
 |---|---|
 | `GET /v1/health` | Liveness probe (no auth) |
@@ -245,6 +252,8 @@ read-only/write failures and hard-delete refusal.
 | `GET /v1/drawers` | List drawers (paginated) |
 | `GET /v1/drawers/{id}` | Get one drawer |
 | `DELETE /v1/drawers/{id}` | Delete a drawer |
+| `POST /v1/drawers/corrections` | File a drawer correction, or withdraw one (issue #156; `drawer_corrections_v1`) |
+| `POST /v1/drawers/moves` | Move one drawer to another wing and/or room (issue #88; `drawer_moves_v1`) |
 | `POST /v1/kg/query` | Knowledge-graph query |
 | `POST /v1/kg/facts` | Add a KG fact |
 | `POST /v1/kg/facts/invalidate` | Invalidate a KG fact |
@@ -272,6 +281,11 @@ read-only/write failures and hard-delete refusal.
 | `GET /v1/coordination/results/{id}` | Get one task result |
 | `GET /v1/coordination/events` | Coordination audit-event feed (cursor-paginated) |
 
+`search`, `check_duplicate`, `corrections` and `moves` are valid drawer IDs. `GET` and
+`DELETE` on `/v1/drawers/search`, `/v1/drawers/check_duplicate`, `/v1/drawers/corrections`
+and `/v1/drawers/moves` reach the drawer with that ID, with the same scopes and answers as any other
+`/v1/drawers/{id}`. Only `POST` on those paths goes to the static route.
+
 Taxonomy, wings, and rooms counts stream projected wing/room metadata, with
 visible-wing and diary exclusions applied in the storage query. They do not load
 drawer bodies or embeddings and do not truncate counts to a drawer-list limit.
@@ -297,6 +311,299 @@ them to any other remote fails with `InvalidParams`. A `write: both` add fails u
 when the remote is already known to lack the capability. Otherwise the durable
 replication worker re-checks before delivery and records `CapabilityMissing` as a
 terminal failure, rather than storing a replica without its attribution.
+
+#### Replica origin: `replica_origin_v1`
+
+The `"replica_origin_v1"` capability (issue #212) means the server honours two optional
+members on two requests, for replication only:
+
+- `AddDrawerRequest.origin_palace_id` and `.origin_filed_at`, on `POST /v1/drawers`;
+- `DrawerCorrectionRequest.origin_palace_id` and `.origin_filed_at`, on
+  `POST /v1/drawers/corrections`. They apply only to a correction with `content`. On a
+  retraction or a withdrawal either one is a 400.
+
+`origin_palace_id` is the palace ID of the palace where the content was first filed. It is
+omitted from the JSON when absent. The server validates it with the rule it applies to its
+own palace ID when it stores a content origin: non-empty, at most 256 characters, printable
+ASCII without spaces. It also refuses `local` (the pre-0.3 sentinel) and any value starting
+with `remote:` (a reader-relative label). An invalid value is a 400 and stores nothing. A
+value equal to the server's own palace ID is ignored. Any other value is recorded with the
+drawer, or with the correction's replacement, as content first filed on that palace (see
+[Provenance.md](Provenance.md#replicas)). The drawer's owner, credential, agent and
+`filed_at` stay what they are for any write to this server: they describe the delivery.
+
+`origin_filed_at` is when that palace first filed the content, as an RFC 3339 time. It is
+also omitted when absent. A value that is not an RFC 3339 time is a 400 and stores nothing,
+and so is the member without `origin_palace_id`. The server records it, in UTC, next to the
+origin, and reports it as `content_origin.filed_at`. It does not compare it with its own
+clock. With an `origin_palace_id` equal to the server's own palace ID it is ignored together
+with the origin. A server that advertised `replica_origin_v1` before this member existed
+ignores it, as it ignores any unknown request member, and stores the origin without a time.
+
+Both values are asserted by the writer, not authenticated, like `drawer_id` and `added_by`:
+any token allowed to write the wing may send them. They are not part of an add's receipt
+hash or of a correction's operation identity. A retry that gains or changes one replays the
+stored response, and a replay never changes a stored origin or its time.
+
+The sender is the durable replication worker. When it delivers a `write: both` drawer add,
+or a `write: both` correction that files a replacement, it sets `origin_palace_id` to the
+local palace's ID if the remote advertises `replica_origin_v1`, and `origin_filed_at` to
+the filing time of the local drawer with the replica's ID (for a correction, the
+replacement). Both members are filled at delivery, so operations queued before this change
+carry them too, and the queued operation is the same on every retry. If the local drawer is
+no longer held when the replica is delivered, or cannot be read, the replica goes out with
+the origin and without the time. A remote without the capability gets the request without
+either member, as before, and still stores the replica, with itself as the origin. Unlike
+the source fields above, this is not refused: the members describe the replica, not data
+the caller supplied. A live write to a `remote`-routed wing never sends them, because the
+remote is the palace that filed that drawer. No MCP tool gained an argument.
+
+#### Drawer corrections: `drawer_corrections_v1`
+
+The `"drawer_corrections_v1"` capability (issue #156) means the server takes drawer
+corrections and applies them to what it returns:
+
+- **`POST /v1/drawers/corrections`** (`write` on the targets' wing) takes a
+  `DrawerCorrectionRequest` with the members of the `agentpalace_correct_drawer` MCP tool:
+  `action` (`correct`, the default, or `withdraw`), `reason`, `kind`, `targets`, `content`,
+  `valid_to`, `expected_heads`, `correction_id` (withdraw), and the optional `wing`,
+  `added_by` and `operation_id`. Two members are for replication only: `record_id` (the ID
+  to store the new correction or withdrawal under, `corr_` and 32 lowercase hex digits)
+  and `replacement_drawer_id` (the ID to file the replacement under). Two more,
+  `origin_palace_id` and `origin_filed_at`, are described under
+  [Replica origin](#replica-origin-replica_origin_v1). The rules are the
+  local tool's: 1 to 32 targets in one wing, authored or diary drawers only, the
+  `expected_heads` check, and the exact-duplicate refusal of the replacement.
+- **Answers.** Invalid input (a malformed request, an `operation_id` starting with
+  `derived:`, a malformed `record_id`) is HTTP 400. Every other refusal is HTTP 200 with
+  `success: false` and a `reason`, as the MCP tool returns it: `targets_missing` (with
+  `target_ids`), `head_mismatch`, `target_not_correctable`, `cycle`, `correction_not_found`,
+  `operation_reused`, `replacement_id_taken`, `duplicate` (with `matches`, each carrying
+  its `correction` member when corrected), and so on. Nothing is stored on a refusal. A
+  stored correction answers `success: true` with the same members as the MCP tool's
+  response; a withdrawal answers with `withdrawal_id`.
+- **Idempotency.** The server uses the correction store's own operation keys instead of
+  the receipt table. The key is scoped to the authenticated owner and token; absent an
+  `operation_id`, one is derived from the request, so an identical retry replays. A replay
+  under an explicit `operation_id` still answers after its first target was deleted. A
+  supplied `record_id` or `replacement_drawer_id` that differs from what an earlier
+  attempt of the same operation stored is `operation_reused`. A replay describes the earlier
+  record only to a token that may still write that record's wing; otherwise it is
+  `operation_reused`.
+- **Authorization masks existence.** A target in a wing the token may not write, or a
+  diary drawer, is reported in `targets_missing` exactly as an absent one is, and a
+  correction there is `correction_not_found`. An explicit `wing` the token may not write
+  is a 403, and an explicit diary wing is the 422 `diary_not_federated`.
+- **Attribution.** The correction's `by` records the authenticated owner, the token's name
+  as the credential, and `added_by` as the caller-asserted agent when it differs from the
+  token name (the rule `POST /v1/drawers` follows). The replacement drawer gets the
+  provenance a drawer added through `POST /v1/drawers` gets.
+- **Search.** `POST /v1/drawers/search` applies the server's corrections before it
+  answers. It ranks `2 × limit` hits, shows a correction's current account in place of
+  its targets, and drops retracted hits; the page can therefore hold fewer than `limit`
+  results. Each `RemoteDrawerResult` may carry `replaces` (one entry per matched drawer
+  it stands for, best first), `similarity_source: "replaced"` (when `score` is the best
+  replaced hit's), `correction` (a hit returned as itself because its body changed after
+  its correction pinned it), or `replacement_missing: true` with `correction_id`. The
+  response may carry `retracted`, the dropped hits without bodies. Every member is
+  omitted when empty. A token sees neither a replacement nor a `retracted` entry in a
+  wing it may not read, and diary drawers never appear. A correction filed on the
+  server's own palace (through the local tool) can name a diary drawer, for example a
+  replacement filed in the `diary` room. A `correction` marker's `current_drawer_id` and a
+  `retracted` entry's `chain_end_id` are therefore omitted when they would name a diary
+  drawer, a drawer in a wing the token may not read, or a drawer that no longer exists.
+- **Duplicates.** Matches from `POST /v1/drawers/check_duplicate` and the add route's 409
+  carry a `correction` member when the matched drawer is corrected. Its
+  `current_drawer_id` is omitted on the same terms as on search.
+- **Reads.** `GET /v1/drawers/{id}` adds the correction members of
+  `agentpalace_get_drawer` (`head_correction_id`, `target_changed`, `corrections`,
+  `introduced_by`, `chain`) when the drawer has a correction history. A correction
+  record is included only if the token may read that record's own wing and every drawer
+  the record names (each target and the replacement) still exists and is not a diary
+  drawer. The record's wing is where the correction was filed and need not be the drawer's
+  current wing: a drawer can be moved once its corrections are withdrawn, and its history
+  keeps them. A record that fails either test is left out whole, not shown with its diary
+  or missing targets removed. The `chain` is left out whole if any of its links is. When
+  nothing is left, the answer is the plain drawer.
+
+The client (`RemoteApi::correct_drawer`) refuses a remote that does not advertise
+`drawer_corrections_v1` with `CapabilityMissing` before sending anything. Search against
+such a remote still works: its results pass through uncorrected.
+
+On the MCP side, corrections follow the wing's write routing:
+
+- **`remote`-routed wings** send the correction or withdrawal to the remote, and the
+  remote's answer is returned, with `applied_to: "remote:<name>"`. When the local palace
+  holds none of the targets and no `wing` is given, the wing is taken from the remote that
+  holds the first target. A withdrawal of a correction the local palace does not hold
+  needs `wing`. A `wing` that differs from the wing of a target or correction the local
+  palace holds is refused locally (`target_in_another_wing` or
+  `correction_in_another_wing`), and nothing is sent to any remote.
+- **`write: both` wings** file the correction locally, then queue a `drawer_correction`
+  outbox operation carrying the whole request, the local correction's ID as `record_id`
+  and the pinned replacement ID, with the first target as the ordering key. Both palaces
+  then hold one correction under one identity. A remote known to lack the capability is
+  refused before anything is stored; an unreachable one does not block the local write.
+  Withdrawals replicate the same way, under a withdrawal ID chosen before the local write.
+- **Diary drawers** are always corrected locally.
+- **Source labels and lineage route too.** A correction of drawers the local palace holds
+  is kept local by a `diary:` label on them, or on the lineage of a replacement among them,
+  even in a `remote` or `write: both` wing: nothing is sent and nothing is queued. So is a
+  withdrawal of such a correction. Targets that disagree, some kept local and some not, are
+  refused (`mixed_locality`) and nothing is stored. See
+  [Writes to drawers the local palace holds](#writes-to-drawers-the-local-palace-holds-label-and-correction-lineage),
+  which also states the known limit for deleted drawers.
+
+A replicated correction can reach the remote before one of its targets does, because its
+ordering key orders it only after writes to its first target. When the remote answers
+`targets_missing`, the worker retries while the outbox still holds an undelivered write
+that creates a missing target: the add of that drawer, or a correction whose pinned
+replacement it is. Otherwise the operation fails permanently and is listed under
+`replication.recent_terminal_failures` in `agentpalace_status`; the local correction
+stands. Any other refusal (for example `head_mismatch`) is also permanent.
+
+A correction can also be claimed before an earlier write that bears on one of its targets.
+This happens when that write is ordered under a different key: a move is ordered under the
+moved drawer's ID, and a correction under its first target. So before a correction (not a
+withdrawal, which names no drawer) is sent, the worker checks the outbox. The correction is
+not sent, and is retried, while the outbox still holds, for that remote and queued before
+the correction, either of these:
+
+- an undelivered `drawer_move` of one of its targets. Sent first, the correction would hold
+  the drawer on the remote, and the move would then be refused there for good, even when
+  the move only changes the room;
+- an undelivered correction naming one of its targets, as a target or as its replacement.
+  Sent first, a correction that expects the earlier one as the drawer's head
+  (`expected_heads`) would be refused with `head_mismatch` for good.
+
+If the outbox cannot be checked, the correction is retried too. Writes queued after the
+correction are never waited for. A withdrawal does not need the check: its ordering key is
+the withdrawn correction's first target, the key that correction was queued under, so it
+already follows it. As a backstop, a `target_in_another_wing` answer is retried while such
+an earlier move is undelivered; with the check before sending, this no longer happens.
+
+Every wait between moves and corrections points at an operation queued earlier (a lower
+outbox sequence): a correction waits only for earlier moves and corrections, and a move
+refused with `drawer_in_correction` waits only for earlier corrections and withdrawals (see
+the move delivery rules below). The target-missing rules wait for the write that creates a
+drawer, which had to exist locally before anything naming it was queued, and adds wait for
+nothing. So no two operations can wait for each other.
+
+Combined search unions both sides: when several palaces return the same drawer, its
+`replaces` lists are merged (an entry per drawer and correction, each tagged with its
+`origin`), and the response-level `retracted` lists every palace's entries, local first,
+each with its `origin`. `agentpalace_get_drawer` reads an ID the local palace does not hold
+from each configured remote in name order and reports `origin: "remote:<name>"`; an
+unreachable remote is listed under `degradations`.
+
+#### Drawer moves: `drawer_moves_v1`
+
+The `"drawer_moves_v1"` capability (issue #88) means the server takes
+**`POST /v1/drawers/moves`** (`write` on the drawer's current wing and on the destination
+wing). It runs the storage move of the local `agentpalace_move_drawer` tool, with the same
+rules: one drawer per call, the drawer keeps its ID, only `wing` and `room` change, and
+diary, mined or source-backed drawers and drawers held by a pending or live correction do
+not move.
+
+- **Request** (`DrawerMoveRequest`): `drawer_id`, `wing` (the destination), and the
+  optional `room` (absent keeps the drawer's room), `moved_by` (the caller-asserted agent)
+  and `operation_id`.
+- **Answers.** The response is the tool's result object. A move answers `success: true`,
+  `moved: true`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room` (and `warning` if its
+  change events could not be recorded). A drawer already in the requested place answers
+  `moved: false` and writes nothing. Invalid input (a malformed body or ID) is HTTP 400.
+  Every other refusal is HTTP 200 with `success: false` and a `reason`: `not_found`,
+  `target_not_movable` (with `kind` and `ingest_mode`), or `drawer_in_correction`. Nothing is
+  stored on a refusal.
+- **Authorization masks existence.** The destination is the caller's own input, so it is
+  checked first: a destination wing the token may not write is a 403, and a diary
+  destination (the `diary` room or `wing_agents`) is the 422 `diary_not_federated`, as on
+  `POST /v1/drawers`. A drawer in a wing the token may not write, and a diary drawer, are
+  then `not_found`, exactly like a drawer the palace does not hold; the answer names nothing
+  from that wing. `drawer_in_correction` names the `correction_id` only when
+  `GET /v1/drawers/{id}` would show that correction to the token: a committed correction
+  in a wing the token may write, whose targets and replacement all exist and are not diary
+  drawers. A pending correction is not named.
+- **The wing check and the move are one decision.** The route passes the wing it authorized
+  to storage as the move's expected source wing. Moves on one palace are serialized, and the
+  write itself only updates a row still in that wing. A drawer that another request moved
+  into a different wing in the meantime is left where it is and answered `not_found`, so a
+  token never moves a drawer out of a wing it cannot write, and the answer never names that
+  wing or its room.
+- **Attribution.** Both `drawer_moved` events get `actor` `moved_by` (the token name when
+  `moved_by` is absent), and their `details` carry `by`: the authenticated owner, the token
+  name as the credential, and `moved_by` as the caller-asserted agent when it differs from
+  the token name, in the shape of a correction's `by`.
+- **Idempotency.** With an `operation_id`, the move is recorded in the server's mutation
+  receipts (operation kind `drawer_move`, owner-scoped like the add route's; no new table).
+  Once that operation has moved the drawer, or found it already in place, the same request
+  replays the original answer and changes nothing, even if another client has moved the
+  drawer since. So a retry after a lost response never moves it back. A replay is answered
+  only to a token that may still write the wing it names as `from_wing`, otherwise
+  `not_found`. The same operation ID with a different request (drawer, destination wing,
+  room, or recorded actor) is HTTP 409 `operation_id_conflict`, as on `POST /v1/drawers`. A
+  refusal completes no receipt, so a retry is evaluated again; the outbox relies on this
+  when it retries `not_found`. Without an `operation_id`, nothing is recorded, and a repeat
+  of a completed move answers `moved: false`. A crash between the move and its receipt
+  leaves the receipt pending, and the retry is evaluated again.
+
+The client (`RemoteApi::move_drawer`) refuses a remote that does not advertise
+`drawer_moves_v1` with `CapabilityMissing` before sending anything.
+
+On the MCP side, a move never changes which palaces hold a drawer. It is supported only
+when the drawer's current wing and the destination wing are stored in the same palaces:
+
+| Drawer's wing and destination wing | What happens |
+|---|---|
+| both local | The local move (as without federation). |
+| both `remote`, same remote | The move is sent to that remote, and its answer is returned with `origin` and `applied_to: "remote:<name>"`. |
+| both `write: both`, same remote | The local move first, then a queued `drawer_move` outbox operation. |
+| any other pair | Refused: `success: false`, `reason: "cross_palace_move"`, nothing stored, nothing sent. |
+
+- **Choosing the source wing.** If the local palace holds the drawer, its own wing decides
+  the routing. The optional `from_wing` argument names the drawer's current wing and is used
+  only when the local palace does not hold the drawer, to choose the remote. A `from_wing`
+  that differs from the wing of a drawer the local palace holds is refused locally
+  (`reason: "drawer_in_another_wing"`), and nothing is sent anywhere. A drawer the local
+  palace does not hold, without `from_wing`, is `not_found` with a `hint` naming
+  `from_wing`.
+- **Source labels route too.** When the local palace holds the drawer, its stored source
+  label is applied to both wings' routing, as the add applied it. A drawer kept local by a
+  `diary:` label in a wing routed to a remote is therefore moved locally, and nothing is
+  sent to the remote. A former replacement (no label of its own) routes by its correction
+  lineage instead; see
+  [Writes to drawers the local palace holds](#writes-to-drawers-the-local-palace-holds-label-and-correction-lineage).
+- **`write: both` wings.** A remote known to lack `drawer_moves_v1` is refused before
+  anything is stored; an unreachable one does not block the local move. The outbox
+  operation (`mutation_kind` `drawer_move`) carries the drawer ID, the destination wing,
+  the destination room (always explicit) and `moved_by`; delivery sends the outbox
+  operation's ID as `operation_id`. Its ordering key is the drawer ID, so it is delivered
+  after the drawer's own queued add, which names the old wing; the move then puts the
+  remote copy in the new wing. The result carries `replication`. A move that answers
+  `moved: false` locally queues nothing. The local move uses the same room as the queued
+  operation (the room read at the start, when `room` is omitted) and requires the drawer
+  to still be in the wing and room that were read: the place the queued operation was
+  planned from. If another writer (for example a second MCP process on the same palace)
+  changed the drawer's wing or room in between, nothing moves, the answer is `not_found`,
+  and the queued operation is cancelled, so the two palaces cannot end up in different
+  places. The server's route checks only the wing (see above): the hub serializes its own
+  moves, and a later room change there simply moves the drawer again.
+- **Delivery.** `success: true` completes the operation, including `moved: false`. A
+  `not_found` answer is retried while the outbox still holds an undelivered write that
+  creates that drawer on that remote (the corrections' target-missing rule); otherwise the
+  operation fails permanently and is listed under `replication.recent_terminal_failures`
+  in `agentpalace_status`. A `drawer_in_correction` answer is retried while the outbox
+  still holds an undelivered correction or withdrawal for that remote, queued before the
+  move, that bears on the drawer: a correction naming it as a target or replacement, or the
+  withdrawal of the correction the answer names (any undelivered withdrawal when the answer
+  names none). This
+  covers a withdrawal queued under its correction's first target that has not been
+  delivered yet. Otherwise, for example when the remote copy was corrected directly, it is
+  permanent. Any other refusal is also permanent. The local move is never rolled
+  back. A staged move left by a crash is activated at startup if the local drawer is in
+  the staged destination, and cancelled otherwise.
+- **Known limit.** Between the local move and its delivery, a combined read sees the
+  drawer in the new wing locally and in the old wing on the remote.
 
 `GET /v1/info` advertises a `capabilities` list; the `"ingest"` capability is what
 a client checks before attempting federated mining, and the `"coordination"`
@@ -392,20 +699,19 @@ Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
   *and* have `occurred_at >= since`. (Older servers ignored `since` when a cursor
   was given.) The MCP client sends the caller's `since` on every page, which is
   harmless because it does not change between pages.
-- **Known limitation of `since`.** `occurred_at` is stored as RFC 3339 text with a
-  variable-width fractional second and compared as text, which is not always
-  chronological. For example, an event stored as `2026-06-01T10:00:00.5Z` compares
-  *lower* than `since=2026-06-01T10:00:00Z` (`.` sorts before `Z`), so it is excluded
-  although it happened half a second later. Events within the same second as the
-  `since` bound can therefore be dropped. This applies to every `since` filter on the
-  feed, and so to legacy cursors below. Sequence cursors are not affected.
+- **`since` compares instants.** `since` may carry any offset and precision; it is
+  compared as the same instant against each event's `occurred_at`, so an event later
+  in the same second as a whole-second `since` (for example `10:00:00.5Z` against
+  `since=2026-06-01T10:00:00Z`) is included. Servers before issue #215 compared
+  variable-width RFC 3339 text and could drop such events. See
+  [Mined Storage → Change log](Mined-Storage.md#change-log) for the stored form.
 - **Cursor format.** Cursors are opaque; pass them back unchanged. Current cursors
   look like `cs1:<seq>`. A legacy cursor from an older server
   (`<rfc3339>|<rowid>`) is still accepted, but its rowid is not trusted as a
   sequence position: it is treated as `since = <its timestamp>` (the later of that
   and any explicit `since`) with no sequence cursor. That can re-deliver events at
   or after the timestamp, including the event the cursor pointed at. It does not
-  skip events, apart from the `since` comparison limitation described above. The
+  skip events. The
   response then carries a current `cs1:` `resume_cursor` to switch to.
   Any other cursor string is a **400 `invalid_params`**.
 - **Cursor ahead of the log.** If a cursor's position is past the end of the
@@ -423,6 +729,17 @@ Query parameters: `since` (RFC 3339, optional), `limit` (default 50, clamped to
 
 The `"changes_commit_order"` capability means exactly this: the feed is
 commit-ordered and every `GET /v1/changes` response carries `resume_cursor`.
+
+**Drawer moves on the feed.** A local `agentpalace_move_drawer` (issue #88) appends two
+`drawer_moved` events, both with the drawer ID as `entity_id` and the caller-asserted
+`moved_by` as `actor`: one with `details` `{"wing", "room", "direction": "out"}` naming the
+old place, one with `"direction": "in"` naming the new. Each names only its own side, so the
+wing filter shows a token scoped to the old wing the `out` event and a token scoped to the new
+wing the `in` event, and neither learns the other wing's name from the event body. The drawer
+ID itself still spells the wing the drawer was first filed in. No new capability string is
+involved: the events are ordinary change-log rows. A move made through
+`POST /v1/drawers/moves` also records `by` in both events' `details` (see
+[Drawer moves](#drawer-moves-drawer_moves_v1)).
 
 ### 1.5 Authorization scopes
 
@@ -602,6 +919,54 @@ First match wins:
 
 Then the diary hard-override is applied unconditionally (always local).
 
+### Writes to drawers the local palace holds: label and correction lineage
+
+One rule routes every MCP write for a drawer the local palace holds:
+`agentpalace_correct_drawer` (a correction, and a withdrawal), `agentpalace_delete_drawer`
+and `agentpalace_move_drawer`.
+
+- **The drawer's own source label routes it**, as it routed the drawer's add. A drawer kept
+  local by a `diary:` label is corrected, withdrawn, deleted and moved locally even in a
+  `remote` or `write: both` wing: nothing is sent and nothing is queued. A move applies the
+  label to both wings. A correction's targets must agree on this (see "A correction's
+  targets must agree" below), so a correction is either wholly local or wholly routed by its
+  wing. A withdrawal names the withdrawn correction's targets and replacement: if any of
+  them is kept local, the withdrawal is, because sending is the harm.
+- **A replacement routes by its correction lineage.** A correction's replacement is filed
+  without a source label, so it shows no `source_file` in search or wake-up, and duplicate
+  checks that compare source labels do not match it with the labelled drawer. Instead, a
+  held drawer that is the replacement of a local correction is followed back to that
+  correction's targets, and on through their own introducing corrections, using local
+  records only. If a drawer on that lineage is kept local by its label (in every wing the
+  write touches), so is the write. So the replacement of a `diary:`-labelled drawer, and its
+  replacement in turn, is corrected, withdrawn, deleted and (once its correction is
+  withdrawn) moved locally. The walk visits each drawer once, and passes through a drawer
+  that was deleted since, because its correction records remain.
+- **The walk fails closed.** It collects at most 4096 ancestors. A longer lineage is not
+  searched to its end, and an unfinished search does not show that no label exists, so the
+  correction, withdrawal, delete or move is refused with an error ("nothing was stored and
+  nothing was sent") in a wing that writes to a remote. It is not sent on the wing's routing.
+- **A correction's targets must agree.** In a wing that writes to a remote, one correction
+  cannot name a target that is kept local (by its label or its lineage) together with one
+  that is not. It is refused with `success: false`, `reason: "mixed_locality"`, listing
+  `kept_local` and `not_kept_local`; nothing is stored and nothing is sent. In a `remote`
+  wing a target the local palace does not hold counts as not kept local, because it lives
+  on the remote; in a `write: both` wing such a target is simply missing
+  (`targets_missing`). Kept wholly local, a mixed correction would be missing from the
+  remote's copy of the other targets, and later corrections of them would be refused there
+  (`head_mismatch`) after their content was sent. Sent, it would name a drawer that never
+  left this palace. Correct each group in its own call. A retry under an explicit
+  `operation_id` that already filed a correction is not checked again: it replays.
+- **Known limit: deleted drawers carry no label.** Labels are read only from drawers the
+  local palace still holds. If every labelled drawer on a lineage was deleted, nothing is
+  left to keep the write local, and it follows the wing's routing again. In a `remote` or
+  `write: both` wing, a correction of the replacement, a withdrawal, a delete or a move is
+  then sent to, or queued for, the remote, with its reason and any new content. This covers
+  a correction with a replacement whose labelled target was deleted, and a `retracted`
+  correction whose only target was deleted. Delete does not refuse a drawer that is a
+  target or replacement of a live correction, so delete the labelled drawer last: withdraw
+  or correct first, and delete or move its replacement first.
+
 The knowledge graph has its own rule (`federation.kg`) because KG facts are
 entity-scoped, not wing-scoped — this is what enables the "main facts remote,
 branch facts local" pattern.
@@ -691,6 +1056,14 @@ This applies to all federated write paths that go through the MCP tools:
   remote delivery.
 - **KG fact invalidations** (`agentpalace_kg_invalidate`) — durable intent, local
   invalidation, queued remote delivery.
+- **Drawer corrections and withdrawals** (`agentpalace_correct_drawer`, issue #156) —
+  durable intent, local commit, queued remote delivery under the same correction,
+  withdrawal and replacement IDs, with the "target missing" retry rule described in
+  [Drawer corrections](#drawer-corrections-drawer_corrections_v1).
+- **Drawer moves** (`agentpalace_move_drawer` between two `write: both` wings of one
+  remote, issue #88) — durable intent, local move, queued remote delivery after the
+  drawer's own add, with the same "target missing" retry rule; see
+  [Drawer moves](#drawer-moves-drawer_moves_v1).
 
 > **DeleteDrawer's remote fallback is unchanged.** Unknown drawer IDs are not
 > `write: both`-routed: `agentpalace_delete_drawer` first deletes a *known* local
@@ -1013,6 +1386,18 @@ Through the MCP server, federated wings fan out across reads:
   carries `origin: "remote:<name>"`), with unreachable remotes shown as
   `{ "unreachable": true, "error": "..." }` and a `next_cursor` and
   `resume_cursor` per remote (the remote's own `GET /v1/changes` fields).
+  Remote events are the first section the wake-up budget trims (issue #146): dropped
+  events are counted in a top-level `remote_changes_omitted` object whose `retrieve`
+  is the `agentpalace_get_changes_since` call (`since` and `limit` as wake-up used
+  them) that returns the same remote pages; keep its events whose `origin` is
+  `remote:<name>`. See
+  [Wake-up response budget](Operator-Standard.md#wake-up-response-budget).
+- **`agentpalace_move_drawer`** — follows the write routing of both wings: two local wings
+  move locally, two `remote` wings of one remote move on that remote (`POST /v1/drawers/moves`),
+  and two `write: both` wings of one remote move locally and replicate through the outbox.
+  Any other pair is refused with `reason: "cross_palace_move"` and stores nothing. A drawer
+  held only by a remote is moved by naming its wing in `from_wing`. See
+  [Drawer moves](#drawer-moves-drawer_moves_v1).
 - **`agentpalace_get_changes_since`** — merges local and remote change feeds,
   annotates origin, and accepts per-remote `cursors` for continuation. Each entry
   in `remotes` is `{ next_cursor, resume_cursor, count }`: `next_cursor` is
@@ -1092,7 +1477,7 @@ curl -s -X POST http://127.0.0.1:8765/v1/drawers/search \
 To exercise federated **reads** (combined search, wake-up fan-out), point an MCP
 client at `agentpalace serve --stdio` launched with `AGENTPALACE_CONFIG_DIR=/tmp/client` in its
 environment (an MCP client typically sets this in its server-launch config, since
-`agentpalace serve --stdio` itself takes no CLI arguments) — the fan-out lives in the MCP
+`agentpalace serve --stdio` has no config-directory flag) — the fan-out lives in the MCP
 server, not the CLI.
 
 The hub checks each batch against its `server.checkouts.wing_demo` directory
@@ -1602,6 +1987,51 @@ palaces.
   loses no information a per-wing read behaviour would need.
 - Choosing a destination explicitly at `task_create` time, rather than discovering it here, is
   a related but separate capability and is not part of this change.
+
+## Mixed versions: 0.2 and 0.3
+
+A 0.2 client can use a 0.3 server, and a 0.3 client can use a 0.2 server. The federation API
+version is `1` in both. 0.3 changed no existing route, and every member it added to an
+existing request or response is optional. What 0.3 added is gated on five capabilities that a
+0.2 server does not advertise: `provenance_v1`, `replica_origin_v1`, `changes_commit_order`,
+`drawer_corrections_v1` and `drawer_moves_v1`.
+
+"0.2" here means 0.2.23, the release this was checked against.
+
+This section is about two palaces of different versions talking over HTTP. Opening one palace
+directory with an older build is a different case and is not supported: see
+[Release Scope](Release-Scope.md#03--downgrading-a-palace-that-03-has-written-to).
+
+### A 0.2 client with a 0.3 server
+
+Every call a 0.2 client makes works as before. What the client can notice:
+
+- **Search.** A result's `provenance` is in [provenance format 1](Provenance.md#the-object-format-1);
+  the client passes it through unchanged. The server applies its own corrections to search,
+  so the client gets the corrected results, without the `replaces` and `retracted` members,
+  which it does not know.
+- **Replicas.** A `write: both` add from a 0.2 client names no origin, so the server records
+  itself as the palace where the content was first filed.
+- **Change feed.** Cursors look like `cs1:<seq>`; the client passes them back unchanged. A
+  cursor saved before the server was upgraded is read as a `since` time, which can deliver
+  some events again and never skips one. The feed can carry three event types the client has
+  not seen before: `drawer_corrected`, `drawer_correction_withdrawn` and `drawer_moved`. See
+  [the change feed](#the-change-feed-get-v1changes).
+- **Corrections and moves.** A 0.2 client has no tool for either.
+
+### A 0.3 client with a 0.2 server
+
+Everything 0.2 has works. Each 0.3 feature the server lacks is refused with an error that
+names it, or is left out; none is silently dropped.
+
+| 0.3 feature | Against a 0.2 server |
+|---|---|
+| `agentpalace_correct_drawer`, `agentpalace_move_drawer` | Refused before anything is sent, with an error that names the missing capability. In a `write: both` wing a remote known to lack the capability is refused before anything is stored locally. See [corrections](#drawer-corrections-drawer_corrections_v1) and [moves](#drawer-moves-drawer_moves_v1). |
+| An add with `source_author` or `source_refs` | Refused, because the server would drop the attribution. A remote-only add fails with `InvalidParams`. A `write: both` add fails up front when the remote is known to lack `provenance_v1`; otherwise the replication worker records `CapabilityMissing` as a terminal failure at delivery. |
+| An add without those members, KG writes, deletes, mining | Work. A replica is sent without `origin_palace_id` and `origin_filed_at`, so the server is its origin. See [replica origin](#replica-origin-replica_origin_v1). |
+| Search | Works. The server's results pass through uncorrected, and their provenance is what [following provenance across hops](Provenance.md#following-provenance-across-hops) describes for an older remote. |
+| `agentpalace_get_drawer` | Works: the fallback to a remote uses `GET /v1/drawers/{id}`, which 0.2 serves. |
+| Change feed | Works with the server's older cursors. That remote's `resume_cursor` is `null`, and its feed is not in commit order. |
 
 ## Troubleshooting
 

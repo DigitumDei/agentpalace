@@ -280,6 +280,18 @@ Behavior:
     before 0.3 print `unknown`.
 
   None of these lines is authorization.
+- Drawer corrections (issue #156, filed with MCP `agentpalace_correct_drawer`) apply as they do
+  in MCP `agentpalace_search`: a corrected drawer is replaced by its current account, which is
+  printed once and says what it stands for with one line per matched drawer after its `ID:`
+  line, `      replaces <drawer_id> (<kind>)`, where kind is `superseded` or `corrected`. A
+  match whose body changed after it was corrected is printed as itself with
+  `      Correction: <kind> by <correction_id> (target changed since; shown as itself)`, and
+  one whose replacement drawer was deleted is printed as itself with
+  `      Replacement missing: <correction_id>`. Retracted matches are not printed as results;
+  they are listed after them under
+  `  Retracted matches (withdrawn by a correction; bodies not shown):` as
+  `  retracted <drawer_id> (<wing> / <room>): <reason>`. Swaps and drops can print fewer
+  results than `--results`. The CLI has no command that files or withdraws a correction.
 - In low-CPU mode, the requested result count is clamped to the effective low-CPU search limit.
 - Search fails with a non-zero result if no palace exists at the resolved palace path.
 - With a branch view selected, each canonical row whose `(wing, source_file)` is also present
@@ -386,6 +398,8 @@ Flags:
   Comma-separated subset of tool keys to limit setup to: `claude,codex,gemini,opencode,copilot,antigravity,jules`.
 - `--no-model-warmup`
   Skip the embedding-model warm-up and offline startup check entirely. For air-gapped operators who stage the model cache themselves.
+- `--mcp-profile <memory|coordination|full>` default: `full`
+  MCP tool profile to register (see `serve --mcp-profile`). With `memory` or `coordination`, every registration that setup writes or runs, and its `--dry-run` text, launches `agentpalace serve --stdio --mcp-profile <name>`. With `full` or no flag, registrations and dry-run text are the same as in earlier releases (`agentpalace serve --stdio`). Any other value is a usage error (exit code 2).
 
 Behavior:
 - Under WSL, PATH-based detection for `claude`, `codex`, `gemini`, `opencode`,
@@ -395,11 +409,12 @@ Behavior:
   methods.
 - Per-tool mechanism (verified against each tool's official docs):
   - **claude / codex / gemini** — registered via the tool's own CLI (`claude mcp add --scope user`, `codex mcp add`, `gemini mcp add -s user`), at user/global scope. Requires the tool's binary on `PATH`. Idempotent: an existing `agentpalace` server is detected and left as-is. The binary is invoked by its resolved path (including the npm `.cmd` shim on Windows), so arguments — including the MCP path — are passed as real argv entries rather than re-parsed by `cmd.exe`.
-  - **opencode** — merges a `mcp.agentpalace` entry (`type: "local"`, command as a single-element array) into `~/.config/opencode/opencode.json` (XDG path, the same on Windows).
+  - **opencode** — merges a `mcp.agentpalace` entry (`type: "local"`, `command` an array of the executable followed by its arguments) into `~/.config/opencode/opencode.json` (XDG path, the same on Windows).
   - **copilot** — merges a `mcpServers.agentpalace` entry into `~/.copilot/mcp-config.json`.
   - **antigravity** — merges a `mcpServers.agentpalace` entry into both `~/.gemini/config/mcp_config.json` and `~/.gemini/antigravity-cli/mcp_config.json` (the config location differs across Antigravity versions; writing both is harmless). Detection keys off the antigravity-owned `~/.gemini/antigravity-cli/` directory (not the bare `~/.gemini/config/`, which is shared with the Gemini CLI).
   - **jules** — reported as unsupported and skipped: it is a cloud agent that only allows a curated set of remote MCP integrations configured in its web UI, so it cannot run a local stdio server.
 - JSON merges preserve all other keys and are idempotent (re-running reports "already configured"). If an existing config file is not valid JSON, setup refuses to clobber it and reports a failure for that tool.
+- Re-running setup with a different `--mcp-profile` does not change an existing `agentpalace` registration. Claude, Codex, and Gemini report it as already registered and run no command. The JSON merges keep the existing `args` (for opencode, the existing arguments after the executable), so the old profile stays. To change the profile, remove the registration (for example `claude mcp remove agentpalace`, or delete the `agentpalace` entry from the JSON file) and run setup again. A legacy `agentpalace-mcp` launcher that setup migrates gets the arguments of the profile given.
 - Tools that are not installed are skipped with a note. Tool registration is best-effort across tools; per-tool status is shown in the summary.
 - Embedding-model warm-up (unless `--dry-run` or `--no-model-warmup`):
   1. Initialises a download-enabled provider so missing model assets are fetched on a fresh machine (a no-op on a warm cache). The profile and cache are resolved the same way `agentpalace serve --stdio` resolves them at startup.
@@ -464,6 +479,22 @@ Flags:
 - `--token-file <PATH>`
   Path to the bearer-token JSON file. Default: `server.token_file` from
   `config.json`, falling back to `~/.agentpalace/server_tokens.json`.
+- `--mcp-profile <memory|coordination|full>` default: `full`
+  Which MCP tools this server offers, over stdio and over HTTP `/mcp`. `memory`
+  offers drawers, search, diary, wake-up, the knowledge graph, the palace graph,
+  the change feed, identity, lineage, self-observations, migration records and the
+  AAAK spec. `coordination` offers tasks, messages, artifacts, results,
+  coordination events and wings, skills, delegation telemetry, and the A2A and MCP
+  Tasks tools. Both offer `agentpalace_status`, `agentpalace_remote_auth_start` and
+  `agentpalace_remote_auth_status`. `full` offers every tool and is the surface of a
+  server started without the flag. The per-tool list is in
+  [Release Scope](Release-Scope.md#mcp-capability-profiles). `tools/list` returns
+  only the profile's tools, in the usual order. A `tools/call` for a tool outside the
+  profile gets the same JSON-RPC error as a name that is not a tool (`-32601`,
+  `Unknown tool: <name>`) and does no work. The profile does not change the
+  federation REST routes or what the server loads at startup: every profile opens
+  the same storage and embedding model. Any other value is a usage error (exit
+  code 2). There is no config field or environment variable for the profile.
 
 Behavior:
 - The token file is a JSON array of objects, each with `token`, `name`, and
@@ -502,4 +533,5 @@ registrations are migrated while preserving their environment and other settings
 JSON-based integrations are merged idempotently. Custom client launchers must use
 `agentpalace` with arguments `["serve", "--stdio"]`. Existing running MCP processes
 continue until the client restarts. `--mcp-path` overrides the executable path;
-setup always adds `serve --stdio`.
+setup always adds `serve --stdio`, followed by `--mcp-profile <name>` when
+`--mcp-profile memory` or `--mcp-profile coordination` is given.

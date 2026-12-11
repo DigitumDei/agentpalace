@@ -28,6 +28,18 @@ From 0.3 every newly written drawer stores provenance in the drawer table's null
 `filed_at` is the new mining time. That is not a statement that their content was checked
 again.
 
+**Members a build does not know.** The stored object can gain members in a later release. A
+build keeps every top-level member it does not know: the row is read, and when the row is
+written back (a move, a diary update, a knowledge-graph invalidation) those members are
+written back unchanged. The build gives them no meaning and does not report them on any
+result. This is what lets 0.3 open a palace that a later release has written to. Two limits:
+
+- Only top-level members are kept. An unknown member nested inside a known one (for example
+  inside `creator` or `federated_original`), or an unknown value of a known member, still
+  fails the read of that row. A later release that must stay readable by 0.3 adds stored
+  members at the top level.
+- Releases before 0.3 that read `provenance_json` reject unknown members.
+
 The palace's stable ID lives in the SQLite `config` table under the key `palace_id`. It is a
 UUIDv4 created with `INSERT OR IGNORE` the first time any binary opens the palace and never
 rewritten. A copied palace keeps its ID.
@@ -35,20 +47,31 @@ rewritten. A copied palace keeps its ID.
 ### Operational self-continuity records
 
 Self-continuity data is operational state, not mined vector content. Migration
-`0009_agent_lineages` creates four tables in `storage.sqlite3`:
+`0009_agent_lineages` creates four tables in `storage.sqlite3`; migration
+`0016_provisional_self_observations` rebuilds the two observation tables to add the
+`provisional` status and the `expires_at` column:
 
 | Table | Purpose |
 |---|---|
 | `agent_lineages` | Stable provider-neutral lineage identity, description, default selection, and optimistic revision. A partial unique index permits only one default lineage. |
-| `self_observations` | Candidate, promoted, superseded, or retired observations with scope, behavioral consequence, confidence, evidence, counterevidence, runtime metadata, and revision. |
+| `self_observations` | Candidate, provisional, promoted, superseded, or retired observations with scope, behavioral consequence, confidence, evidence, counterevidence, runtime metadata, revision, and `expires_at`. A `CHECK` requires `expires_at` on every provisional row and forbids it on candidate and promoted rows; retired and superseded rows keep whatever they had. |
 | `self_observation_reviews` | Append-only review history recording each status transition, reviewer, reason, revision, and time. |
 | `lineage_migrations` | Evidence-backed records of continuity and change across model or harness transitions. |
 
 Foreign keys keep observations and migrations attached to an existing lineage.
-Promoting a candidate that names `supersedes_observation_id` updates the old
-observation and writes both review records in the same SQLite transaction.
-Lineage writes and observation reviews use expected revisions; conflicts make no
-change and return the actual revision to the MCP caller.
+Promoting an observation that names `supersedes_observation_id` updates the old
+(promoted or provisional) observation and writes both review records in the same
+SQLite transaction; an old observation that is already retired is left unchanged. Lineage writes and observation reviews use expected revisions;
+conflicts make no change and return the actual revision to the MCP caller. A review
+takes the write lock before it reads, so of two concurrent reviews of one observation
+the second waits, sees the first one's revision, and is refused with it.
+
+A provisional observation's `expires_at` is its proposal time plus 14 days, stored when
+it is proposed and cleared when it is promoted. Expiry is evaluated against the current
+time whenever a packet is compiled: no background job runs, and an expired row keeps
+status `provisional` until it is reviewed. Migration 0016 copies every existing row with
+its status, revision and timestamps unchanged and `expires_at` NULL, so no historical
+candidate becomes active.
 
 These records are compiled with `identity.txt` at read time. They do not add rows
 to LanceDB, do not require embeddings, and are not federated. See
@@ -58,7 +81,7 @@ semantics.
 ### Change log
 
 The `change_log` SQLite table records one row per write event (`drawer_added`,
-`kg_fact_added`, and so on) and backs `GET /v1/changes`, wake-up's recent changes and
+`drawer_moved`, `kg_fact_added`, and so on) and backs `GET /v1/changes`, wake-up's recent changes and
 `agentpalace_get_changes_since`. Migration `0013_change_log_commit_sequence` rebuilds it
 with `seq INTEGER PRIMARY KEY AUTOINCREMENT`, a commit sequence that SQLite assigns in
 commit order, ahead of the existing columns (`change_id` unique, `event_type`,
@@ -66,7 +89,71 @@ commit order, ahead of the existing columns (`change_id` unique, `event_type`,
 their old implicit `rowid` as `seq`, so their order is unchanged, and both indexes
 (`idx_change_log_occurred_at`, `idx_change_log_operation_event`) are recreated. The
 federated feed pages by `seq`; `occurred_at` is when the write's request started and is
-used for display and `since` filters only. Nothing deletes from the table.
+used for display, `since` filters, and the timestamp order of `agentpalace_get_changes_since`
+(local half) and wake-up's recent changes. Nothing deletes from the table.
+
+`occurred_at` is stored as UTC with a fixed nine-digit fraction, for example
+`2026-06-01T10:00:00.500000000Z`, and every `since` bound is encoded the same way before
+comparing, because these queries compare and sort the column as text. Earlier releases wrote
+RFC 3339 with a variable-width fraction (none when the nanoseconds were zero, trailing zeros
+trimmed otherwise), whose text order is not time order within a second (issue #215).
+Migration `0015_change_log_fixed_width_occurred_at` rewrites existing rows into the fixed form
+in one `UPDATE` at open: the fraction digits are kept and right-padded with zeros, so each
+instant is unchanged, and rows already in the fixed form are skipped. A value that is not
+RFC 3339 in the shape the encoder writes is left as it is. The fixed form is still RFC 3339, so
+older binaries read it.
+
+### Ingest runs and failed writes
+
+Every drawer write that goes through `StorageEngine::commit_ingest` (MCP add, hub writes,
+replicated ingest, `mine`) first records a `pending` row in `ingest_runs` with one manifest
+entry per drawer, then writes the drawers to LanceDB, then marks the run `committed`. A
+committed run's manifest is what reconcile treats as the drawer's owner.
+
+A LanceDB write has three steps: checks (embedding dimensions, the existing-ID lookup, the
+duplicate check, an `Overwrite` delete, building the record batch), the `add` call, and index
+maintenance on the scalar and vector indexes. What a failure does depends on the step
+(issue #218):
+
+- **Index maintenance fails after the `add`.** The rows are written, so the write succeeds
+  and the run commits. The error is logged as a warning (`drawer rows were added but index
+  maintenance failed`); the next write, or `ensure_schema` at the next open, retries it.
+  `DuplicateStrategy::Ignore` runs no index maintenance.
+- **The `add` call fails under `DuplicateStrategy::Error`.** The `add` may have made rows
+  visible before failing, so the rows stored under the request's drawer IDs are read back and
+  checked against the requested drawers, not just their IDs: each must have the requested
+  content hash, wing, room, source file and `added_by` (a writer racing between the duplicate
+  check and the `add` can store a different drawer under the same ID).
+  - Every requested drawer stored and every row matching: the run commits and the write
+    succeeds, with a warning (`drawer add reported an error but wrote every row; committing
+    its ingest run`).
+  - Nothing stored: the run is marked `failed` and the caller gets the error.
+  - Only some stored, a row that does not match, or the read fails: the run is marked `failed`
+    and the caller gets the error, with a warning naming the IDs found (`drawer add failed
+    after writing some rows`), the mismatching IDs (`rows under its IDs are not the requested
+    drawers`), or the read error. Rows already stored stay in LanceDB and stay visible to
+    search and the duplicate check; nothing prunes them. Remove them by ID if unwanted.
+- **A check fails before the `add`, or the `add` fails under `Ignore` or `Overwrite`.** The
+  run is marked `failed` with the error as `failed_reason`, as before.
+
+Diary writes (`StorageEngine::commit_diary_ingest`, used by `agentpalace_diary_write` with
+`DuplicateStrategy::Error`) follow the same rules for their single drawer. An index failure
+after the `add`, or a failed `add` whose row is stored and matches, commits the run and keeps
+the diary summary. Any other failure deletes the summary written with the run, marks the run
+`failed` and returns the error. Unlike other failed runs, a stale failed diary run is pruned
+at open: its drawer, if no committed run lists it, and any leftover summary are removed and the
+run moves to `finalized`.
+
+No write error leaves a run `pending`. Reconcile, at open, prunes only the drawers of stale
+`pending` runs (interrupted writes) and of stale `failed` diary runs, and never a drawer that
+a committed run lists. It does not prune other failed runs, for two reasons. A run that failed
+its duplicate check names a drawer that already existed, possibly a legacy or imported drawer
+that no committed run lists, and pruning by that run would delete it. And the MCP and server
+add paths' duplicate search reads LanceDB and sees every stored row whatever its run's state,
+so a retry after a failed
+add is refused as a duplicate of the leftover row; pruning that row later would lose content
+the caller believes is stored. See [Operator Standard](Operator-Standard.md) for the stale
+cutoff and the log lines.
 
 ### Drawer corrections
 
@@ -118,8 +205,90 @@ a later attempt under another run is a committed manifest entry and survives.
 **Events.** A commit appends `drawer_corrected` (`entity_id` the correction ID, `actor` the
 asserted agent) with details `wing`, `room`, `kind`, `correction_id`, `targets` and
 `replacement` (null for a retraction). A withdrawal appends `drawer_correction_withdrawn` with
-`wing`, `room`, `correction_id` (the withdrawal's ID), `withdraws`, `targets` and `replacement`.
-Both carry `<idempotency_scope>:<operation_id>` as the event's `operation_id`.
+`wing`, `room`, `kind` (the withdrawn correction's kind), `correction_id` (the withdrawal's ID),
+`withdraws`, `targets` and `replacement`. Both carry `<idempotency_scope>:<operation_id>` as the
+event's `operation_id`.
+
+**Derived operation IDs.** When the MCP tool is called without an `operation_id`, it uses
+`derived:<request hash>`: for a correction, the same hash `begin_correction` stores (kind, wing,
+sorted targets, expected heads, trimmed reason, `valid_to`, and the replacement's room and
+content hash, but not its proposed drawer ID); for a withdrawal, the hash of the withdrawn
+correction ID, its wing and the trimmed reason. An identical retry therefore replays or resumes rather than
+filing twice. Callers may not supply an ID with the `derived:` prefix. `correction_by_operation`
+looks a row up by `(actor scope, operation_id)` including pending rows, so a resumed attempt can
+exclude its own pinned replacement from the exact-copy check.
+
+### Moving a drawer
+
+`StorageEngine::move_drawer`, behind the MCP tool `agentpalace_move_drawer` (issue #88), moves
+one drawer to another wing and/or room. It reads the row in every view, sets `wing` and `room`
+and writes the row back with `replace_drawer`, the update-only `merge_insert` on `id` that
+`diary_update` uses: one table version, never an insert and never delete-then-add, so the drawer
+is in exactly one wing at every moment. A row that vanished between the read and the write is
+reported `not_found` and nothing is inserted. A drawer already in the requested wing and room is
+not written at all.
+
+Moves on one storage engine are serialized, so each move's read, checks and write form one
+decision against other moves. A caller that authorized the move against the drawer's current
+wing (the federation server's `POST /v1/drawers/moves`) passes that wing as `expected_wing`. A
+drawer no longer in that wing is then reported `not_found` and left where it is, and the write
+itself is a conditional merge (`target.wing = <expected wing>`), so a writer outside this
+engine cannot slip a move in between either. A refused conditional merge changes no row,
+although LanceDB may still record an empty table version. A move between two `write: both`
+wings also passes the room it read as `expected_room`, so the condition becomes
+`target.wing = <wing> AND target.room = <room>`. A drawer whose room changed in between,
+for example through another process on the same palace, is reported `not_found` too. Other
+local moves pass no expected place.
+
+**What a move changes.** Only the `wing` and `room` columns. The drawer keeps its ID, content,
+content hash, embedding, `filed_at`, `added_by`, `source_file`, stored provenance and every other
+column; nothing is re-embedded and no provenance history entry is added (the change events below
+are the record of the move). A drawer ID is opaque: the wing and room spelled inside a generated
+ID (`drawer_<wing>_<room>_...`) are where the drawer was first filed, not where it is now. No code
+derives a drawer's place from its ID; every read uses the row's `wing` and `room` columns.
+
+**What a move does not touch, and why it need not.** Ingest run manifests list drawer IDs,
+source files and content hashes, not places, and reconcile matches committed drawer IDs, so a
+move followed by reconcile leaves the drawer in its new wing. The knowledge graph links facts to
+`source_drawer_id` only, and the palace graph and tunnels are derived from the stored rows at
+read time. Search indexes are maintained by LanceDB on the update. Mutation receipts and outbox
+operations are not rewritten: a completed receipt replays its original response, which names the
+wing at the time of that write. A drawer's queued add still names the wing it was filed in; a
+move between two `write: both` wings queues its own `drawer_move` operation, ordered after that
+add, which moves the remote copy (see [Federation.md](Federation.md#drawer-moves-drawer_moves_v1)).
+
+**Refusals.** Nothing is written when a move is refused:
+
+- `not_found`: no such drawer in the local palace;
+- `target_not_movable`: a diary entry (`ingest_mode` `diary`, the `diary` room, or the
+  `wing_agents` wing; its `diary_summaries` row belongs to the entry), or a mined, imported or
+  source-backed drawer (an `ingest_mode` other than `mcp` or `federation_write`, which is the
+  correction code's mined-target rule, or any locator or view metadata), which the next mining
+  run would recreate in its old place. Branch-view rows are mined rows and are refused;
+- `drawer_in_correction`: the drawer is a target or the replacement of a pending correction, or of
+  a committed correction with no committed withdrawal. Committed correction records store their
+  wing and room and never change, so moving such a drawer would leave them wrong. A drawer whose
+  correction was withdrawn moves. The check and the LanceDB write are not one transaction; a
+  correction begun between them is not seen;
+- a destination in the `diary` room or the `wing_agents` wing, which hold diary entries only.
+
+**Events.** After the write, one SQLite transaction appends two `drawer_moved` events, both with
+`entity_id` the drawer ID and `actor` the caller-asserted `moved_by` (default `mcp`): one with
+details `{"wing": <old wing>, "room": <old room>, "direction": "out"}` and one, stamped one
+nanosecond later because a change ID is the event time plus the entity, with the new wing and room
+and `"direction": "in"`. Each names only its own side, so a reader scoped to one wing does not
+learn the other wing's name from the change feed (the drawer ID itself still spells the wing it
+was first filed in). A move made through the federation server's `POST /v1/drawers/moves` adds
+`by` to both events' details: the authenticated owner, the token as credential and the asserted
+agent. If appending the events fails, the move stands and the tool reports success with a
+`warning`; a crash between the LanceDB write and that transaction leaves a moved drawer with no
+events.
+
+A move never changes which palaces hold a drawer: across federated wings it is supported only
+when both wings are stored in the same palaces, and the federation server runs this same storage
+move for `POST /v1/drawers/moves` (see
+[Federation.md](Federation.md#drawer-moves-drawer_moves_v1)). Moves have no CLI command, and there
+is no wing-level rename: a wing is migrated by moving its drawers one at a time.
 
 ### Diary entry timespans
 
@@ -141,6 +310,41 @@ rewrites both; the reverse order would leave a new body with stale metadata that
 retry would treat as a no-op.
 The entry's `diary:<id>` ingest manifest keeps the original content hash; reconcile
 matches committed drawer ids, not hashes.
+
+### Palace graph snapshot
+
+The palace graph behind `agentpalace_traverse`, `agentpalace_find_tunnels` and
+`agentpalace_graph_stats` (issue #132) is derived from the canonical view of the drawers table
+(branch-view `projects-branch` rows excluded, as for search), reading only the `wing`, `room`,
+`hall`, `date` and `ingest_mode` columns; bodies and embeddings are never read. A room is
+`mined` when every drawer in it has ingest mode `projects` or `projects-branch`
+(`agentpalace_core::REPOSITORY_MINED_INGEST_MODES`), otherwise `curated`.
+
+The derived snapshot is persisted in the `graph_documents` SQLite table under the key
+`palace_graph:v1` as `{ "format": 2, "data_version": "...", "snapshot": { ... } }`. No
+migration adds it: the table already existed. `data_version` is the drawers table's data
+version, `lance:v<table version>:t<commit time in nanoseconds>`, read from the latest committed
+LanceDB manifest. Every committed write (add, delete, move or replace, diary write or update,
+mining, prune) creates a new table version, so the token changes. The commit time is part of
+the token so that a drawers table rebuilt from scratch, whose version numbers start again, never
+matches an older document.
+
+On each graph tool call the MCP server reads the current data version and then:
+
+1. uses its in-memory snapshot if that was derived or loaded for exactly this version;
+2. otherwise uses the persisted document if it has `format` 2 and exactly this `data_version`;
+3. otherwise derives the graph, keeps it in memory, and overwrites the persisted document.
+
+The version is read before deriving. A write that lands during a derivation can only make the
+snapshot newer than the version it is filed under, and that version is never current again, so
+a snapshot is never served for data it does not describe. This holds across processes: a server
+whose in-memory snapshot predates another process's write sees a new version and re-derives
+(or loads the document the other process persisted for that version). Index optimisation,
+compaction and version pruning may create a table version without changing rows; the next
+graph call then re-derives once. A document written by an older build (a bare snapshot with no
+`format` or `data_version`) is ignored and replaced. A failure to read or write the document is
+logged as `WARN palace graph snapshot persistence failed` and never fails the tool call. A
+drawer store that cannot report a data version derives the graph on every call.
 
 ### Locator fields
 

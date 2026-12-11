@@ -4,7 +4,11 @@ mod auth;
 mod federation;
 mod maintenance;
 mod metrics;
+mod profiles;
 mod replication;
+mod wake_up_budget;
+
+pub use profiles::{McpProfile, UnknownMcpProfile};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -23,9 +27,9 @@ use agentpalace_config::{
     WriteTarget,
 };
 use agentpalace_core::{
-    DIARY_HALL, DIARY_ROOM, DIARY_SUMMARY_MAX_CHARS, DIARY_TOPIC_PREFIX, DrawerId, DrawerRecord,
-    EmbeddingProfile, Freshness, PersistedProvenance, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery,
-    WingId,
+    AgentAttribution, DIARY_HALL, DIARY_ROOM, DIARY_SUMMARY_MAX_CHARS, DIARY_TOPIC_PREFIX,
+    DrawerId, DrawerRecord, EmbeddingProfile, Freshness, OwnerIdentity, PersistedProvenance,
+    RecordProvenance, RoomId, SHARED_AGENT_DIARY_WING, SearchQuery, WingId, resolve_records,
 };
 use agentpalace_core::near_duplicate::{DuplicateCandidate, IncomingDrawer, classify_duplicate};
 use agentpalace_embeddings::{
@@ -40,24 +44,40 @@ use agentpalace_federation::{
     NewTaskResultRequest as WireNewTaskResultRequest, TaskLeaseRequest, TransitionTaskRequest,
 };
 use agentpalace_graph::{
-    AddFactRequest, EntityKind, KnowledgeGraphRuntime, PalaceGraphSnapshot, QueryDirection,
-    derive_palace_graph_from_store, find_tunnels, traverse_graph,
+    AddFactRequest, EntityKind, KnowledgeGraphRuntime, PalaceGraphCache, PalaceGraphSnapshot,
+    QueryDirection, TraverseOptions, clamp_traverse_limit, find_tunnels, palace_graph_stats,
+    traverse_graph,
 };
 use agentpalace_mcp_tasks::{
     CreateTaskResult, McpTaskStatus, McpTasksError, NewTaskInputs as McpTasksNewTaskInputs,
     create_task_result_to_new_task, envelope_artifact as mcp_tasks_envelope_artifact,
     map_inbound_task_status, task_to_detailed_task,
 };
-use agentpalace_search::{SearchRuntime, SearchRuntimePolicy};
+use agentpalace_search::{
+    CorrectedSearch, RejectionWording, SearchRuntime, SearchRuntimePolicy, correction_markers,
+    correction_rejection_json, correction_response_json, drawer_correction_members,
+    withdrawal_response_json,
+};
+use agentpalace_storage::{
+    BeginCorrection, CompleteCorrection, CorrectionActor, CorrectionKind,
+    CorrectionRecord, CorrectionRejection, CorrectionState, DERIVED_OPERATION_ID_PREFIX,
+    DrawerCorrectionStore, MAX_CORRECTION_OPERATION_ID_BYTES, MAX_CORRECTION_REASON_BYTES,
+    MAX_CORRECTION_TARGETS, NewCorrection, NewWithdrawal, ProposedReplacement,
+    TargetWing, WithdrawCorrection, correction_idempotency_scope, derived_correction_operation_id,
+    derived_withdrawal_operation_id,
+};
+use agentpalace_storage::{
+    DrawerMove, MoveDrawerOutcome, MoveRejection, NotMovableReason, not_movable_reason,
+};
 use agentpalace_storage::{
     AgentLineageRecord, ChangeEvent, ChangeLogStore, CoordinationCursor, CoordinationStore,
     CoordinationVisibility, DelegationStore, DiaryStore, DrawerFilter, DrawerStore,
     DuplicateStrategy, ImportedTask, IngestCommitRequest, LineageMigrationRecord,
     MAX_PAYLOAD_BYTES, NewArtifact, NewCheckpoint, NewMessage, NewOutboxOperation, NewSkill,
     NewSkillOutcome, NewSpan, NewTask, NewTaskResult, ONLY_OWNER_MAY_TRANSITION, OutboxOperation,
-    OutboxState, OutboxStore, RevisionedWrite, SelfModelStore, SelfObservationRecord,
-    SelfObservationScope, SelfObservationStatus, SkillScope, SkillStatus, SkillStore, SpanStatus,
-    StopReason, StorageEngine, TaskState,
+    OutboxState, OutboxStore, PROVISIONAL_OBSERVATION_TTL, RevisionedWrite, SelfModelStore,
+    SelfObservationRecord, SelfObservationScope, SelfObservationStatus, SkillScope, SkillStatus,
+    SkillStore, SpanStatus, StopReason, StorageEngine, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -83,6 +103,12 @@ use replication::expect_applied;
 // **Routable — uses `resolve_route()` per wing/room:**
 //   Search, ListWings, ListRooms, GetTaxonomy, Status, CheckDuplicate,
 //   AddDrawer
+//
+// **CorrectDrawer — resolves its targets' route, local writes only (issue #156 PR 2):**
+//   CorrectDrawer resolves the write route of its targets' wing and room. A local route
+//   corrects in the local palace; a route that writes to a remote (`remote`, or
+//   `write: both`) is refused with nothing stored, until PR 3 adds the remote path.
+//   Search swaps corrected local hits only; remote hits pass through unchanged.
 //
 // **DeleteDrawer — ID-based local deletion with remote fallback:**
 //   DeleteDrawer is NOT a dual-write or write-routed operation. It deletes by
@@ -122,7 +148,8 @@ use replication::expect_applied;
 //   DiaryWrite, DiaryRead, DiaryUpdate, WakeUp, GetChangesSince, Traverse, FindTunnels,
 //   GraphStats, IdentityRead, IdentityUpdate, LineageSet,
 //   SelfObservationPropose, SelfObservationReview, IdentityPacket,
-//   MigrationRecord, GetAaaKSpec, CoordinationEventGet. Skill and delegation
+//   MigrationRecord, GetAaaKSpec, CoordinationEventGet, GetDrawer (reads the local
+//   palace's drawer and correction history only, issue #156 PR 2). Skill and delegation
 //   tools (SkillPropose..SkillReviews, DelegationSpanStart..DelegationTrace)
 //   are local-only too — they are not federated in this phase. The A2A and
 //   MCP Tasks protocol-adapter tools (issue #102 Stages 9-10: A2aAgentCard,
@@ -177,6 +204,9 @@ const DUPLICATE_SEARCH_LIMIT: usize = 5;
 // are interleaved across wings, but stops collecting as soon as the limit is met.
 const WAKE_UP_PROJECT_SEARCH_MULTIPLIER: usize = 20;
 const WAKE_UP_PROJECT_MIN_SEARCH_LIMIT: usize = 50;
+/// Default `failure_limit` for `agentpalace_status`: how many of the newest terminal
+/// replication failures `replication.recent_terminal_failures` lists.
+const STATUS_DEFAULT_FAILURE_LIMIT: usize = 10;
 /// Lease granted when `agentpalace_mcp_tasks_update` has to bridge a `Pending` task into
 /// `Running` on the caller's behalf, in seconds. The MCP Tasks extension has no lease concept,
 /// so a caller that never passes `lease_seconds` still needs one; the caller can renew it with
@@ -287,6 +317,9 @@ enum ToolName {
     CheckDuplicate,
     AddDrawer,
     DeleteDrawer,
+    MoveDrawer,
+    CorrectDrawer,
+    GetDrawer,
     DiaryWrite,
     DiaryRead,
     DiaryUpdate,
@@ -341,7 +374,7 @@ enum ToolName {
 }
 
 impl ToolName {
-    fn all() -> [Self; 72] {
+    fn all() -> [Self; 75] {
         [
             Self::WakeUp,
             Self::Status,
@@ -364,6 +397,9 @@ impl ToolName {
             Self::CheckDuplicate,
             Self::AddDrawer,
             Self::DeleteDrawer,
+            Self::MoveDrawer,
+            Self::CorrectDrawer,
+            Self::GetDrawer,
             Self::DiaryWrite,
             Self::DiaryRead,
             Self::DiaryUpdate,
@@ -441,6 +477,9 @@ impl ToolName {
             Self::CheckDuplicate => "agentpalace_check_duplicate",
             Self::AddDrawer => "agentpalace_add_drawer",
             Self::DeleteDrawer => "agentpalace_delete_drawer",
+            Self::MoveDrawer => "agentpalace_move_drawer",
+            Self::CorrectDrawer => "agentpalace_correct_drawer",
+            Self::GetDrawer => "agentpalace_get_drawer",
             Self::DiaryWrite => "agentpalace_diary_write",
             Self::DiaryRead => "agentpalace_diary_read",
             Self::DiaryUpdate => "agentpalace_diary_update",
@@ -495,15 +534,24 @@ impl ToolName {
         }
     }
 
+    /// Look a tool up by name. Walks the whole list without an early exit, so a hit and a miss
+    /// cost the same number of comparisons (see `profiles::resolve_offered_tool`).
     fn from_name(name: &str) -> Option<Self> {
-        Self::all().into_iter().find(|tool| tool.as_str() == name)
+        let mut found = None;
+        for tool in Self::all() {
+            let matches = tool.as_str() == name;
+            if matches && found.is_none() {
+                found = Some(tool);
+            }
+        }
+        found
     }
 
     fn definition(self) -> ToolDefinition {
         match self {
             Self::WakeUp => ToolDefinition {
                 name: self.as_str(),
-                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since.",
+                description: "Wake up into the palace. Returns the identity constitution, the MCP-bound or palace-default lineage's compiled identity packet, palace status, recent palace changes, current project history when provided, and recent diary entries across all agents. Lineage selection is fixed by server configuration and cannot be supplied by the model. If a configured binding is missing, wake-up uses the palace default and includes creation guidance in the response. Pass the current model and harness so engine-specific observations are filtered correctly. When federation is active the response also includes `remote_changes`: a per-remote map of change events from the last 24 hours (each event carries `origin: \"remote:<name>\"`), unreachable remotes appear as `{ \"unreachable\": true, \"error\": \"...\" }`, and a `next_cursor` (non-null while more pages exist) and `resume_cursor` (always set by remotes advertising `changes_commit_order`) are provided per remote for continuation via agentpalace_get_changes_since. BOUNDED RESPONSE: the whole response targets `budget_bytes` (default 16384, clamped to 4096..262144), measured as the UTF-8 bytes of the pretty-printed JSON text this tool returns, and reported in a top-level `budget` object (`limit_bytes`, `used_bytes`, `mandatory_bytes`, `over_budget`, and per-section `bytes`/`returned`/`omitted`). Identity, identity packet, protocol and AAAK text, and palace_id are never trimmed; if they alone exceed the budget they are returned whole with every other section at its floor and `over_budget: true`. Caps apply first: the diary keeps the newest max(diary_max, diary_limit) entries, status.wings the 30 largest wings, and terminal replication failures are grouped by remote and error (each group is its newest operation plus `count` and `newest_failed_at`, at most 5 groups); a latest change already shown under current_project is not repeated. Then whole entries are dropped, oldest first, from remote_changes, latest_changes, failure groups, status.wings, current_project.changes and finally the diary, never below the floors: the 3 newest current_project.changes, the 10 largest wings, and the diary_limit minimum. Each section that dropped entries carries an omission object (`diary.omitted`, `current_project.omitted`, `latest_changes_omitted`, `remote_changes_omitted`, `status.wings_omitted`, `status.replication.recent_terminal_failures_omitted`) with `count` and `retrieve`: the tool and exact arguments that return what was dropped (a change section's object adds `complete: false` when that call cannot reach every dropped event; page on with agentpalace_get_changes_since). Trimming never changes stored data. Earlier releases returned every diary entry in the window; pass larger `budget_bytes` and `diary_max` for a larger briefing.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -514,8 +562,10 @@ impl ToolName {
                         "include_candidates":{"type":"boolean","description":"Include unreviewed self-observation candidates in a separate section (default false)"},
                         "latest_limit":{"type":"integer","description":"Max recent changes across the whole palace (default 8)"},
                         "project_limit":{"type":"integer","description":"Max recent changes for the current project wing (default 8)"},
-                        "diary_limit":{"type":"integer","description":"Minimum recent diary entries across all agents (default 10; wake-up also includes every entry since diary_since)"},
-                        "diary_since":{"type":"string","description":"Return wake-up diary entries filed at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"}
+                        "diary_limit":{"type":"integer","description":"Minimum recent diary entries across all agents (default 10, at most 25); the window is every entry since diary_since plus older ones up to this minimum, capped by diary_max and the budget but never below this minimum"},
+                        "diary_since":{"type":"string","description":"Return wake-up diary entries filed at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"},
+                        "diary_max":{"type":"integer","description":"Most diary entries returned (default 20, clamped to 1..100); the effective cap is max(diary_max, diary_limit)"},
+                        "budget_bytes":{"type":"integer","description":"Target size of the whole response in bytes of the returned JSON text (default 16384, clamped to 4096..262144)"}
                     }
                 }),
             },
@@ -531,8 +581,13 @@ impl ToolName {
             },
             Self::Status => ToolDefinition {
                 name: self.as_str(),
-                description: "Palace overview — total drawers, wing and room counts. When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
-                input_schema: json!({"type":"object","properties":{}}),
+                description: "Palace overview — total drawers, wing and room counts, and replication state (`replication.recent_terminal_failures` lists the newest `failure_limit` terminal failures). When federation is active, includes `wing_availability` (drawer routing) and `coordination_availability` (task placement: local or remote) per wing.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "failure_limit":{"type":"integer","description":"Newest terminal replication failures to list in replication.recent_terminal_failures (default 10, clamped to 1..100)"}
+                    }
+                }),
             },
             Self::ListWings => ToolDefinition {
                 name: self.as_str(),
@@ -622,35 +677,43 @@ impl ToolName {
             },
             Self::Traverse => ToolDefinition {
                 name: self.as_str(),
-                description: "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Local palace only; not federated in v1.",
+                description: "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Returns an array of steps; the first is the start room (hop 0). Each step carries `origin`: `mined` when every drawer in the room was written by repository mining (a directory-room), otherwise `curated`. Within each hop, curated rooms come before mined ones, then rooms sharing more wings with the room they were reached from (`connected_via`), then rooms spanning more wings, then larger drawer counts, then name. At most `limit` steps are returned, the start room included; when steps are cut, the start step carries `omitted` with how many. Local palace only; not federated in v1.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "start_room":{"type":"string","description":"Room to start from (e.g. 'chromadb-setup', 'riley-school')"},
-                        "max_hops":{"type":"integer","description":"How many connections to follow (default: 2)"}
+                        "max_hops":{"type":"integer","description":"How many connections to follow (default: 2)"},
+                        "include_mined":{"type":"boolean","description":"List and walk through mined directory-rooms, after curated rooms within each hop (default: true). When false, only curated rooms are listed and walked; the start room is always listed."},
+                        "limit":{"type":"integer","description":"Maximum steps returned, the start room included (default: 50, clamped to 1-200)"}
                     },
                     "required":["start_room"]
                 }),
             },
             Self::FindTunnels => ToolDefinition {
                 name: self.as_str(),
-                description: "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Local palace only; not federated in v1.",
+                description: "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Each tunnel carries `origin` (`mined` when every drawer in the room was written by repository mining, otherwise `curated`). Ordered curated before mined, then by number of wings descending, drawer count descending, and room name. Local palace only; not federated in v1.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "wing_a":{"type":"string","description":"First wing (optional)"},
-                        "wing_b":{"type":"string","description":"Second wing (optional)"}
+                        "wing_b":{"type":"string","description":"Second wing (optional)"},
+                        "include_mined":{"type":"boolean","description":"Include mined directory-room tunnels, listed after curated ones (default: true)"}
                     }
                 }),
             },
             Self::GraphStats => ToolDefinition {
                 name: self.as_str(),
-                description: "Palace graph overview: total rooms, tunnel connections, edges between wings. Local palace only; not federated in v1.",
-                input_schema: json!({"type":"object","properties":{}}),
+                description: "Palace graph overview: total rooms, tunnel connections, edges between wings. `top_tunnels` lists up to 10 curated tunnels by default (most wings first); pass `include_mined: true` to rank mined directory-room tunnels too, after the curated ones. `mined_rooms` and `mined_tunnel_rooms` count the rooms whose drawers were all written by repository mining; `total_rooms`, `tunnel_rooms` and `total_edges` always count every room. Local palace only; not federated in v1.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "include_mined":{"type":"boolean","description":"Let mined directory-room tunnels appear in `top_tunnels`, after curated ones (default: false)"}
+                    }
+                }),
             },
             Self::Search => ToolDefinition {
                 name: self.as_str(),
-                description: "Semantic search. Returns verbatim drawer content with similarity scores. Each result carries `filed_at` (UTC, when the drawer was written to the palace; for mined rows, `ingest_mode` projects/convos, it is the mining time), `date` when an authored or event date was recorded, and `ingest_mode`; the response carries `retrieved_at`. Age is context, not proof: an old drawer can still be true and a newer one is not assumed to supersede it. `stale: true` means a mined source file changed since mining, which is separate from age. `prefer` sets how much age weighs in ranking; `similarity` is never changed by it. Remote results also include the server's redacted `provenance` (authenticated creator/submitter owner ID and email-at-write) when available. Use `view` to scope to a specific branch view (e.g. 'feature-x'), 'canonical' for the default branch, or 'full' for every stored repository view.",
+                description: "Semantic search. Returns verbatim drawer content with similarity scores. Each result carries `filed_at` (UTC, when the drawer was written to the palace; for mined rows, `ingest_mode` projects/convos, it is the mining time), `date` when an authored or event date was recorded, and `ingest_mode`; the response carries `retrieved_at`. Age is context, not proof: an old drawer can still be true and a newer one is not assumed to supersede it. `stale: true` means a mined source file changed since mining, which is separate from age. `prefer` sets how much age weighs in ranking; `similarity` is never changed by it. Remote results also include the server's redacted `provenance` (authenticated creator/submitter owner ID and email-at-write) when available. Use `view` to scope to a specific branch view (e.g. 'feature-x'), 'canonical' for the default branch, or 'full' for every stored repository view. Corrections (agentpalace_correct_drawer) apply to local results: a corrected drawer is replaced by its current account, which carries `replaces` (each matched drawer it stands for, with `similarity`, `kind`, `reason`, `valid_to`, `recorded_at`, `by` and `correction_id`) and, when its `similarity` is the best of those rather than its own, `similarity_source: \"replaced\"`; a current account appears once. Retracted matches are dropped and listed, without bodies, in a top-level `retracted` list. A drawer edited after it was corrected is returned as itself with a `correction` member (`target_changed: true`), and one whose replacement was deleted carries `replacement_missing: true` and `correction_id`. These members are absent when they do not apply. Swaps and drops can make a page shorter than `limit`. A remote that advertises `drawer_corrections_v1` applies its own corrections before answering, with the same members; when several palaces return the same drawer their `replaces` lists are merged, each entry tagged with its `origin`, and `retracted` lists matches from every palace, each with its `origin`. Results from an older remote pass through uncorrected.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -666,7 +729,7 @@ impl ToolName {
             },
             Self::CheckDuplicate => ToolDefinition {
                 name: self.as_str(),
-                description: "Check if content already exists in the palace before filing. Each match carries `relation`: `exact` (identical content), `series_update` (same template with changed numbers, such as a new run of a status snapshot; not a duplicate) or `near_duplicate` (a paraphrase or near-copy), plus `filed_at`. `is_duplicate` is true only for exact and near-duplicate matches.",
+                description: "Check if content already exists in the palace before filing. Each match carries `relation`: `exact` (identical content), `series_update` (same template with changed numbers, such as a new run of a status snapshot; not a duplicate) or `near_duplicate` (a paraphrase or near-copy), plus `filed_at`. `is_duplicate` is true only for exact and near-duplicate matches. A local match on a corrected or retracted drawer is still a match and carries a `correction` member (`kind`, `reason`, `recorded_at`, `by`, `correction_id`, `current_drawer_id` and `target_changed`), so re-filing a corrected claim shows why it was corrected.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -678,7 +741,7 @@ impl ToolName {
             },
             Self::AddDrawer => ToolDefinition {
                 name: self.as_str(),
-                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
+                description: "File verbatim content into the palace. Checks for duplicates first: an exact copy is always refused; a near-duplicate (paraphrase or near-copy) is refused unless `allow_near_duplicate` is true; a new run of a recurring snapshot (same template, changed numbers, or same source label at least 6h later) is filed and listed under `similar`. A refusing match on a corrected or retracted drawer carries a `correction` member, as in agentpalace_check_duplicate. When an exact copy is a local drawer in another wing, the refusal's `hint` says to move that drawer with agentpalace_move_drawer instead. Every new drawer stores provenance: owner `local`, `added_by` as a caller-asserted agent, this palace's ID, and any `source_author`/`source_refs` given.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
@@ -703,6 +766,53 @@ impl ToolName {
                     "properties":{
                         "drawer_id":{"type":"string","description":"ID of the drawer to delete"},
                         "operation_id":{"type":"string","description":"Stable idempotency key for a remote or durable dual-write retry (optional)"}
+                    },
+                    "required":["drawer_id"]
+                }),
+            },
+            Self::MoveDrawer => ToolDefinition {
+                name: self.as_str(),
+                description: "Move one drawer to another wing and/or room in a single atomic write, so it is never in no wing (the safe alternative to delete-then-add, which agentpalace_add_drawer's duplicate check refuses anyway). The drawer keeps its ID; only `wing` and `room` change. Content, embedding, `filed_at`, `added_by` and provenance stay as they are. A drawer ID is opaque: the wing and room inside it are where the drawer was first filed. Returns `success: true`, `moved`, `drawer_id`, `wing`, `room`, `from_wing`, `from_room`; a drawer already in the requested place returns `moved: false` and writes nothing. Records two `drawer_moved` change events, `direction: \"out\"` in the old wing and room and `direction: \"in\"` in the new, each naming only its own side. Refusals store nothing and return `success: false` with a `reason`: `not_found` (no such drawer in the local palace), `target_not_movable` (a diary entry, or a mined or source-backed drawer, which the next mining run would recreate in its old place), `drawer_in_correction` (a target or the replacement of a pending or live correction; names `correction_id`). Moving into the diary room or the `wing_agents` wing is an invalid argument. A move never changes which palaces hold a drawer, so the drawer's wing and the destination wing must be stored in the same palaces: both local moves locally; both routed `remote` to the same remote sends the move to that remote, which answers (the result names it in `origin` and `applied_to`); both `write: both` with the same remote moves locally first and then replicates the move through the durable outbox (the result carries `replication`; a remote known not to support moves is refused before anything is stored). Any other pair (a local wing with a remote-routed one, `remote` with `write: both`, or two different remotes) is refused with `success: false`, `reason: \"cross_palace_move\"`, and nothing is stored. For a drawer the local palace does not hold, pass `from_wing` (its current wing) to choose the remote; without it the answer is `not_found` with a hint. When the local palace holds the drawer, its own wing (and its source label, as for adds: a `diary:` label keeps it local, as does one on the correction lineage of a former replacement) decides the routing, and a `from_wing` naming another wing is refused (`reason: \"drawer_in_another_wing\"`) with nothing sent anywhere. Moves one drawer; there is no wing rename.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "drawer_id":{"type":"string","description":"ID of the drawer to move"},
+                        "wing":{"type":"string","description":"Destination wing"},
+                        "room":{"type":"string","description":"Destination room (optional; omitted keeps the drawer's room)"},
+                        "moved_by":{"type":"string","description":"Who is moving it (default: mcp); recorded as the actor of the change events"},
+                        "from_wing":{"type":"string","description":"The drawer's current wing (optional). Used only when the local palace does not hold the drawer, to choose the remote palace to send the move to; it never overrides the wing the local palace knows"}
+                    },
+                    "required":["drawer_id","wing"]
+                }),
+            },
+            Self::CorrectDrawer => ToolDefinition {
+                name: self.as_str(),
+                description: "Correct, supersede or retract authored (`agentpalace_add_drawer`) or diary drawers without erasing them. `kind`: `superseded` (was true, the world changed; may take `valid_to`), `corrected` (false from the start) or `retracted` (withdrawn, no replacement). `superseded` and `corrected` file `content` as a replacement drawer, exactly as agentpalace_add_drawer files one, in the first target's wing and room; a replacement that is an exact copy of any drawer is refused (`reason: \"duplicate\"`), a near-duplicate of its targets is not. Ordinary search then shows the replacement in place of the targets, labelled with `replaces`, and lists retracted matches under `retracted`. `targets` are 1 to 32 drawer IDs in one wing. A target already corrected needs an `expected_heads` entry naming its current head correction (the `correction_id` from agentpalace_get_drawer); a missing, extra or wrong entry stores nothing and returns `reason: \"head_mismatch\"` with each mismatching target's actual head. Mined drawers cannot be corrected. Retry with the same `operation_id` (derived from the request when omitted) to resume or replay rather than file twice; a replay of a correction that was since withdrawn says so, and a new `operation_id` files it again. Only an explicit `operation_id` replays after the first target was deleted (a derived one needs the target's wing). `action: \"withdraw\"` with `correction_id` and `reason` undoes a correction: its targets return to search and its replacement stays an ordinary drawer. Refusals other than invalid arguments return `success: false` with a `reason`. Corrections follow the wing's write routing: a wing that writes to a remote palace sends the correction (or withdrawal) to that remote, which must advertise `drawer_corrections_v1` or nothing is stored; a `write: both` wing files it locally and replicates the same correction ID and replacement ID to the remote through the outbox (reported under `replication`). Diary drawers are always corrected locally, and so is a correction (or withdrawal) of a local drawer kept local by its `diary:` source label, as its add was, or of a replacement descended from such a drawer through local corrections: nothing is sent or queued. In a wing that writes to a remote, targets kept local in this way and targets that are not cannot share one correction: it is refused with `reason: \"mixed_locality\"`, listing `kept_local` and `not_kept_local`, nothing is stored or sent, and each group is corrected in its own call. A target or correction held only by a remote needs `wing`.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "action":{"type":"string","enum":["correct","withdraw"],"description":"`correct` (default) files a correction; `withdraw` withdraws the correction named by `correction_id`"},
+                        "targets":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":MAX_CORRECTION_TARGETS,"description":"Drawer IDs to correct, all in one wing (action correct). The replacement is filed in the first target's room."},
+                        "kind":{"type":"string","enum":["superseded","corrected","retracted"],"description":"What the correction says (action correct)"},
+                        "reason":{"type":"string","maxLength":MAX_CORRECTION_REASON_BYTES,"description":"Why, required for both actions (at most 1024 bytes after trimming)"},
+                        "content":{"type":"string","description":"The current account, filed verbatim as the replacement drawer. Required for superseded and corrected; refused for retracted."},
+                        "valid_to":{"type":"string","description":"superseded only: when the old account stopped being true (YYYY-MM-DD)"},
+                        "expected_heads":{"type":"object","additionalProperties":{"type":"string"},"description":"For each target that is already corrected, the correction ID you believe is its head. Omit headless targets; omitting the map means none is corrected."},
+                        "correction_id":{"type":"string","description":"The correction to withdraw (action withdraw)"},
+                        "added_by":{"type":"string","description":"Who is correcting (default: mcp); recorded as a caller-asserted agent on the correction and the replacement"},
+                        "wing":{"type":"string","description":"Wing of the targets (or of the correction to withdraw), used to route to a remote palace when the local palace does not hold them (optional). It must match the wing of every target (or the correction) the local palace holds: a mismatch is refused locally (`target_in_another_wing` or `correction_in_another_wing`) and nothing is sent to any remote."},
+                        "operation_id":{"type":"string","maxLength":MAX_CORRECTION_OPERATION_ID_BYTES,"description":"Idempotency key, unique per agent (optional; derived from the request when omitted). Must not start with `derived:`."}
+                    },
+                    "required":["reason"]
+                }),
+            },
+            Self::GetDrawer => ToolDefinition {
+                name: self.as_str(),
+                description: "Read one drawer by exact ID, read-only. Returns the drawer (text, wing, room, provenance) with its correction history: every committed correction naming it (each with its withdrawal, if any), the correction that introduced it when it is a replacement, its current head (`head_correction_id`), the chain from it through replacements, and `target_changed: true` when its body changed after its head pinned it (the correction then no longer applies to it in search). Corrected and retracted drawers stay readable here. A locator-backed mined drawer's `text` is resolved from its source file as in search, and `stale: true` (also in its provenance) means the file changed since mining. A missing ID returns `found: false`. In a federated palace an ID the local palace does not hold is looked up on each configured remote in name order: the answer carries `origin` (`local` or `remote:<name>`) and the correction history the answering palace reports, and an unreachable remote is listed under `degradations`.",
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{
+                        "drawer_id":{"type":"string","description":"ID of the drawer to read"}
                     },
                     "required":["drawer_id"]
                 }),
@@ -748,6 +858,7 @@ impl ToolName {
                         "topic":{"type":"string","description":"Filter by topic tag (optional, default: all topics)"},
                         "entry_id":{"type":"string","description":"Retrieve the complete entry for this wake-up entry identifier"},
                         "since":{"type":"string","description":"Return entries last written (filed or updated) at or after this RFC 3339 timestamp (optional, default: 24 hours ago)"},
+                        "until":{"type":"string","description":"Return entries last written (filed or updated) at or before this RFC 3339 timestamp (optional, default: no upper bound)"},
                         "last_n":{"type":"integer","description":"Number of recent entries to read (default: 10)"}
                     }
                 }),
@@ -994,20 +1105,21 @@ impl ToolName {
             },
             Self::SelfObservationPropose => ToolDefinition {
                 name: self.as_str(),
-                description: "Propose an evidence-backed candidate observation about a persistent agent lineage. Candidates do not shape the compiled identity packet until promoted through explicit review. Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
+                description: "Propose an evidence-backed observation about a persistent agent lineage. By default the observation is provisional: it is active as tentative guidance in the next identity packet and wake-up compiled from this palace, without a separate promotion, until it is retired, promoted, or expires 14 days after it was proposed. It does not reach contexts that are already running; apply it yourself in the current session if it helps. Review it with agentpalace_self_observation_review: retire to stop its influence, promote to make it durable. Pass provisional: false to file a plain candidate that stays out of the default packet until promoted (older clients that omit the argument now get a provisional observation). Use lineage scope for portable traits, shared for a working pattern intentionally available to all lineages, and engine only for behavior tied to a matching model or harness.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "lineage_id":{"type":"string","description":"Lineage this observation belongs to"},
                         "statement":{"type":"string","description":"Concise falsifiable observation about the self"},
-                        "behavioral_consequence":{"type":"string","description":"How this should change future behavior if promoted"},
+                        "behavioral_consequence":{"type":"string","description":"How this should change future behavior while it is active"},
                         "confidence":{"type":"number","minimum":0,"maximum":1,"description":"Confidence from 0 to 1"},
                         "evidence":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Concrete drawer, diary, task, change, or other evidence references"},
                         "counterevidence":{"type":"array","items":{"type":"string"},"description":"Known evidence against or limiting the observation"},
                         "scope":{"type":"string","enum":["lineage","shared","engine"],"description":"Applicability scope (default lineage)"},
                         "model":{"type":"string","description":"Model associated with the observation (required with engine scope unless harness is provided)"},
                         "harness":{"type":"string","description":"Harness associated with the observation (required with engine scope unless model is provided)"},
-                        "supersedes_observation_id":{"type":"string","description":"Older observation to supersede if this candidate is promoted"},
+                        "supersedes_observation_id":{"type":"string","description":"Promoted or provisional observation of the same lineage that this one replaces; it is marked superseded when this observation is promoted, and stays as it is until then"},
+                        "provisional":{"type":"boolean","description":"true (default): active as tentative guidance from the next packet until retired, promoted, or 14 days pass. false: a plain candidate, excluded from the default packet until promoted"},
                         "author":{"type":"string","description":"Who is proposing the observation"}
                     },
                     "required":["lineage_id","statement","behavioral_consequence","confidence","evidence","author"]
@@ -1015,12 +1127,12 @@ impl ToolName {
             },
             Self::SelfObservationReview => ToolDefinition {
                 name: self.as_str(),
-                description: "Review a candidate self-observation and either promote it into the compiled identity packet or retire it. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another.",
+                description: "Review a provisional or candidate self-observation. promote makes it durable: it stays in compiled identity packets with no expiry, and if it names supersedes_observation_id that observation is marked superseded in the same transaction; if that observation was already retired it is left as it is. The response's supersession member reports the outcome (superseded or already_retired). retire removes it from the next compiled packet. A provisional observation that has expired can still be promoted or retired. The review history keeps every decision with its reviewer and reason. Reviews are revision-checked so concurrent or stale judgments cannot silently overwrite one another: a stale expected_revision is refused with the current revision.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
-                        "observation_id":{"type":"string","description":"Candidate observation to review"},
-                        "decision":{"type":"string","enum":["promote","retire"],"description":"Review outcome"},
+                        "observation_id":{"type":"string","description":"Provisional (active or expired) or candidate observation to review"},
+                        "decision":{"type":"string","enum":["promote","retire"],"description":"promote: make it durable (no expiry). retire: stop its influence from the next packet"},
                         "expected_revision":{"type":"integer","minimum":1,"description":"Current observation revision"},
                         "reviewer":{"type":"string","description":"Who performed the review"},
                         "reason":{"type":"string","description":"Evidence-based rationale for the decision"}
@@ -1030,15 +1142,17 @@ impl ToolName {
             },
             Self::IdentityPacket => ToolDefinition {
                 name: self.as_str(),
-                description: "Compile the identity constitution, stable lineage, reviewed self-observations, and recent model/harness migrations into a portable identity packet. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
+                description: "Compile the identity constitution, stable lineage, durable (promoted) self-observations, provisional self-observations, and recent model/harness migrations into a portable identity packet. Provisional observations are in their own section, each labelled tentative with its expires_at, newest first and at most provisional_limit of them; the section reports how many active ones were omitted and how many expired without review. Uses the lineage bound by MCP server configuration, or the palace default when no binding exists. If a configured binding is missing, falls back to the palace default and includes creation guidance in the response. The model cannot select or override the lineage. Engine-scoped observations are included only when their recorded model/harness matches the supplied runtime.",
                 input_schema: json!({
                     "type":"object",
                     "properties":{
                         "agent_name":{"type":"string","description":"Current agent name for runtime context (optional)"},
                         "model":{"type":"string","description":"Current model identifier used to filter engine-scoped observations (optional)"},
                         "harness":{"type":"string","description":"Current harness identifier used to filter engine-scoped observations (optional)"},
-                        "include_candidates":{"type":"boolean","description":"Include unreviewed candidates in a separate section (default false)"},
+                        "include_candidates":{"type":"boolean","description":"Include unreviewed candidates in a separate section (default false). Provisional observations are included either way"},
                         "observation_limit":{"type":"integer","description":"Max promoted observations and, separately, candidates before runtime filtering (default 20, max 50)"},
+                        "provisional_limit":{"type":"integer","description":"Max active provisional observations shown, newest first (default 10, max 50)"},
+                        "include_expired":{"type":"boolean","description":"Also list expired provisional observations, labelled expired, so they can be promoted or retired (default false). They never shape the packet"},
                         "migration_limit":{"type":"integer","description":"Max recent migrations (default 5, max 25)"}
                     }
                 }),
@@ -1177,7 +1291,8 @@ impl ToolName {
             | Self::McpTasksGet
             | Self::McpTasksUpdate
             | Self::McpTasksCancel
-            | Self::McpTasksImport => ToolRoutingCategory::LocalOnly,
+            | Self::McpTasksImport
+            | Self::GetDrawer => ToolRoutingCategory::LocalOnly,
             Self::TaskCreate
             | Self::TaskList
             | Self::TaskGet
@@ -1200,7 +1315,9 @@ impl ToolName {
             | Self::Status
             | Self::CheckDuplicate
             | Self::AddDrawer
-            | Self::DeleteDrawer => ToolRoutingCategory::RoutableDrawer,
+            | Self::DeleteDrawer
+            | Self::MoveDrawer
+            | Self::CorrectDrawer => ToolRoutingCategory::RoutableDrawer,
             Self::KgQuery | Self::KgAdd | Self::KgInvalidate | Self::KgTimeline | Self::KgStats => {
                 ToolRoutingCategory::RoutableKg
             }
@@ -1221,8 +1338,18 @@ fn coordination_definition(
     }
 }
 
+/// Every tool, in `tools/list` order: the `full` profile's surface.
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    ToolName::all().into_iter().map(ToolName::definition).collect()
+    tool_definitions_for_profile(McpProfile::Full)
+}
+
+/// The tools `profile` offers, in the same order as [`tool_definitions`].
+pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<ToolDefinition> {
+    ToolName::all()
+        .into_iter()
+        .filter(|tool| profile.offers(*tool))
+        .map(ToolName::definition)
+        .collect()
 }
 
 pub async fn serve_transport<P, R, W>(
@@ -1315,6 +1442,7 @@ pub struct McpServer<P> {
     auth: Arc<auth::RemoteAuth>,
     lease_queue_limit: Arc<Semaphore>,
     queue_limit: Arc<Semaphore>,
+    profile: McpProfile,
 }
 
 impl<P> Clone for McpServer<P> {
@@ -1326,7 +1454,23 @@ impl<P> Clone for McpServer<P> {
             auth: self.auth.clone(),
             lease_queue_limit: self.lease_queue_limit.clone(),
             queue_limit: self.queue_limit.clone(),
+            profile: self.profile,
         }
+    }
+}
+
+impl<P> McpServer<P> {
+    /// Restrict this server to the tools `profile` offers. Servers start with
+    /// [`McpProfile::Full`], which is every tool.
+    #[must_use]
+    pub fn with_profile(mut self, profile: McpProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// The profile this server answers `tools/list` and `tools/call` with.
+    pub fn profile(&self) -> McpProfile {
+        self.profile
     }
 }
 
@@ -1432,16 +1576,23 @@ where
         let queue_limit = config.low_cpu.effective_queue_limit().min(Semaphore::MAX_PERMITS);
         let runtime = McpRuntime::new(config, provider, lineage_id).await?;
         let federation_worker = runtime.federation.as_ref().and_then(|router| {
-            (!router.remotes.is_empty())
-                .then(|| (runtime.outbox.clone(), router.remotes.clone(), runtime.metrics.clone()))
+            (!router.remotes.is_empty()).then(|| {
+                (
+                    runtime.outbox.clone(),
+                    router.remotes.clone(),
+                    runtime.metrics.clone(),
+                    runtime.storage.palace_id().to_owned(),
+                    runtime.storage.drawer_store().clone(),
+                )
+            })
         });
         let auth = Arc::new(auth::RemoteAuth::new(
             runtime.federation.as_ref().map_or_else(BTreeMap::new, |router| router.oauth_remotes.clone()),
         ));
         let leases = Arc::new(LeaseRuntime::from_runtime(&runtime));
         let runtime = Arc::new(Mutex::new(runtime));
-        if let Some((outbox, remotes, metrics)) = federation_worker {
-            tokio::spawn(run_replication_worker(outbox, remotes, metrics));
+        if let Some((outbox, remotes, metrics, palace_id, drawers)) = federation_worker {
+            tokio::spawn(run_replication_worker(outbox, remotes, metrics, palace_id, drawers));
             tokio::spawn(run_staged_reconciliation(runtime.clone()));
         }
         Ok(Self {
@@ -1451,6 +1602,7 @@ where
             auth,
             lease_queue_limit: Arc::new(Semaphore::new(queue_limit)),
             queue_limit: Arc::new(Semaphore::new(queue_limit)),
+            profile: McpProfile::Full,
         })
     }
 
@@ -1487,7 +1639,7 @@ where
                 "jsonrpc":"2.0",
                 "id":request.id,
                 "result":{
-                    "tools":tool_definitions().into_iter().map(|tool| {
+                    "tools":tool_definitions_for_profile(self.profile).into_iter().map(|tool| {
                         json!({
                             "name": tool.name,
                             "description": tool.description,
@@ -1513,7 +1665,9 @@ where
     }
 
     async fn dispatch_tool(&self, call: ToolCallRequest) -> Value {
-        let Some(tool) = ToolName::from_name(&call.name) else {
+        // A tool outside this server's profile takes the same branch, with the same response,
+        // as a name that is not a tool, before any queue permit, lock, storage or route work.
+        let Some(tool) = profiles::resolve_offered_tool(self.profile, &call.name) else {
             return jsonrpc_error(
                 call.id,
                 ErrorCode::MethodNotFound,
@@ -1596,7 +1750,7 @@ where
                     }
                     ToolName::Traverse => runtime.tool_traverse(&arguments).await,
                     ToolName::FindTunnels => runtime.tool_find_tunnels(&arguments).await,
-                    ToolName::GraphStats => runtime.tool_graph_stats().await,
+                    ToolName::GraphStats => runtime.tool_graph_stats(&arguments).await,
                     ToolName::IdentityRead => runtime.tool_identity_read().await,
                     ToolName::IdentityUpdate => runtime.tool_identity_update(&arguments).await,
                     ToolName::LineageSet => runtime.tool_lineage_set(&arguments).await,
@@ -1610,6 +1764,9 @@ where
                     ToolName::MigrationRecord => {
                         runtime.tool_migration_record(&arguments).await
                     }
+                    // Exact-ID read: the local palace first, then each configured remote
+                    // (issue #156).
+                    ToolName::GetDrawer => runtime.tool_get_drawer(&arguments).await,
                     // Not federated in this phase (skills/delegation), or has no wire counterpart
                     // at all (a single coordination event has no `GET .../events/{id}` route — only
                     // the paginated feed does; see `tool_coordination_event_get`'s doc comment).
@@ -1677,10 +1834,12 @@ where
                 ToolName::ListWings => runtime.tool_list_wings().await,
                 ToolName::ListRooms => runtime.tool_list_rooms(&arguments).await,
                 ToolName::GetTaxonomy => runtime.tool_get_taxonomy().await,
-                ToolName::Status => runtime.tool_status().await,
+                ToolName::Status => runtime.tool_status(&arguments).await,
                 ToolName::CheckDuplicate => runtime.tool_check_duplicate(&arguments).await,
                 ToolName::AddDrawer => runtime.tool_add_drawer(&arguments).await,
                 ToolName::DeleteDrawer => runtime.tool_delete_drawer(&arguments).await,
+                ToolName::MoveDrawer => runtime.tool_move_drawer(&arguments).await,
+                ToolName::CorrectDrawer => runtime.tool_correct_drawer(&arguments).await,
                 other => unreachable!(
                     "ToolName::routing() classified {other:?} as RoutableDrawer, \
                      but dispatch_tool's RoutableDrawer arm does not handle it"
@@ -1891,6 +2050,8 @@ struct McpRuntime<P> {
     search: SearchRuntime<P>,
     federation: Option<FederationRouter>,
     metrics: PhaseMeter,
+    /// Palace graph snapshot reused while the drawer data version is unchanged (issue #132).
+    graph_cache: PalaceGraphCache,
 }
 
 impl<P> McpRuntime<P>
@@ -1934,6 +2095,7 @@ where
             outbox,
             federation,
             metrics: PhaseMeter::default(),
+            graph_cache: PalaceGraphCache::new(),
         };
         runtime.reconcile_staged_replication().await?;
         Ok(runtime)
@@ -2060,6 +2222,28 @@ where
                 &request.predicate,
                 &request.object,
             )? == Some(true)),
+            // The local correction or withdrawal committed exactly when its row is readable
+            // (pending rows are invisible to `get_correction`).
+            ReplicationMutation::DrawerCorrection { request } => match request.record_id {
+                Some(record_id) => {
+                    Ok(storage.operational_store().get_correction(&record_id)?.is_some())
+                }
+                None => Err(McpError::Replication(format!(
+                    "staged drawer correction {} has no record id",
+                    operation.operation_id
+                ))),
+            },
+            // The local move committed exactly when the drawer is in the staged destination.
+            ReplicationMutation::DrawerMove { request } => {
+                let drawer_id = parse_drawer_id(&request.drawer_id).map_err(|error| match error {
+                    ToolError::InvalidParams(message) => McpError::Replication(message),
+                    ToolError::Internal(error) => error,
+                })?;
+                Ok(storage.drawer_store().get_drawer(&drawer_id).await?.is_some_and(|drawer| {
+                    drawer.wing.as_str() == request.wing
+                        && request.room.as_deref().is_none_or(|room| drawer.room.as_str() == room)
+                }))
+            }
             ReplicationMutation::KgInvalidate { request } => {
                 // An already-inactive fact is a committed no-op for invalidation, but an
                 // unknown entity means the local mutation could not have committed. Keep those
@@ -2365,12 +2549,21 @@ where
             .as_deref()
             .map(parse_since_timestamp)
             .transpose()?
-            .unwrap_or_else(|| OffsetDateTime::now_utc() - Duration::days(1));
+            .unwrap_or_else(wake_up_window_start);
+        let budget_bytes = optional_usize(arguments, "budget_bytes")?
+            .unwrap_or(wake_up_budget::DEFAULT_BUDGET_BYTES)
+            .clamp(wake_up_budget::MIN_BUDGET_BYTES, wake_up_budget::MAX_BUDGET_BYTES);
+        let diary_max = optional_usize(arguments, "diary_max")?
+            .unwrap_or(wake_up_budget::DEFAULT_DIARY_MAX)
+            .clamp(1, wake_up_budget::MAX_DIARY_MAX);
+        // `diary_limit` stays a minimum: the cap never goes below it.
+        let diary_cap = diary_max.max(diary_limit);
 
         let identity = self.read_identity_text()?;
         let identity_packet =
             self.compile_identity_packet(arguments, &identity, Some("$.identity"))?;
-        let status = self.status_payload(false).await?;
+        let mut status =
+            self.status_payload(false, wake_up_budget::FAILURE_SCAN_LIMIT).await?;
         let latest_events = self
             .storage
             .operational_store()
@@ -2402,42 +2595,171 @@ where
         } else {
             Vec::new()
         };
-        let diary =
-            self.wake_up_diary_payload(agent_name.as_deref(), diary_since, diary_limit).await?;
+        let diary = self
+            .wake_up_diary_payload(agent_name.as_deref(), diary_since, diary_limit, diary_cap)
+            .await?;
 
-        let mut payload = json!({
+        // Section caps. The trimmable lists move out of the base response; the budget pass
+        // puts back what fits.
+        let failures = status["replication"]["recent_terminal_failures"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let failures_scanned = failures.len();
+        let mut groups = wake_up_budget::group_failures(&failures);
+        let capped_groups =
+            groups.split_off(groups.len().min(wake_up_budget::FAILURE_GROUPS_CAP));
+        let failure_operations = groups.iter().map(|(_, operations)| *operations).collect();
+        let failures = wake_up_budget::Entries::descending(
+            groups.into_iter().map(|(group, _)| group).collect(),
+            0,
+        );
+
+        let mut wings = status["wings"]
+            .as_object_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, count)| (name, count.as_u64().unwrap_or(0)))
+            .collect::<Vec<_>>();
+        wings.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let capped_wings = wings.split_off(wings.len().min(wake_up_budget::WINGS_CAP));
+        let wings = wake_up_budget::Entries::descending(
+            wings.into_iter().map(|(name, count)| json!([name, count])).collect(),
+            wake_up_budget::WINGS_FLOOR,
+        );
+
+        // An event already shown under the current project is not repeated in latest changes.
+        let latest_count = latest_changes.len();
+        let latest_changes = latest_changes
+            .into_iter()
+            .filter(|event| !project_changes.contains(event))
+            .collect::<Vec<_>>();
+        let latest_repeated = latest_count - latest_changes.len();
+
+        let mut base = json!({
             "identity_path": self.identity_path(),
             "identity": identity,
             "identity_packet": identity_packet,
             "status": status,
-            "latest_changes": latest_changes,
+            "latest_changes": [],
             "current_project": {
                 "wing": wing.as_ref().map(|wing| wing.as_str()).unwrap_or("unspecified"),
-                "changes": project_changes,
+                "changes": [],
                 "message": if wing.is_some() {
                     Value::Null
                 } else {
                     json!("Pass `wing` to include current project history.")
                 },
             },
-            "diary": diary,
+            "diary": diary.header,
         });
 
-        if let Some(router) = &self.federation {
-            if router.has_remotes() {
-                let fan_since = format_rfc3339(OffsetDateTime::now_utc() - Duration::days(1))?;
-                let cursors = BTreeMap::new();
-                let remote_changes =
-                    router.changes_fanout(Some(fan_since), Some(latest_limit), &cursors).await;
-                payload["remote_changes"] = json!(remote_changes);
-            }
+        let fan_since = format_rfc3339(wake_up_window_start())?;
+        let mut remote_names = Vec::new();
+        let mut remote = wake_up_budget::Entries::default();
+        if let Some(router) = self.federation.as_ref().filter(|router| router.has_remotes()) {
+            let cursors = BTreeMap::new();
+            let remote_changes = router
+                .changes_fanout(Some(fan_since.clone()), Some(latest_limit), &cursors)
+                .await;
+            let mut remote_changes = json!(remote_changes);
+            (remote_names, remote) = wake_up_budget::flatten_remote_events(&mut remote_changes);
+            base["remote_changes"] = remote_changes;
         }
 
-        Ok(payload)
+        let diary_floor = diary_limit.min(diary.entries.len());
+        let mut draft = wake_up_budget::WakeUpDraft {
+            base,
+            limit_bytes: budget_bytes,
+            remote,
+            remote_names,
+            remote_since: fan_since,
+            remote_limit: latest_limit,
+            latest: wake_up_budget::Entries::ascending(latest_changes, 0),
+            latest_repeated,
+            latest_feed: None,
+            failures,
+            failure_operations,
+            failure_cap_groups: capped_groups.len(),
+            failure_cap_operations: capped_groups.iter().map(|(_, operations)| operations).sum(),
+            failures_scanned,
+            wings,
+            wings_cap_count: capped_wings.len(),
+            wings_cap_drawers: capped_wings
+                .iter()
+                .map(|(_, count)| usize::try_from(*count).unwrap_or(usize::MAX))
+                .sum(),
+            project: wake_up_budget::Entries::ascending(
+                project_changes,
+                wake_up_budget::PROJECT_CHANGES_FLOOR,
+            ),
+            project_wing: wing.as_ref().map(|wing| wing.as_str().to_owned()),
+            project_feed: None,
+            diary: wake_up_budget::Entries::descending(diary.entries, diary_floor),
+            diary_updated: diary.updated,
+            diary_since: format_rfc3339(diary_since)?,
+        };
+        self.apply_wake_up_budget(&mut draft)
     }
 
-    async fn tool_status(&mut self) -> ToolResult<Value> {
-        let mut payload = self.status_payload(true).await?;
+    /// The budget pass: drop whole entries until the response fits `draft.limit_bytes` or every
+    /// section is at its floor.
+    fn apply_wake_up_budget(
+        &self,
+        draft: &mut wake_up_budget::WakeUpDraft,
+    ) -> ToolResult<Value> {
+        let mandatory_bytes = draft.mandatory_bytes()?;
+        if mandatory_bytes > draft.limit_bytes {
+            draft.trim_to_floors();
+            self.load_wake_up_change_feeds(draft)?;
+            return Ok(draft.render(mandatory_bytes, true)?.payload);
+        }
+        loop {
+            let rendered = draft.render(mandatory_bytes, false)?;
+            if rendered.measured <= draft.limit_bytes {
+                return Ok(rendered.payload);
+            }
+            if draft.trim_one().is_none() {
+                return Ok(draft.render(mandatory_bytes, true)?.payload);
+            }
+            self.load_wake_up_change_feeds(draft)?;
+        }
+    }
+
+    /// Read the change feed a trimmed change section's `retrieve` arguments are computed from.
+    fn load_wake_up_change_feeds(
+        &self,
+        draft: &mut wake_up_budget::WakeUpDraft,
+    ) -> ToolResult<()> {
+        for section in
+            [wake_up_budget::Section::LatestChanges, wake_up_budget::Section::ProjectChanges]
+        {
+            let Some(since) = draft.feed_needed(section)? else {
+                continue;
+            };
+            let events = self
+                .storage
+                .operational_store()
+                .get_changes_since(since, wake_up_budget::CHANGE_FEED_SCAN_LIMIT)
+                .map_tool_internal()?;
+            let feed = wake_up_budget::ChangeFeed {
+                since: format_rfc3339(since)?,
+                events: render_change_events(events)?,
+            };
+            match section {
+                wake_up_budget::Section::LatestChanges => draft.latest_feed = Some(feed),
+                _ => draft.project_feed = Some(feed),
+            }
+        }
+        Ok(())
+    }
+
+    async fn tool_status(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let failure_limit = optional_usize(arguments, "failure_limit")?
+            .unwrap_or(STATUS_DEFAULT_FAILURE_LIMIT)
+            .clamp(1, wake_up_budget::FAILURE_SCAN_LIMIT);
+        let mut payload = self.status_payload(true, failure_limit).await?;
         if let Some(router) = &self.federation {
             payload = router.status_merge(payload).await?;
             let local_wings: BTreeMap<String, usize> = payload["wings"]
@@ -2457,7 +2779,12 @@ where
         Ok(payload)
     }
 
-    async fn status_payload(&mut self, include_rooms: bool) -> ToolResult<Value> {
+    /// `failure_limit` bounds `replication.recent_terminal_failures` (newest first).
+    async fn status_payload(
+        &mut self,
+        include_rooms: bool,
+        failure_limit: usize,
+    ) -> ToolResult<Value> {
         let counts = self
             .storage
             .drawer_store()
@@ -2489,7 +2816,7 @@ where
         let backlog = self.outbox.backlog(None).map_tool()?;
         let failures = self
             .outbox
-            .list_failed(10)
+            .list_failed(failure_limit)
             .map_tool()?
             .into_iter()
             .map(|operation| {
@@ -2697,18 +3024,27 @@ where
                     "superseded observation `{superseded_id}` belongs to another lineage"
                 )));
             }
-            if superseded.status != SelfObservationStatus::Promoted {
+            if !matches!(
+                superseded.status,
+                SelfObservationStatus::Promoted | SelfObservationStatus::Provisional
+            ) {
                 return Err(ToolError::InvalidParams(format!(
-                    "superseded observation `{superseded_id}` must currently be promoted"
+                    "superseded observation `{superseded_id}` must currently be promoted or provisional"
                 )));
             }
         }
+        let provisional = optional_bool(arguments, "provisional")?.unwrap_or(true);
 
         let now = OffsetDateTime::now_utc();
+        let (status, expires_at) = if provisional {
+            (SelfObservationStatus::Provisional, Some(now + PROVISIONAL_OBSERVATION_TTL))
+        } else {
+            (SelfObservationStatus::Candidate, None)
+        };
         let observation = SelfObservationRecord {
             observation_id: generated_record_id("obs", &lineage_id, &statement, now),
             lineage_id: lineage_id.clone(),
-            status: SelfObservationStatus::Candidate,
+            status,
             scope,
             statement,
             behavioral_consequence,
@@ -2722,11 +3058,13 @@ where
             revision: 1,
             created_at: now,
             updated_at: now,
+            expires_at,
         };
         self.storage
             .operational_store()
             .propose_self_observation(&observation)
             .map_tool_internal()?;
+        let expires_at_text = observation.expires_at.map(format_rfc3339).transpose()?;
         self.log_change(ChangeEvent {
             event_type: "self_observation_proposed".to_owned(),
             occurred_at: now,
@@ -2737,12 +3075,25 @@ where
                     "lineage_id": lineage_id,
                     "scope": observation.scope,
                     "statement": observation.statement,
+                    "status": observation.status,
+                    "expires_at": expires_at_text,
                 })
                 .to_string(),
             ),
         });
 
-        Ok(json!({"success": true, "observation": observation}))
+        let message = match &expires_at_text {
+            Some(expires_at) => format!(
+                "Provisional: active as tentative guidance from the next identity packet or wake-up compiled from this palace, until {expires_at} unless it is retired or promoted first. Contexts that are already running do not receive it; apply it yourself in this session if it helps. Review it with agentpalace_self_observation_review: retire to stop its influence, promote to make it durable."
+            ),
+            None => "Candidate: excluded from the default identity packet and wake-up until it is promoted with agentpalace_self_observation_review; visible with include_candidates: true.".to_owned(),
+        };
+        Ok(json!({
+            "success": true,
+            "observation": observation_view(&observation, now)?,
+            "active_from": if provisional { Value::from("next_packet") } else { Value::Null },
+            "message": message,
+        }))
     }
 
     async fn tool_self_observation_review(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -2766,12 +3117,21 @@ where
             .operational_store()
             .get_self_observation(&observation_id)
             .map_tool_internal()?
-            && current.status != SelfObservationStatus::Candidate
         {
-            return Err(ToolError::InvalidParams(format!(
-                "observation `{observation_id}` is {}; only candidates can be reviewed",
-                current.status.as_str()
-            )));
+            // A stale revision is reported as a conflict first, so the loser of two concurrent
+            // reviews learns the revision the winner produced rather than only its new status.
+            if current.revision != expected_revision {
+                return Ok(revision_conflict_payload(expected_revision, Some(current.revision)));
+            }
+            if !matches!(
+                current.status,
+                SelfObservationStatus::Candidate | SelfObservationStatus::Provisional
+            ) {
+                return Err(ToolError::InvalidParams(format!(
+                    "observation `{observation_id}` is {}; only provisional observations and candidates can be reviewed",
+                    current.status.as_str()
+                )));
+            }
         }
 
         let now = OffsetDateTime::now_utc();
@@ -2811,7 +3171,26 @@ where
             ),
         });
 
-        Ok(json!({"success": true, "observation": observation}))
+        let mut payload =
+            json!({"success": true, "observation": observation_view(&observation, now)?});
+        // Report what promotion did to the predecessor. A retired predecessor is left as it is,
+        // and a retired row is terminal, so reading it after the commit is exact.
+        if observation.status == SelfObservationStatus::Promoted
+            && let Some(predecessor_id) = &observation.supersedes_observation_id
+            && let Some(predecessor) = self
+                .storage
+                .operational_store()
+                .get_self_observation(predecessor_id)
+                .map_tool_internal()?
+        {
+            let outcome = if predecessor.status == SelfObservationStatus::Retired {
+                "already_retired"
+            } else {
+                "superseded"
+            };
+            payload["supersession"] = json!({"observation_id": predecessor_id, "outcome": outcome});
+        }
+        Ok(payload)
     }
 
     async fn tool_identity_packet(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -2892,6 +3271,11 @@ where
         let observation_limit =
             optional_usize(arguments, "observation_limit")?.unwrap_or(20).min(50);
         let migration_limit = optional_usize(arguments, "migration_limit")?.unwrap_or(5).min(25);
+        let provisional_limit = optional_usize(arguments, "provisional_limit")?
+            .unwrap_or(DEFAULT_PROVISIONAL_PACKET_LIMIT)
+            .min(MAX_PROVISIONAL_PACKET_LIMIT);
+        let include_expired = optional_bool(arguments, "include_expired")?.unwrap_or(false);
+        let now = OffsetDateTime::now_utc();
         let operational_store = self.storage.operational_store();
         let (lineage, lineage_selection) = match self.bound_lineage_id.as_deref() {
             Some(lineage_id) => {
@@ -2997,6 +3381,14 @@ where
         } else {
             Value::Null
         };
+        let provisional = self.compile_provisional_section(
+            &lineage,
+            model.as_deref(),
+            harness.as_deref(),
+            provisional_limit,
+            include_expired,
+            now,
+        )?;
         let migrations = operational_store
             .list_lineage_migrations(&lineage.lineage_id, migration_limit)
             .map_tool_internal()?;
@@ -3008,11 +3400,79 @@ where
             "lineage": lineage,
             "lineage_selection": lineage_selection,
             "promoted_observations": promoted,
+            "provisional_observations": provisional,
             "candidates": candidates,
             "recent_migrations": migrations,
             "runtime": {"agent_name": agent_name, "model": model, "harness": harness},
-            "compiled_at": format_rfc3339(OffsetDateTime::now_utc())?,
+            "compiled_at": format_rfc3339(now)?,
         }))
+    }
+
+    /// Build the packet's provisional section: active provisional observations that apply to
+    /// this lineage and runtime, newest first and at most `limit` of them, labelled tentative
+    /// with their expiry; how many active ones were omitted; and how many expired without
+    /// review. Expiry is decided against `now`; nothing is rewritten when an observation lapses.
+    fn compile_provisional_section(
+        &self,
+        lineage: &AgentLineageRecord,
+        model: Option<&str>,
+        harness: Option<&str>,
+        limit: usize,
+        include_expired: bool,
+        now: OffsetDateTime,
+    ) -> ToolResult<Value> {
+        let mut provisional = self.collect_packet_observations(
+            lineage,
+            &[SelfObservationStatus::Provisional],
+            usize::MAX,
+        )?;
+        provisional
+            .retain(|observation| observation_applies_to_runtime(observation, model, harness));
+        provisional.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.observation_id.cmp(&right.observation_id))
+        });
+        let (expired, active): (Vec<_>, Vec<_>) =
+            provisional.into_iter().partition(|observation| observation.is_expired_at(now));
+        let active_count = active.len();
+        let shown = active
+            .iter()
+            .take(limit)
+            .map(|observation| observation_view(observation, now))
+            .collect::<ToolResult<Vec<_>>>()?;
+        let omitted_count = active_count - shown.len();
+        let expired_count = expired.len();
+
+        let mut section = json!({
+            "label": "tentative",
+            "guidance": "Tentative guidance under trial. Apply each observation's behavioral_consequence in this session, and notice whether it helps. Each stops shaping packets when it is retired or reaches its expires_at; promote it with agentpalace_self_observation_review to make it durable.",
+            "active_count": active_count,
+            "observations": shown,
+            "omitted_count": omitted_count,
+            "expired_without_review_count": expired_count,
+        });
+        if omitted_count > 0 {
+            section["omitted_note"] = Value::from(format!(
+                "{omitted_count} more active provisional observation(s) are not shown. List them with agentpalace_identity_packet and a larger provisional_limit (max {MAX_PROVISIONAL_PACKET_LIMIT})."
+            ));
+        }
+        if expired_count > 0 {
+            section["expired_note"] = Value::from(format!(
+                "{expired_count} provisional observation(s) expired without review and no longer shape this packet. List them with agentpalace_identity_packet and include_expired: true, then promote or retire each with agentpalace_self_observation_review."
+            ));
+        }
+        if include_expired {
+            section["expired_observations"] = Value::from(
+                expired
+                    .iter()
+                    .take(limit)
+                    .map(|observation| observation_view(observation, now))
+                    .collect::<ToolResult<Vec<_>>>()?,
+            );
+        }
+        Ok(section)
     }
 
     fn collect_packet_observations(
@@ -3217,48 +3677,42 @@ where
                 loop {
                     // Fan out with a wider bounded window when local branch rows
                     // shadow remote candidates, matching local overlay semantics.
-                    let local_values: Vec<Value> = if include_local {
-                        self.search
-                            .search(
-                                self.storage.drawer_store(),
-                                &SearchQuery {
-                                    text: query.clone(),
-                                    wing: wing.clone(),
-                                    room: room.clone(),
-                                    limit: candidate_limit,
-                                    profile: self.config.embedding_profile,
-                                    view: view.clone(),
-                                    freshness: Some(freshness),
-                                },
-                            )
-                            .await
-                            .map_tool()?
-                            .into_iter()
-                            .map(|result| {
-                                let mut obj = json!({
-                                    "drawer_id": result.drawer_id,
-                                    "wing": result.wing,
-                                    "room": result.room,
-                                    "similarity": round_similarity(result.score),
-                                    "text": result.content,
-                                    "source_file": result.source_file,
-                                    "content_hash": hash_text(&result.content),
-                                    "origin": "local",
-                                });
-                                if result.stale {
-                                    obj["stale"] = json!(true);
-                                }
-                                if let Some(ref v) = result.view {
-                                    obj["view"] = json!(v);
-                                }
-                                insert_temporal_fields(&mut obj, &result);
-                                insert_local_provenance(&mut obj, &result, &palace_id);
-                                obj
-                            })
-                            .collect()
-                    } else {
-                        vec![]
-                    };
+                    // Corrections apply to local hits here; each remote applies its own to its
+                    // own hits, and that swap is trusted (an older remote's hits pass through).
+                    let (local_values, local_retracted): (Vec<Value>, Option<Value>) =
+                        if include_local {
+                            let page = self
+                                .search
+                                .search_corrected(
+                                    self.storage.drawer_store(),
+                                    self.storage.operational_store(),
+                                    &SearchQuery {
+                                        text: query.clone(),
+                                        wing: wing.clone(),
+                                        room: room.clone(),
+                                        limit: candidate_limit,
+                                        profile: self.config.embedding_profile,
+                                        view: view.clone(),
+                                        freshness: Some(freshness),
+                                    },
+                                )
+                                .await
+                                .map_tool()?;
+                            let values = page
+                                .results
+                                .iter()
+                                .map(|entry| {
+                                    let mut obj = local_search_result_json(&entry.result, &palace_id);
+                                    obj["content_hash"] = json!(hash_text(&entry.result.content));
+                                    obj["origin"] = json!("local");
+                                    entry.annotate_json(&mut obj);
+                                    obj
+                                })
+                                .collect();
+                            (values, page.retracted_json())
+                        } else {
+                            (vec![], None)
+                        };
                     let mut payload = router
                         .search(
                             local_values,
@@ -3286,6 +3740,25 @@ where
                         }
                         payload["prefer"] = json!(freshness.as_str());
                         payload["retrieved_at"] = json!(retrieved_at);
+                        // Local retractions first, then each remote's (already tagged with
+                        // its origin); one replicated correction is listed once.
+                        let local_list =
+                            local_retracted.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                        let remote_list = payload
+                            .get("retracted")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let retracted = crate::federation::merge_retracted(vec![
+                            ("local".to_owned(), local_list),
+                            (String::new(), remote_list),
+                        ]);
+                        if let Some(object) = payload.as_object_mut() {
+                            object.remove("retracted");
+                            if !retracted.is_empty() {
+                                object.insert("retracted".to_owned(), Value::Array(retracted));
+                            }
+                        }
                         return Ok(payload);
                     }
                     candidate_limit = candidate_limit.saturating_mul(2).min(max_candidate_limit);
@@ -3293,10 +3766,11 @@ where
             }
         }
 
-        let results = self
+        let page: CorrectedSearch = self
             .search
-            .search(
+            .search_corrected(
                 self.storage.drawer_store(),
+                self.storage.operational_store(),
                 &SearchQuery {
                     text: query.clone(),
                     wing: wing.clone(),
@@ -3310,7 +3784,7 @@ where
             .await
             .map_tool()?;
 
-        let payload = json!({
+        let mut payload = json!({
             "query": query,
             "filters": {
                 "wing": wing.as_ref().map(|value| value.to_string()),
@@ -3319,26 +3793,15 @@ where
             },
             "prefer": freshness.as_str(),
             "retrieved_at": retrieved_at,
-            "results": results.into_iter().map(|result| {
-                let mut obj = json!({
-                    "drawer_id": result.drawer_id,
-                    "wing": result.wing,
-                    "room": result.room,
-                    "similarity": round_similarity(result.score),
-                    "text": result.content,
-                    "source_file": result.source_file,
-                });
-                if result.stale {
-                    obj["stale"] = json!(true);
-                }
-                if let Some(ref v) = result.view {
-                    obj["view"] = json!(v);
-                }
-                insert_temporal_fields(&mut obj, &result);
-                insert_local_provenance(&mut obj, &result, &palace_id);
+            "results": page.results.iter().map(|entry| {
+                let mut obj = local_search_result_json(&entry.result, &palace_id);
+                entry.annotate_json(&mut obj);
                 obj
             }).collect::<Vec<_>>()
         });
+        if let Some(retracted) = page.retracted_json() {
+            payload["retracted"] = retracted;
+        }
         Ok(payload)
     }
 
@@ -3400,6 +3863,8 @@ where
         let threshold =
             optional_f32(arguments, "threshold")?.unwrap_or(DEFAULT_DUPLICATE_THRESHOLD);
         let mut matches = self.find_duplicates(&content, threshold, None, None).await?;
+        // Local matches only: a remote's drawer IDs mean nothing to this correction store.
+        self.annotate_duplicate_corrections(&mut matches).await?;
 
         // ── Federation path ──
         if let Some(router) = &self.federation {
@@ -3574,6 +4039,8 @@ where
                                     drawer_id: Some(existing_drawer_id.to_owned()),
                                     operation_id: None,
                                     allow_near_duplicate,
+                                    origin_palace_id: None,
+                                    origin_filed_at: None,
                                 },
                             },
                         )
@@ -3603,6 +4070,8 @@ where
                     return Ok(result);
                 }
             }
+            let mut duplicates = duplicates;
+            self.annotate_duplicate_corrections(&mut duplicates).await?;
             let mut refusal = json!({
                 "success": false,
                 "reason": "duplicate",
@@ -3613,6 +4082,39 @@ where
                 && duplicates.iter().any(|entry| entry["relation"] == "near_duplicate")
             {
                 refusal["hint"] = json!("allow_near_duplicate");
+            }
+            // An exact copy filed in another wing can be moved rather than copied (issue #88).
+            // These matches come from the local palace's own search, so their IDs are local
+            // drawers; a remote-routed add returned the remote's response above. An exact copy
+            // blocks whatever `allow_near_duplicate` says, so this hint takes precedence. It is
+            // left out when the move itself would be refused because the two wings are not
+            // stored in the same palaces.
+            let movable_copy = duplicates.iter().any(|entry| {
+                let (Some(other_id), Some(other_wing), Some(other_room)) = (
+                    entry["id"].as_str().and_then(|value| DrawerId::new(value).ok()),
+                    entry["wing"].as_str().and_then(|value| WingId::new(value).ok()),
+                    entry["room"].as_str().and_then(|value| RoomId::new(value).ok()),
+                ) else {
+                    return false;
+                };
+                entry["relation"] == "exact"
+                    && other_wing != wing
+                    && self
+                        // The match carries no source label; this is the plan of an
+                        // ordinary authored drawer.
+                        .move_plan(
+                            &other_id,
+                            None,
+                            (&other_wing, Some(&other_room)),
+                            (&wing, Some(&room)),
+                        )
+                        .is_ok_and(|plan| plan.is_ok())
+            });
+            if movable_copy {
+                refusal["hint"] = json!(
+                    "agentpalace_move_drawer: an exact copy is already filed in another wing; \
+                     move that drawer (its `id` under `matches`) instead of filing a copy"
+                );
             }
             return Ok(refusal);
         }
@@ -3680,6 +4182,8 @@ where
                             drawer_id: Some(drawer_id.as_str().to_owned()),
                             operation_id: None,
                             allow_near_duplicate,
+                            origin_palace_id: None,
+                            origin_filed_at: None,
                         },
                     },
                 )
@@ -3814,12 +4318,23 @@ where
         // docs/Federation.md §1.5), so leaving it out here would make every
         // local deletion silently invisible to scoped remote readers.
         let existing = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()?;
+        // A held drawer kept local by its label or by its correction lineage (a replacement
+        // has no label of its own) is deleted locally: see `held_routing_label`.
+        let lineage_label = match &existing {
+            Some(drawer) => {
+                self.held_routing_label(&[(&drawer.wing, Some(&drawer.room))], &[drawer]).await?
+            }
+            None => None,
+        };
         let route = existing.as_ref().and_then(|drawer| {
             self.federation.as_ref().map(|router| {
+                let label = lineage_label.as_deref().or_else(|| {
+                    (!drawer.source_file.is_empty()).then_some(drawer.source_file.as_str())
+                });
                 router.resolve_drawer_route(
                     Some(drawer.wing.as_str()),
                     Some(drawer.room.as_str()),
-                    (!drawer.source_file.is_empty()).then_some(drawer.source_file.as_str()),
+                    label,
                 )
             })
         });
@@ -3973,6 +4488,271 @@ where
         Ok(result)
     }
 
+    /// How a move from the `source` wing (and room, when known) to the `destination` is carried
+    /// out (issue #88): `Ok` with the route both wings share, or `Err` with the
+    /// `cross_palace_move` refusal when they are not stored in the same palaces. A move never
+    /// changes which palaces hold a drawer, so it is supported only when both wings are local,
+    /// both `remote` to the same remote, or both `write: both` with the same remote.
+    ///
+    /// `source_file` is the label that routes the drawer when the local palace holds it: the
+    /// label that keeps it local by its own label or its correction lineage
+    /// (`held_routing_label`), else its stored label. It is applied to both places, as the add
+    /// applied it, so a drawer kept local (`diary:`) is routed local on both sides and moved
+    /// locally.
+    fn move_plan(
+        &self,
+        drawer_id: &DrawerId,
+        source_file: Option<&str>,
+        source: (&WingId, Option<&RoomId>),
+        destination: (&WingId, Option<&RoomId>),
+    ) -> ToolResult<std::result::Result<CorrectionRoute, Value>> {
+        let from = self.drawer_write_route(source.0, source.1, source_file)?;
+        let to = self.drawer_write_route(destination.0, destination.1, source_file)?;
+        let supported = match (&from, &to) {
+            (CorrectionRoute::Local, CorrectionRoute::Local) => true,
+            (CorrectionRoute::Remote(a), CorrectionRoute::Remote(b))
+            | (CorrectionRoute::Both(a), CorrectionRoute::Both(b)) => a == b,
+            _ => false,
+        };
+        if supported {
+            return Ok(Ok(from));
+        }
+        let stored_in = |route: &CorrectionRoute| match route {
+            CorrectionRoute::Local => "the local palace only".to_owned(),
+            CorrectionRoute::Remote(remote) => format!("remote `{remote}` only (`remote`)"),
+            CorrectionRoute::Both(remote) => {
+                format!("both the local palace and remote `{remote}` (`write: both`)")
+            }
+        };
+        Ok(Err(json!({
+            "success": false,
+            "reason": "cross_palace_move",
+            "drawer_id": drawer_id.as_str(),
+            "message": format!(
+                "the drawer's wing `{}` is stored in {}, and the destination wing `{}` in {}. A \
+                 move never changes which palaces hold a drawer, so both wings must be stored in \
+                 the same palaces. Nothing was stored",
+                source.0,
+                stored_in(&from),
+                destination.0,
+                stored_in(&to),
+            ),
+        })))
+    }
+
+    /// Refuse a `write: both` move up front when its remote says it cannot take moves, so
+    /// nothing is moved locally that could never replicate. An unreachable remote (capability
+    /// unknown) does not block the local move: the outbox retries.
+    async fn refuse_unreplicable_move(&self, remote: &str) -> ToolResult<()> {
+        let Some(router) = &self.federation else { return Ok(()) };
+        if router
+            .remote_has_capability(remote, agentpalace_federation::DRAWER_MOVES_V1_CAPABILITY)
+            .await
+            == Some(false)
+        {
+            return Err(ToolError::InvalidParams(format!(
+                "these wings are written to both palaces (`write: both`), and remote `{remote}` \
+                 does not support drawer moves (it does not advertise `{}`); nothing was stored",
+                agentpalace_federation::DRAWER_MOVES_V1_CAPABILITY
+            )));
+        }
+        Ok(())
+    }
+
+    /// `agentpalace_move_drawer` (issue #88): move one drawer to another wing and/or room in
+    /// one atomic write, keeping its ID. Local wings move locally; two `remote` wings of one
+    /// remote move on that remote; two `write: both` wings of one remote move locally and
+    /// replicate through the durable outbox. Any other pair is refused (`cross_palace_move`).
+    async fn tool_move_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
+        let wing = parse_wing_id(&required_string(arguments, "wing")?)?;
+        let room = optional_string(arguments, "room")?.map(|room| parse_room_id(&room)).transpose()?;
+        let moved_by = optional_string(arguments, "moved_by")?.unwrap_or_else(|| "mcp".to_owned());
+        let from_wing =
+            optional_string(arguments, "from_wing")?.map(|value| parse_wing_id(&value)).transpose()?;
+        let federated = self.federation.is_some();
+
+        // The local palace's own record decides where the drawer is: a caller-supplied
+        // `from_wing` never overrides it, and is used only to route a drawer the local palace
+        // does not hold.
+        let current = self.storage.drawer_store().get_drawer(&drawer_id).await.map_tool()?;
+        let (source_wing, source_room) = match &current {
+            Some(current) => {
+                if from_wing.as_ref().is_some_and(|stated| *stated != current.wing) {
+                    return Ok(json!({
+                        "success": false,
+                        "reason": "drawer_in_another_wing",
+                        "drawer_id": drawer_id.as_str(),
+                        "message": "the local palace holds this drawer in another wing than \
+                                    `from_wing`; nothing was sent or stored",
+                    }));
+                }
+                // Refused here, before any routing, exactly as storage would refuse it.
+                if let Some(reason) = not_movable_reason(current) {
+                    return move_outcome_json(
+                        &drawer_id,
+                        MoveDrawerOutcome::Rejected(MoveRejection::NotMovable {
+                            reason,
+                            ingest_mode: current.ingest_mode.clone(),
+                        }),
+                    );
+                }
+                (current.wing.clone(), Some(current.room.clone()))
+            }
+            None => match &from_wing {
+                Some(stated) => (stated.clone(), None),
+                None => {
+                    let mut refusal = move_outcome_json(
+                        &drawer_id,
+                        MoveDrawerOutcome::Rejected(MoveRejection::NotFound),
+                    )?;
+                    if federated {
+                        refusal["hint"] = json!(
+                            "to move a drawer held by a remote palace, pass `from_wing`: the wing \
+                             it is in, routed to write to that remote"
+                        );
+                    }
+                    return Ok(refusal);
+                }
+            },
+        };
+        let destination_room = room.clone().or_else(|| source_room.clone());
+        if wing.as_str() == SHARED_AGENT_DIARY_WING
+            || destination_room.as_ref().is_some_and(|room| room.as_str() == DIARY_ROOM)
+        {
+            return move_outcome_json(
+                &drawer_id,
+                MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination),
+            );
+        }
+        // A held drawer kept local in both places by its label or by its correction lineage (a
+        // former replacement has no label of its own) moves locally: see `held_routing_label`.
+        let lineage_label = match &current {
+            Some(current) => {
+                self.held_routing_label(
+                    &[(&source_wing, source_room.as_ref()), (&wing, destination_room.as_ref())],
+                    &[current],
+                )
+                .await?
+            }
+            None => None,
+        };
+        let route = match self.move_plan(
+            &drawer_id,
+            lineage_label
+                .as_deref()
+                .or_else(|| current.as_ref().map(|current| current.source_file.as_str())),
+            (&source_wing, source_room.as_ref()),
+            (&wing, destination_room.as_ref()),
+        )? {
+            Ok(route) => route,
+            Err(refusal) => return Ok(refusal),
+        };
+
+        let replicate_to = match route {
+            CorrectionRoute::Local => None,
+            CorrectionRoute::Remote(remote) => {
+                // Both wings are written on the remote, which answers for the drawers it holds,
+                // even when a stale local copy exists.
+                let Some(router) = &self.federation else {
+                    return Err(ToolError::InvalidParams("federation is not configured".to_owned()));
+                };
+                let request = agentpalace_federation::DrawerMoveRequest {
+                    drawer_id: drawer_id.as_str().to_owned(),
+                    wing: wing.as_str().to_owned(),
+                    room: room.as_ref().map(|room| room.as_str().to_owned()),
+                    moved_by: Some(moved_by),
+                    operation_id: None,
+                };
+                return router.move_drawer_remote(&remote, request).await;
+            }
+            CorrectionRoute::Both(remote) => {
+                self.refuse_unreplicable_move(&remote).await?;
+                Some(remote)
+            }
+        };
+
+        // From here the move is made in the local palace. A drawer it did not hold when it was
+        // read above is `not_found` now, without asking storage again: another process sharing
+        // this palace could have added the drawer since, and moving it here with nothing
+        // staged would leave a `write: both` remote copy where its queued add puts it.
+        if current.is_none() {
+            return move_outcome_json(&drawer_id, MoveDrawerOutcome::Rejected(MoveRejection::NotFound));
+        }
+
+        // `write: both`: stage the replication before the local move (activated after it,
+        // cancelled if nothing moved). The payload names the destination room explicitly, so
+        // the remote copy ends where the local one does, and it is ordered with the drawer's
+        // other mutations (its add included) by the drawer ID.
+        let staged = match (&replicate_to, &destination_room, &current) {
+            (Some(remote), Some(destination_room), Some(_)) => Some(
+                self.stage_replication(
+                    format!(
+                        "drawer-move:{drawer_id}:{}",
+                        OffsetDateTime::now_utc().unix_timestamp_nanos()
+                    ),
+                    "drawer_move",
+                    drawer_id.as_str().to_owned(),
+                    remote.clone(),
+                    drawer_id.as_str().to_owned(),
+                    ReplicationMutation::DrawerMove {
+                        request: agentpalace_federation::DrawerMoveRequest {
+                            drawer_id: drawer_id.as_str().to_owned(),
+                            wing: wing.as_str().to_owned(),
+                            room: Some(destination_room.as_str().to_owned()),
+                            moved_by: Some(moved_by.clone()),
+                            // Delivery sends the outbox operation's own ID.
+                            operation_id: None,
+                        },
+                    },
+                )
+                .map_tool()?,
+            ),
+            _ => None,
+        };
+
+        // A staged replication was planned from the place read above and pins the destination
+        // room, so the local move uses the same room and requires the drawer to still be in the
+        // wing and room that were read. If another writer (another process sharing this palace)
+        // changed either in between, the move is `not_found` and the staged operation is
+        // cancelled below, so the two palaces cannot end up disagreeing. Without replication,
+        // storage resolves an omitted room itself and checks nothing.
+        let (room, expected_wing, expected_room) = match &staged {
+            Some(_) => {
+                (destination_room.clone(), Some(source_wing.clone()), source_room.clone())
+            }
+            None => (room, None, None),
+        };
+        let request = DrawerMove {
+            drawer_id: drawer_id.clone(),
+            wing,
+            room,
+            moved_by,
+            by: None,
+            expected_wing,
+            expected_room,
+        };
+        let commit_started = std::time::Instant::now();
+        // On an error the move's outcome is unknown, so a staged intent is left staged: startup
+        // reconciliation activates it if the drawer is in the destination and cancels it if not.
+        let outcome = self.storage.move_drawer(&request).await.map_tool()?;
+        self.metrics.record("commit", commit_started.elapsed());
+        let moved = matches!(outcome, MoveDrawerOutcome::Moved { .. });
+        if let Some(operation) = &staged
+            && !moved
+        {
+            self.cancel_staged_replication(operation);
+        }
+        let mut result = move_outcome_json(&drawer_id, outcome)?;
+        if let Some(operation) = &staged
+            && moved
+        {
+            let operation = self.activate_replication(operation).map_err(ToolError::Internal)?;
+            result["replication"] = replication_status_for_operation(&operation);
+        }
+        Ok(result)
+    }
+
     async fn tool_diary_write(&mut self, arguments: &Value) -> ToolResult<Value> {
         let agent_name = required_string(arguments, "agent_name")?;
         let entry = required_string(arguments, "entry")?;
@@ -4075,7 +4855,7 @@ where
         drawers.retain(|drawer| diary_entry_matches(drawer, updated_at(drawer), &filters));
 
         if drawers.is_empty() {
-            return Ok(json!({
+            let mut payload = json!({
                 "scope": "all_wings",
                 "agent": filters.agent_name.clone(),
                 "wing": filters.wing.as_ref().map(|wing| wing.as_str()),
@@ -4083,12 +4863,14 @@ where
                 "since": filters.since.map(format_rfc3339).transpose()?,
                 "entries": [],
                 "message": "No diary entries yet.",
-            }));
+            });
+            if let Some(until) = filters.until {
+                payload["until"] = json!(format_rfc3339(until)?);
+            }
+            return Ok(payload);
         }
 
-        drawers.sort_by(|left, right| {
-            updated_at(right).cmp(&updated_at(left)).then_with(|| right.filed_at.cmp(&left.filed_at))
-        });
+        drawers.sort_by(|left, right| diary_recency_order(left, right, &updated_at));
         let total = drawers.len();
         let entries = drawers
             .into_iter()
@@ -4099,7 +4881,7 @@ where
             })
             .collect::<ToolResult<Vec<_>>>()?;
 
-        Ok(json!({
+        let mut payload = json!({
             "scope": "all_wings",
             "agent": filters.agent_name.clone(),
             "wing": filters.wing.as_ref().map(|wing| wing.as_str()),
@@ -4108,7 +4890,11 @@ where
             "entries": entries,
             "total": total,
             "showing": total.min(filters.last_n),
-        }))
+        });
+        if let Some(until) = filters.until {
+            payload["until"] = json!(format_rfc3339(until)?);
+        }
+        Ok(payload)
     }
 
     async fn diary_read_detail(
@@ -4311,12 +5097,17 @@ where
         }))
     }
 
+    /// The wake-up diary window: every entry last written at or after `since`, plus older ones
+    /// until `minimum_entries` are selected, newest first. Only the newest `cap` are rendered;
+    /// `updated` lists the last-update time of every selected entry so the omitted ones can be
+    /// retrieved.
     async fn wake_up_diary_payload(
         &mut self,
         current_agent: Option<&str>,
         since: OffsetDateTime,
         minimum_entries: usize,
-    ) -> ToolResult<Value> {
+        cap: usize,
+    ) -> ToolResult<WakeUpDiary> {
         let room = parse_room_id(DIARY_ROOM)?;
         let mut drawers = self
             .storage
@@ -4331,11 +5122,9 @@ where
         let updated_at = |drawer: &DrawerRecord| {
             last_updated.get(&drawer.id).copied().unwrap_or(drawer.filed_at)
         };
-        drawers.sort_by(|left, right| {
-            updated_at(right).cmp(&updated_at(left)).then_with(|| right.filed_at.cmp(&left.filed_at))
-        });
+        drawers.sort_by(|left, right| diary_recency_order(left, right, &updated_at));
 
-        let entries = drawers
+        let selected = drawers
             .into_iter()
             .scan(0usize, |shown, drawer| {
                 if updated_at(&drawer) < since && *shown >= minimum_entries {
@@ -4346,8 +5135,10 @@ where
                 }
             })
             .collect::<Vec<_>>();
+        let updated = selected.iter().map(&updated_at).collect::<Vec<_>>();
+        let entries = selected.into_iter().take(cap).collect::<Vec<_>>();
 
-        // Bulk-fetch summaries for all entries in a single query.
+        // Bulk-fetch summaries for the rendered entries in a single query.
         let ids: Vec<DrawerId> = entries.iter().map(|d| d.id.clone()).collect();
         let summaries: std::collections::HashMap<DrawerId, String> = self
             .storage
@@ -4370,31 +5161,44 @@ where
             .collect::<ToolResult<Vec<_>>>()?;
 
         if entries.is_empty() {
-            return Ok(json!({
+            return Ok(WakeUpDiary {
+                header: json!({
+                    "scope": "all_wings",
+                    "current_agent": current_agent,
+                    "since": format_rfc3339(since)?,
+                    "minimum_entries": minimum_entries,
+                    "entries": [],
+                    "message": "No diary entries yet.",
+                }),
+                entries,
+                updated,
+            });
+        }
+
+        // `entries` and `showing` are filled in by the budget pass; `total` counts every entry
+        // the window selected.
+        Ok(WakeUpDiary {
+            header: json!({
                 "scope": "all_wings",
                 "current_agent": current_agent,
                 "since": format_rfc3339(since)?,
                 "minimum_entries": minimum_entries,
                 "entries": [],
-                "message": "No diary entries yet.",
-            }));
-        }
-
-        let showing = entries.len();
-        Ok(json!({
-            "scope": "all_wings",
-            "current_agent": current_agent,
-            "since": format_rfc3339(since)?,
-            "minimum_entries": minimum_entries,
-            "entries": entries,
-            "total": showing,
-            "showing": showing,
-        }))
+                "total": updated.len(),
+                "showing": 0,
+            }),
+            entries,
+            updated,
+        })
     }
 
     async fn tool_traverse(&mut self, arguments: &Value) -> ToolResult<Value> {
         let start_room = required_string(arguments, "start_room")?;
         let max_hops = optional_usize(arguments, "max_hops")?.unwrap_or(2);
+        let options = TraverseOptions {
+            include_mined: optional_bool(arguments, "include_mined")?.unwrap_or(true),
+            limit: clamp_traverse_limit(optional_usize(arguments, "limit")?),
+        };
         let snapshot = self.graph_snapshot().await?;
         if !snapshot.nodes.contains_key(&start_room) {
             return Ok(json!({
@@ -4402,7 +5206,7 @@ where
                 "suggestions": fuzzy_match_rooms(&start_room, &snapshot),
             }));
         }
-        Ok(json!(traverse_graph(&snapshot, &start_room, max_hops)))
+        Ok(json!(traverse_graph(&snapshot, &start_room, max_hops, options)))
     }
 
     async fn tool_find_tunnels(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -4412,13 +5216,16 @@ where
         let wing_b = optional_string(arguments, "wing_b")?
             .map(|value| parse_wing_id(&value).map(|wing| wing.as_str().to_owned()))
             .transpose()?;
+        let include_mined = optional_bool(arguments, "include_mined")?.unwrap_or(true);
         let snapshot = self.graph_snapshot().await?;
-        Ok(json!(find_tunnels(&snapshot, wing_a.as_deref(), wing_b.as_deref())))
+        Ok(json!(find_tunnels(&snapshot, wing_a.as_deref(), wing_b.as_deref(), include_mined)))
     }
 
-    async fn tool_graph_stats(&mut self) -> ToolResult<Value> {
+    async fn tool_graph_stats(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let include_mined = optional_bool(arguments, "include_mined")?.unwrap_or(false);
         let snapshot = self.graph_snapshot().await?;
-        Ok(serde_json::to_value(snapshot.stats).map_tool_internal()?)
+        Ok(serde_json::to_value(palace_graph_stats(&snapshot, include_mined))
+            .map_tool_internal()?)
     }
 
     async fn tool_kg_query(&mut self, arguments: &Value) -> ToolResult<Value> {
@@ -4860,8 +5667,25 @@ where
         self.storage.drawer_store().list_drawers(&DrawerFilter::default()).await.map_tool()
     }
 
-    async fn graph_snapshot(&self) -> ToolResult<PalaceGraphSnapshot> {
-        derive_palace_graph_from_store(self.storage.drawer_store()).await.map_tool_internal()
+    /// The palace graph for the drawer data as it is now (issue #132): reused from memory or
+    /// from the persisted document while the drawer data version is unchanged, otherwise
+    /// derived from projected drawer metadata and persisted. Failing to read or write the
+    /// persisted document is logged and never fails the call.
+    async fn graph_snapshot(&mut self) -> ToolResult<Arc<PalaceGraphSnapshot>> {
+        let lookup = self
+            .graph_cache
+            .snapshot(self.storage.drawer_store(), self.storage.operational_store())
+            .await
+            .map_tool_internal()?;
+        for warning in &lookup.warnings {
+            tracing::warn!(error = %warning, "palace graph snapshot persistence failed");
+        }
+        tracing::debug!(
+            source = ?lookup.source,
+            data_version = lookup.data_version.as_deref().unwrap_or("unknown"),
+            "palace graph snapshot"
+        );
+        Ok(lookup.snapshot)
     }
 
     /// Semantic matches at or above `threshold`, each classified against the
@@ -4870,6 +5694,938 @@ where
     /// `wing` and `source_file` describe the incoming drawer; without them only
     /// the content-based rules apply (as for `check_duplicate`). Freshness never
     /// affects this check: it uses pure semantic search.
+    /// Attach a `correction` member to every local duplicate match on a drawer that has a head
+    /// (issue #156). The match stays a match.
+    async fn annotate_duplicate_corrections(&self, matches: &mut [Value]) -> ToolResult<()> {
+        let drawers = matches
+            .iter()
+            .filter_map(|entry| {
+                let id = DrawerId::new(entry["id"].as_str()?).ok()?;
+                Some((id, entry["content_hash"].as_str()?.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        let markers = correction_markers(
+            &drawers,
+            self.storage.operational_store(),
+            self.storage.drawer_store(),
+        )
+        .await
+        .map_tool()?;
+        for entry in matches.iter_mut() {
+            let marker = entry["id"]
+                .as_str()
+                .and_then(|id| DrawerId::new(id).ok())
+                .and_then(|id| markers.get(&id));
+            if let Some(marker) = marker {
+                entry["correction"] = marker.to_json();
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a correction or withdrawal in `wing` (`room`, when known) is written, following
+    /// the drawer write routing of that wing (issue #156): the local palace, a remote palace
+    /// (`remote`, or `combined` with `write: remote`), or both (`write: both`: local first,
+    /// then replicated through the durable outbox). Diary-shaped places are always local, as
+    /// for adds.
+    fn correction_route(&self, wing: &WingId, room: Option<&RoomId>) -> ToolResult<CorrectionRoute> {
+        self.drawer_write_route(wing, room, None)
+    }
+
+    /// [`Self::correction_route`] for a correction (or withdrawal) whose drawers the local
+    /// palace holds: see [`Self::held_routing_label`]. If any held drawer is kept local, by its
+    /// own label or by its lineage, the write is local: nothing is sent and nothing is queued.
+    /// A new correction's targets already agree ([`Self::mixed_locality_refusal`]); for a
+    /// withdrawal, whose drawers can disagree once some were deleted, local wins, because
+    /// sending is the harm.
+    async fn held_correction_route(
+        &self,
+        wing: &WingId,
+        room: Option<&RoomId>,
+        held: &[&DrawerRecord],
+    ) -> ToolResult<CorrectionRoute> {
+        if self.held_routing_label(&[(wing, room)], held).await?.is_some() {
+            return Ok(CorrectionRoute::Local);
+        }
+        self.correction_route(wing, room)
+    }
+
+    /// The refusal for a correction whose targets disagree on locality, or `None` when they
+    /// agree. In a wing that writes to a remote, a target the local palace holds and keeps
+    /// local (by its `diary:` label or its correction lineage, see
+    /// [`Self::held_routing_label`]) cannot share a correction with a target that is not kept
+    /// local. Kept wholly local, the correction would be missing from the remote's copy of the
+    /// other targets, and every later correction of them would be refused there after its
+    /// content was sent. Sent, it would name a drawer that never left this palace. Nothing is
+    /// stored and nothing is sent; the caller corrects the two groups separately.
+    async fn mixed_locality_refusal(
+        &self,
+        wing: &WingId,
+        room: Option<&RoomId>,
+        targets: &[DrawerId],
+        held: &HashMap<DrawerId, &DrawerRecord>,
+    ) -> ToolResult<Option<Value>> {
+        // A target the local palace does not hold lives on the remote in a wing written there.
+        // A `write: both` wing holds every drawer locally, so there it is simply missing, and
+        // storage answers for it (`targets_missing`, or a replay).
+        let absent_is_remote = match self.correction_route(wing, room)? {
+            CorrectionRoute::Local => return Ok(None),
+            CorrectionRoute::Remote(_) => true,
+            CorrectionRoute::Both(_) => false,
+        };
+        let mut kept_local = Vec::new();
+        let mut not_kept_local = Vec::new();
+        for id in targets {
+            let kept = match held.get(id) {
+                Some(drawer) => {
+                    self.held_routing_label(&[(wing, room)], &[*drawer]).await?.is_some()
+                }
+                None if absent_is_remote => false,
+                None => continue,
+            };
+            if kept {
+                kept_local.push(id.as_str());
+            } else {
+                not_kept_local.push(id.as_str());
+            }
+        }
+        if kept_local.is_empty() || not_kept_local.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(json!({
+            "success": false,
+            "reason": "mixed_locality",
+            "message": "this wing writes to a remote palace, and these targets disagree on where they live: `kept_local` are held only by the local palace (a `diary:` source label, or a replacement descended from such a drawer), `not_kept_local` are not. One correction cannot name both; nothing was stored and nothing was sent. Correct each group in its own call.",
+            "kept_local": kept_local,
+            "not_kept_local": not_kept_local,
+        })))
+    }
+
+    /// The source label that keeps a write to `held` (drawers the local palace holds) local in
+    /// every one of `places`, or `None` when no label does. The one rule for every tool that
+    /// routes a write for a held drawer: correct, withdraw, delete and move.
+    ///
+    /// A held drawer's own stored label counts, as it did when the drawer was added. A
+    /// correction's replacement is filed without a label, so a held drawer that is the
+    /// replacement of a local correction carries its lineage instead: the walk follows it back
+    /// to the targets of the correction that introduced it, and on to theirs, and the first
+    /// label among them that keeps the write local is returned. The walk reads local correction
+    /// records only and visits each drawer once (so a cycle ends it). It passes through a
+    /// drawer that was deleted, which has no label to read but whose records remain.
+    ///
+    /// The walk fails closed. A lineage of more than [`MAX_HELD_LINEAGE_DRAWERS`] drawers is
+    /// not searched to its end, and an unfinished search is not proof that no label exists, so
+    /// the write is refused with an error before anything is stored or sent. Nothing is walked
+    /// when every place is local anyway.
+    async fn held_routing_label(
+        &self,
+        places: &[(&WingId, Option<&RoomId>)],
+        held: &[&DrawerRecord],
+    ) -> ToolResult<Option<String>> {
+        let mut all_local = true;
+        for (wing, room) in places {
+            all_local &= self.drawer_write_route(wing, *room, None)? == CorrectionRoute::Local;
+        }
+        if all_local {
+            return Ok(None);
+        }
+        let keeps_local = |drawer: &DrawerRecord| -> ToolResult<bool> {
+            if drawer.source_file.is_empty() {
+                return Ok(false);
+            }
+            for (wing, room) in places {
+                if self.drawer_write_route(wing, *room, Some(drawer.source_file.as_str()))?
+                    != CorrectionRoute::Local
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let mut start = Vec::with_capacity(held.len());
+        for drawer in held {
+            if keeps_local(drawer)? {
+                return Ok(Some(drawer.source_file.clone()));
+            }
+            start.push(drawer.id.clone());
+        }
+        let store = self.storage.operational_store();
+        let lineage = lineage_ancestors(&start, MAX_HELD_LINEAGE_DRAWERS, |id| {
+            store.correction_history(id).map(|history| {
+                history.introduced_by.map_or_else(Vec::new, |correction| {
+                    correction.targets.into_iter().map(|target| target.target_id).collect()
+                })
+            })
+        })
+        .map_tool()?;
+        let ancestors = match lineage {
+            Lineage::Complete(ancestors) => ancestors,
+            Lineage::TooLong => {
+                let ids = start.iter().map(DrawerId::as_str).collect::<Vec<_>>().join("`, `");
+                return Err(ToolError::InvalidParams(format!(
+                    "the correction lineage of `{ids}` is longer than \
+                     {MAX_HELD_LINEAGE_DRAWERS} drawers, so this palace cannot tell whether the \
+                     write must stay local; nothing was stored and nothing was sent"
+                )));
+            }
+        };
+        // Nearest ancestors first, so the usual short lineage is one lookup.
+        for chunk in ancestors.chunks(HELD_LINEAGE_LOOKUP_CHUNK) {
+            let drawers = self
+                .storage
+                .drawer_store()
+                .list_drawers(&DrawerFilter {
+                    ids: chunk.to_vec(),
+                    include_all_views: true,
+                    ..DrawerFilter::default()
+                })
+                .await
+                .map_tool()?;
+            for drawer in &drawers {
+                if keeps_local(drawer)? {
+                    return Ok(Some(drawer.source_file.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::correction_route`] for a drawer whose source label is known: the label goes to
+    /// the router too, so a `diary:` label keeps a drawer local exactly as it did when it was
+    /// added (see `tool_add_drawer`).
+    fn drawer_write_route(
+        &self,
+        wing: &WingId,
+        room: Option<&RoomId>,
+        source_file: Option<&str>,
+    ) -> ToolResult<CorrectionRoute> {
+        let Some(router) = &self.federation else { return Ok(CorrectionRoute::Local) };
+        if wing.as_str() == SHARED_AGENT_DIARY_WING
+            || room.is_some_and(|room| room.as_str() == DIARY_ROOM)
+        {
+            return Ok(CorrectionRoute::Local);
+        }
+        let route =
+            router.resolve_drawer_route(Some(wing.as_str()), room.map(RoomId::as_str), source_file);
+        let target = router.resolve_write_target(&route);
+        let remote = || {
+            route.remote.clone().ok_or_else(|| {
+                ToolError::InvalidParams(format!(
+                    "wing `{wing}` is routed to write to a remote palace, but no remote is \
+                     configured for it; nothing was stored"
+                ))
+            })
+        };
+        Ok(match target {
+            WriteTarget::Local => CorrectionRoute::Local,
+            WriteTarget::Remote => CorrectionRoute::Remote(remote()?),
+            WriteTarget::Both => CorrectionRoute::Both(remote()?),
+        })
+    }
+
+    /// Refuse a `write: both` correction up front when its remote says it cannot take
+    /// corrections, so nothing is filed locally that could never replicate. An unreachable
+    /// remote (capability unknown) does not block the local write: the outbox retries.
+    async fn refuse_unreplicable_correction(&self, remote: &str) -> ToolResult<()> {
+        let Some(router) = &self.federation else { return Ok(()) };
+        if router
+            .remote_has_capability(remote, agentpalace_federation::DRAWER_CORRECTIONS_V1_CAPABILITY)
+            .await
+            == Some(false)
+        {
+            return Err(ToolError::InvalidParams(format!(
+                "this wing is written to both palaces (`write: both`), and remote `{remote}` does \
+                 not support drawer corrections (it does not advertise `{}`); nothing was stored",
+                agentpalace_federation::DRAWER_CORRECTIONS_V1_CAPABILITY
+            )));
+        }
+        Ok(())
+    }
+
+    /// Send a correction or withdrawal to the remote palace a `remote`-routed wing writes to.
+    async fn correct_on_remote(
+        &self,
+        remote: &str,
+        request: agentpalace_federation::DrawerCorrectionRequest,
+    ) -> ToolResult<Value> {
+        let Some(router) = &self.federation else {
+            return Err(ToolError::InvalidParams("federation is not configured".to_owned()));
+        };
+        router.correct_drawer_remote(remote, request).await
+    }
+
+    /// Stage the durable replication of a correction or withdrawal committed (or about to
+    /// commit) locally under `record_id`, for a `write: both` wing. The idempotency key is the
+    /// local record's ID, so a resumed attempt reuses (or revives) the same outbox row.
+    fn stage_correction_replication(
+        &self,
+        remote: &str,
+        record_id: &str,
+        ordering_key: &str,
+        request: agentpalace_federation::DrawerCorrectionRequest,
+    ) -> ToolResult<OutboxOperation> {
+        self.stage_replication(
+            format!("drawer_correction:{record_id}"),
+            "drawer_correction",
+            record_id.to_owned(),
+            remote.to_owned(),
+            ordering_key.to_owned(),
+            ReplicationMutation::DrawerCorrection { request },
+        )
+        .map_err(ToolError::Internal)
+    }
+
+    /// The replication state of an already-committed local correction or withdrawal, for a
+    /// replayed `write: both` request.
+    fn correction_replication_state(&self, record_id: &str) -> ToolResult<Option<Value>> {
+        Ok(self
+            .outbox
+            .find_by_key(OUTBOX_ACTOR, &format!("drawer_correction:{record_id}"))
+            .map_err(|error| ToolError::Internal(error.into()))?
+            .map(|operation| replication_status_for_operation(&operation)))
+    }
+
+    /// `agentpalace_correct_drawer` (issue #156): file a correction, or withdraw one.
+    async fn tool_correct_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let action = optional_string(arguments, "action")?.unwrap_or_else(|| "correct".to_owned());
+        let reason = required_string(arguments, "reason")?;
+        let added_by = optional_string(arguments, "added_by")?.unwrap_or_else(|| "mcp".to_owned());
+        let requested_operation_id = optional_string(arguments, "operation_id")?;
+        if requested_operation_id
+            .as_deref()
+            .is_some_and(|operation_id| operation_id.starts_with(DERIVED_OPERATION_ID_PREFIX))
+        {
+            return Err(ToolError::InvalidParams(format!(
+                "operation_id must not start with `{DERIVED_OPERATION_ID_PREFIX}`; that prefix is reserved for derived IDs"
+            )));
+        }
+        // The same attribution a local add records: owner `local` and the caller-asserted
+        // `added_by`, left out when it is not a valid agent name (as provenance does).
+        let actor = CorrectionActor {
+            owner: OwnerIdentity::Local,
+            agent: AgentAttribution::caller_asserted(added_by.as_str()).ok(),
+            credential: None,
+        };
+        match action.as_str() {
+            "correct" => {
+                self.correct_drawers(arguments, reason, added_by, actor, requested_operation_id)
+                    .await
+            }
+            "withdraw" => {
+                self.withdraw_drawer_correction(
+                    arguments,
+                    reason,
+                    added_by,
+                    actor,
+                    requested_operation_id,
+                )
+                .await
+            }
+            other => Err(ToolError::InvalidParams(format!(
+                "action must be `correct` or `withdraw`, not `{other}`"
+            ))),
+        }
+    }
+
+    async fn correct_drawers(
+        &mut self,
+        arguments: &Value,
+        reason: String,
+        added_by: String,
+        actor: CorrectionActor,
+        requested_operation_id: Option<String>,
+    ) -> ToolResult<Value> {
+        if arguments.get("correction_id").is_some() {
+            return Err(ToolError::InvalidParams(
+                "`correction_id` applies to action `withdraw` only".to_owned(),
+            ));
+        }
+        let kind_name = required_string(arguments, "kind")?;
+        let kind = CorrectionKind::parse(&kind_name).ok_or_else(|| {
+            ToolError::InvalidParams(format!(
+                "kind must be one of superseded, corrected, retracted; got `{kind_name}`"
+            ))
+        })?;
+        let targets = required_string_array(arguments, "targets", true)?
+            .iter()
+            .map(|id| parse_drawer_id(id))
+            .collect::<ToolResult<Vec<_>>>()?;
+        if targets.len() > MAX_CORRECTION_TARGETS {
+            return Err(ToolError::InvalidParams(format!(
+                "a correction names 1 to {MAX_CORRECTION_TARGETS} targets, not {}",
+                targets.len()
+            )));
+        }
+        let content = optional_string(arguments, "content")?;
+        match (kind, &content) {
+            (CorrectionKind::Retracted, Some(_)) => {
+                return Err(ToolError::InvalidParams(
+                    "a retraction takes no `content`: it withdraws its targets with no replacement"
+                        .to_owned(),
+                ));
+            }
+            (CorrectionKind::Superseded | CorrectionKind::Corrected, None) => {
+                return Err(ToolError::InvalidParams(format!(
+                    "kind `{}` requires `content`, the current account",
+                    kind.as_str()
+                )));
+            }
+            (_, Some(content)) if content.trim().is_empty() => {
+                return Err(ToolError::InvalidParams("`content` cannot be blank".to_owned()));
+            }
+            _ => {}
+        }
+        let valid_to = optional_string(arguments, "valid_to")?
+            .map(|value| parse_date(&value))
+            .transpose()?;
+        let expected_heads = match arguments.get("expected_heads") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Object(map)) => map
+                .iter()
+                .map(|(target, head)| {
+                    let head = head.as_str().ok_or_else(|| {
+                        ToolError::InvalidParams(format!(
+                            "expected_heads[`{target}`] must be a correction ID string"
+                        ))
+                    })?;
+                    Ok((parse_drawer_id(target)?, head.to_owned()))
+                })
+                .collect::<ToolResult<BTreeMap<_, _>>>()?,
+            Some(_) => {
+                return Err(ToolError::InvalidParams(
+                    "expected_heads must be an object mapping target IDs to correction IDs"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        // The wing is the targets' wing; the replacement goes in the first target's room.
+        let found = self
+            .storage
+            .drawer_store()
+            .list_drawers(&DrawerFilter {
+                ids: targets.clone(),
+                include_all_views: true,
+                ..DrawerFilter::default()
+            })
+            .await
+            .map_tool()?;
+        let by_id = found.iter().map(|drawer| (drawer.id.clone(), drawer)).collect::<HashMap<_, _>>();
+        let federated = self.federation.is_some();
+        let requested_wing = optional_string(arguments, "wing")?
+            .map(|wing| WingId::new(wing).map_err(|error| ToolError::InvalidParams(error.to_string())))
+            .transpose()?;
+        // A `wing` naming another wing than a local target's is refused here, before any
+        // routing: a mistaken `wing` must never send a correction of local drawers (and its
+        // replacement text) to the remote that wing is routed to.
+        if let Some(requested) = &requested_wing {
+            let foreign = targets
+                .iter()
+                .filter_map(|id| by_id.get(id))
+                .filter(|drawer| drawer.wing != *requested)
+                .map(|drawer| TargetWing { target_id: drawer.id.clone(), wing: drawer.wing.clone() })
+                .collect::<Vec<_>>();
+            if !foreign.is_empty() {
+                return correction_rejection(
+                    CorrectionRejection::TargetInAnotherWing { targets: foreign },
+                    federated,
+                );
+            }
+        }
+        // The same request, for a remote palace. Replication-only members stay unset.
+        let remote_request = || agentpalace_federation::DrawerCorrectionRequest {
+            action: Some("correct".to_owned()),
+            reason: reason.clone(),
+            kind: Some(kind.as_str().to_owned()),
+            targets: targets.iter().map(|id| id.as_str().to_owned()).collect(),
+            content: content.clone(),
+            valid_to: valid_to.map(|date| date.to_string()),
+            expected_heads: expected_heads
+                .iter()
+                .map(|(target, head)| (target.as_str().to_owned(), head.clone()))
+                .collect(),
+            added_by: Some(added_by.clone()),
+            operation_id: requested_operation_id.clone(),
+            ..Default::default()
+        };
+        let earlier_local = match &requested_operation_id {
+            Some(operation_id) => {
+                self.storage.correction_by_operation(&actor, operation_id).map_tool()?
+            }
+            None => None,
+        };
+        // An explicit operation that already filed a correction here is a retry: it replays
+        // whatever was decided then, even if a target was deleted since.
+        let replaying = earlier_local.is_some();
+        let (wing, room) = match (targets.first().and_then(|id| by_id.get(id)), earlier_local) {
+            (Some(first), _) => (first.wing.clone(), first.room.clone()),
+            // The first target is gone. A retry under an explicit operation_id that already
+            // filed a correction (the target was deleted since) takes the wing and room from
+            // that record, so begin_correction can replay it or report the key reused. A
+            // derived ID cannot be recovered: deriving it needs the wing.
+            (None, Some(record)) => {
+                // The same operation filed a correction in another wing: this is not a retry
+                // of it, and it must not be routed by the new `wing`.
+                if requested_wing.as_ref().is_some_and(|requested| *requested != record.wing) {
+                    return correction_rejection(
+                        CorrectionRejection::OperationReused {
+                            idempotency_scope: correction_idempotency_scope(&actor),
+                            operation_id: record.operation_id,
+                        },
+                        federated,
+                    );
+                }
+                (record.wing, record.room)
+            }
+            (None, None) => {
+                // Not in the local palace. A wing routed to write to a remote palace (named
+                // with `wing`, or learned from the remote that holds the first target) sends
+                // the correction there; the remote answers for its own drawers.
+                let routing = match &requested_wing {
+                    Some(wing) => Some((wing.clone(), None)),
+                    None => match (&self.federation, targets.first()) {
+                        (Some(router), Some(first)) => {
+                            let (held, _) = router.get_drawer_from_remotes(first.as_str()).await;
+                            held.and_then(|(_, drawer)| {
+                                let wing = WingId::new(drawer["wing"].as_str()?).ok()?;
+                                let room = RoomId::new(drawer["room"].as_str()?).ok();
+                                Some((wing, room))
+                            })
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some((wing, room)) = routing
+                    && let CorrectionRoute::Remote(remote) = self.correction_route(&wing, room.as_ref())?
+                {
+                    // A later target held here and kept local must not be named to the remote.
+                    if let Some(refusal) =
+                        self.mixed_locality_refusal(&wing, room.as_ref(), &targets, &by_id).await?
+                    {
+                        return Ok(refusal);
+                    }
+                    let mut request = remote_request();
+                    request.wing = Some(wing.as_str().to_owned());
+                    return self.correct_on_remote(&remote, request).await;
+                }
+                let missing = targets.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect();
+                return correction_rejection(
+                    CorrectionRejection::TargetsMissing { target_ids: missing },
+                    federated,
+                );
+            }
+        };
+        let wing = requested_wing.unwrap_or(wing);
+        if !replaying
+            && let Some(refusal) =
+                self.mixed_locality_refusal(&wing, Some(&room), &targets, &by_id).await?
+        {
+            return Ok(refusal);
+        }
+        let held = targets.iter().filter_map(|id| by_id.get(id).copied()).collect::<Vec<_>>();
+        let replicate_to = match self.held_correction_route(&wing, Some(&room), &held).await? {
+            CorrectionRoute::Local => None,
+            CorrectionRoute::Remote(remote) => {
+                // A `remote`-routed wing is written on the remote, even when stale local copies
+                // of its drawers exist; the remote answers for the drawers it holds.
+                let mut request = remote_request();
+                request.wing = Some(wing.as_str().to_owned());
+                return self.correct_on_remote(&remote, request).await;
+            }
+            CorrectionRoute::Both(remote) => {
+                self.refuse_unreplicable_correction(&remote).await?;
+                Some(remote)
+            }
+        };
+        let replication_request = replicate_to.as_ref().map(|_| {
+            let mut request = remote_request();
+            request.wing = Some(wing.as_str().to_owned());
+            // Delivery sends the outbox operation's own ID as the remote operation_id.
+            request.operation_id = None;
+            request
+        });
+
+        let now = OffsetDateTime::now_utc();
+        let replacement = match &content {
+            Some(content) => Some(ProposedReplacement {
+                drawer_id: generated_drawer_id("drawer", wing.as_str(), room.as_str(), content, now)?,
+                room: room.clone(),
+                content_hash: hash_text(content),
+            }),
+            None => None,
+        };
+        let mut request = NewCorrection {
+            kind,
+            wing: wing.clone(),
+            targets,
+            expected_heads,
+            replacement,
+            reason,
+            valid_to,
+            actor,
+            operation_id: String::new(),
+            // The local palace always mints its own ID; replication then carries it.
+            correction_id: None,
+        };
+        request.operation_id = match requested_operation_id {
+            Some(operation_id) => operation_id,
+            None => derived_correction_operation_id(&request).map_tool()?,
+        };
+
+        // Refuse an exact copy of any drawer, except this operation's own replacement left by
+        // an earlier, uncommitted attempt (a retry resumes it). A committed retry replays.
+        if let Some(content) = &content {
+            let earlier = self
+                .storage
+                .correction_by_operation(&request.actor, &request.operation_id)
+                .map_tool()?;
+            if earlier.as_ref().is_none_or(|record| record.state == CorrectionState::Pending) {
+                let own = earlier.and_then(|record| record.replacement_id);
+                let mut exact = self
+                    .find_duplicates(content, DEFAULT_DUPLICATE_THRESHOLD, Some(wing.as_str()), None)
+                    .await?
+                    .into_iter()
+                    .filter(|entry| entry["relation"] == "exact")
+                    .filter(|entry| {
+                        own.as_ref().is_none_or(|own| entry["id"].as_str() != Some(own.as_str()))
+                    })
+                    .collect::<Vec<_>>();
+                if !exact.is_empty() {
+                    self.annotate_duplicate_corrections(&mut exact).await?;
+                    return Ok(json!({
+                        "success": false,
+                        "reason": "duplicate",
+                        "message": "the replacement content is an exact copy of an existing drawer; nothing was stored",
+                        "matches": exact,
+                    }));
+                }
+            }
+        }
+
+        let ordering_key =
+            request.targets.first().map(|id| id.as_str().to_owned()).unwrap_or_default();
+        let record = match self.storage.begin_correction(&request).await.map_tool()? {
+            BeginCorrection::Rejected(rejection) => return correction_rejection(rejection, federated),
+            BeginCorrection::Replay(record) => {
+                let mut response = correction_response(&record, true);
+                if replicate_to.is_some()
+                    && let Some(state) = self.correction_replication_state(&record.correction_id)?
+                {
+                    response["replication"] = state;
+                }
+                return Ok(response);
+            }
+            BeginCorrection::Fresh(record) | BeginCorrection::Resume(record) => record,
+        };
+        // `write: both`: stage the replication before the local commit (activated after it,
+        // cancelled if it is refused), carrying the local correction ID and the pinned
+        // replacement ID so both palaces hold one correction under one identity.
+        let staged = match (&replicate_to, replication_request) {
+            (Some(remote), Some(mut payload)) => {
+                payload.record_id = Some(record.correction_id.clone());
+                payload.replacement_drawer_id =
+                    record.replacement_id.as_ref().map(|id| id.as_str().to_owned());
+                Some(self.stage_correction_replication(
+                    remote,
+                    &record.correction_id,
+                    &ordering_key,
+                    payload,
+                )?)
+            }
+            _ => None,
+        };
+        let replacement = match (&record.replacement_id, content) {
+            (Some(drawer_id), Some(content)) => {
+                // Filed exactly as agentpalace_add_drawer files a drawer, under the pinned ID.
+                let drawer = self
+                    .build_drawer_record(
+                        drawer_id.clone(),
+                        record.wing.clone(),
+                        record.room.clone(),
+                        None,
+                        None,
+                        String::new(),
+                        added_by,
+                        "mcp".to_owned(),
+                        content,
+                        now,
+                    )
+                    .await?;
+                Some(IngestCommitRequest {
+                    ingest_kind: "mcp_write".to_owned(),
+                    source_key: format!("mcp:{}", drawer_id.as_str()),
+                    source_file: String::new(),
+                    content_hash: drawer.content_hash.clone(),
+                    drawers: vec![drawer],
+                    duplicate_strategy: DuplicateStrategy::Error,
+                })
+            }
+            _ => None,
+        };
+        let commit_started = std::time::Instant::now();
+        // On an error the commit's outcome is unknown, so a staged intent is left staged: a
+        // retry of this operation reuses it, and startup reconciliation activates it if the
+        // correction committed and cancels it if not.
+        let outcome =
+            self.storage.complete_correction(&record.correction_id, replacement).await.map_tool()?;
+        self.metrics.record("commit", commit_started.elapsed());
+        match outcome {
+            CompleteCorrection::Committed(record) => {
+                let mut response = correction_response(&record, false);
+                if let Some(operation) = &staged {
+                    let operation =
+                        self.activate_replication(operation).map_err(ToolError::Internal)?;
+                    response["replication"] = replication_status_for_operation(&operation);
+                }
+                Ok(response)
+            }
+            CompleteCorrection::Rejected(rejection) => {
+                if let Some(operation) = &staged {
+                    self.cancel_staged_replication(operation);
+                }
+                correction_rejection(rejection, federated)
+            }
+        }
+    }
+
+    async fn withdraw_drawer_correction(
+        &mut self,
+        arguments: &Value,
+        reason: String,
+        added_by: String,
+        actor: CorrectionActor,
+        requested_operation_id: Option<String>,
+    ) -> ToolResult<Value> {
+        for field in ["targets", "kind", "content", "valid_to", "expected_heads"] {
+            if arguments.get(field).is_some() {
+                return Err(ToolError::InvalidParams(format!(
+                    "`{field}` does not apply to action `withdraw`"
+                )));
+            }
+        }
+        let correction_id = required_non_blank_string(arguments, "correction_id")?;
+        let federated = self.federation.is_some();
+        let requested_wing = optional_string(arguments, "wing")?
+            .map(|wing| WingId::new(wing).map_err(|error| ToolError::InvalidParams(error.to_string())))
+            .transpose()?;
+        let remote_request = |wing: &WingId| agentpalace_federation::DrawerCorrectionRequest {
+            action: Some("withdraw".to_owned()),
+            reason: reason.clone(),
+            correction_id: Some(correction_id.clone()),
+            wing: Some(wing.as_str().to_owned()),
+            added_by: Some(added_by.clone()),
+            operation_id: requested_operation_id.clone(),
+            ..Default::default()
+        };
+        let Some(withdrawn) =
+            self.storage.operational_store().get_correction(&correction_id).map_tool()?
+        else {
+            // Not a local correction. Withdrawals follow the wing's routing, and a correction
+            // ID does not say its wing: with `wing` naming a `remote`-routed wing, the
+            // withdrawal goes to that remote.
+            if let Some(wing) = &requested_wing
+                && let CorrectionRoute::Remote(remote) = self.correction_route(wing, None)?
+            {
+                return self.correct_on_remote(&remote, remote_request(wing)).await;
+            }
+            let mut refusal = correction_rejection(
+                CorrectionRejection::CorrectionNotFound { correction_id },
+                federated,
+            )?;
+            if federated && requested_wing.is_none() {
+                refusal["hint"] = json!(
+                    "to withdraw a correction held by a remote palace, pass `wing`: the wing it corrects, routed to write to that remote"
+                );
+            }
+            return Ok(refusal);
+        };
+        // A `wing` naming another wing than the local correction's is refused here, as storage
+        // refuses it, before any routing: it must never send the withdrawal to that wing's
+        // remote.
+        if requested_wing.as_ref().is_some_and(|requested| *requested != withdrawn.wing) {
+            return correction_rejection(
+                CorrectionRejection::CorrectionInAnotherWing {
+                    correction_id,
+                    wing: withdrawn.wing.clone(),
+                },
+                federated,
+            );
+        }
+        let wing = withdrawn.wing.clone();
+        // The drawers the withdrawn correction names, as the local palace holds them: their
+        // source labels route the withdrawal as they routed the correction.
+        let named = agentpalace_search::correction_named_drawers(&withdrawn).cloned().collect::<Vec<_>>();
+        let held = self
+            .storage
+            .drawer_store()
+            .list_drawers(&DrawerFilter { ids: named, include_all_views: true, ..DrawerFilter::default() })
+            .await
+            .map_tool()?;
+        let held = held.iter().collect::<Vec<_>>();
+        let replicate_to = match self.held_correction_route(&wing, Some(&withdrawn.room), &held).await? {
+            CorrectionRoute::Local => None,
+            CorrectionRoute::Remote(remote) => {
+                return self.correct_on_remote(&remote, remote_request(&wing)).await;
+            }
+            CorrectionRoute::Both(remote) => {
+                self.refuse_unreplicable_correction(&remote).await?;
+                Some(remote)
+            }
+        };
+        let replication_payload = replicate_to.as_ref().map(|_| {
+            let mut payload = remote_request(&wing);
+            payload.operation_id = None;
+            payload
+        });
+        let mut request = NewWithdrawal {
+            correction_id: correction_id.clone(),
+            wing,
+            reason: reason.clone(),
+            actor,
+            operation_id: String::new(),
+            withdrawal_id: None,
+        };
+        request.operation_id = match requested_operation_id {
+            Some(operation_id) => operation_id,
+            None => derived_withdrawal_operation_id(&request).map_tool()?,
+        };
+
+        // `write: both`: the withdrawal row's ID is chosen here, so the outbox intent naming
+        // it can be staged before the local write. A retry of this operation reuses the ID its
+        // earlier attempt stored.
+        let staged = match (&replicate_to, replication_payload) {
+            (Some(remote), Some(mut payload)) => {
+                let earlier = self
+                    .storage
+                    .correction_by_operation(&request.actor, &request.operation_id)
+                    .map_tool()?;
+                match earlier {
+                    // A withdrawal commits in one step, so an earlier row of this operation is
+                    // committed: storage replays it (its replication was queued then) or
+                    // refuses a different request. Nothing new is staged.
+                    Some(record) => {
+                        request.withdrawal_id = Some(record.correction_id);
+                        None
+                    }
+                    None => {
+                        let withdrawal_id =
+                            new_replicated_record_id(&request.operation_id, &correction_id);
+                        request.withdrawal_id = Some(withdrawal_id.clone());
+                        payload.record_id = Some(withdrawal_id.clone());
+                        let ordering_key = withdrawn
+                            .targets
+                            .first()
+                            .map(|target| target.target_id.as_str().to_owned())
+                            .unwrap_or_else(|| correction_id.clone());
+                        Some(self.stage_correction_replication(
+                            remote,
+                            &withdrawal_id,
+                            &ordering_key,
+                            payload,
+                        )?)
+                    }
+                }
+            }
+            _ => None,
+        };
+        let outcome = self.storage.withdraw_correction(&request).await.map_tool()?;
+        let (record, replayed) = match outcome {
+            WithdrawCorrection::Committed(record) => (record, false),
+            WithdrawCorrection::Replay(record) => (record, true),
+            WithdrawCorrection::Rejected(rejection) => {
+                if let Some(operation) = &staged {
+                    self.cancel_staged_replication(operation);
+                }
+                return correction_rejection(rejection, federated);
+            }
+        };
+        let mut response = withdrawal_response(&record, replayed);
+        if let Some(operation) = &staged {
+            let operation = self.activate_replication(operation).map_err(ToolError::Internal)?;
+            response["replication"] = replication_status_for_operation(&operation);
+        } else if replicate_to.is_some()
+            && let Some(state) = self.correction_replication_state(&record.correction_id)?
+        {
+            response["replication"] = state;
+        }
+        Ok(response)
+    }
+
+    /// `agentpalace_get_drawer` (issue #156): one drawer by ID with its correction history,
+    /// from the local palace, or else from the first configured remote palace that holds it.
+    async fn tool_get_drawer(&mut self, arguments: &Value) -> ToolResult<Value> {
+        let drawer_id = parse_drawer_id(&required_string(arguments, "drawer_id")?)?;
+        let Some(mut record) = self
+            .storage
+            .drawer_store()
+            .list_drawers(&DrawerFilter {
+                ids: vec![drawer_id.clone()],
+                include_all_views: true,
+                ..DrawerFilter::default()
+            })
+            .await
+            .map_tool()?
+            .into_iter()
+            .next()
+        else {
+            // Not local: a federated palace asks its remotes, in name order, and says which
+            // one answered. Each remote reports its own correction history.
+            if let Some(router) = &self.federation {
+                let (held, degradations) = router.get_drawer_from_remotes(drawer_id.as_str()).await;
+                let mut answer = match held {
+                    Some((remote, value)) => {
+                        let palace_id = router.remote_palace_id(&remote).await;
+                        crate::federation::remote_drawer_read(&remote, palace_id.as_deref(), value)
+                    }
+                    None => json!({"found": false, "drawer_id": drawer_id.as_str()}),
+                };
+                if !degradations.is_empty() {
+                    answer["degradations"] = Value::Array(degradations);
+                }
+                return Ok(answer);
+            }
+            return Ok(json!({"found": false, "drawer_id": drawer_id.as_str()}));
+        };
+        // A locator-backed mined row stores no body: resolve its snippet from the source file
+        // as search does. `content_hash` stays the stored one, which corrections pin.
+        let stale = resolve_records(std::slice::from_mut(&mut record)).first().copied().unwrap_or(false);
+        let members = drawer_correction_members(
+            &record,
+            self.storage.operational_store(),
+            self.storage.drawer_store(),
+        )
+        .await
+        .map_tool()?;
+
+        let mut provenance = RecordProvenance::for_local_record(&record, stale);
+        provenance.apply_local_palace_id(self.storage.palace_id());
+        let mut drawer = json!({
+            "drawer_id": record.id.as_str(),
+            "wing": record.wing.as_str(),
+            "room": record.room.as_str(),
+            "text": record.content,
+            "source_file": record.source_file,
+            "content_hash": record.content_hash,
+            "filed_at": format_rfc3339(record.filed_at.to_offset(time::UtcOffset::UTC))?,
+            "date": record.date.map(format_date),
+            "ingest_mode": record.ingest_mode,
+            "added_by": record.added_by,
+            "provenance": provenance.to_value(),
+        });
+        if stale {
+            // As on search results: the mined source changed since mining.
+            drawer["stale"] = json!(true);
+        }
+        let mut answer = json!({"found": true, "drawer": drawer});
+        if self.federation.is_some() {
+            answer["origin"] = json!("local");
+        }
+        if let Value::Object(object) = &mut answer {
+            object.extend(members);
+        }
+        Ok(answer)
+    }
+
     async fn find_duplicates(
         &mut self,
         content: &str,
@@ -6372,6 +8128,53 @@ fn summarize_change_event(event: &ChangeEvent, details: &Value) -> String {
             details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
         ),
         "drawer_deleted" => format!("{actor} deleted drawer {}", event.entity_id),
+        // Each `drawer_moved` event names one side of the move only (issue #88).
+        "drawer_moved" => {
+            let place = format!(
+                "{}/{}",
+                details.get("wing").and_then(Value::as_str).unwrap_or("unknown-wing"),
+                details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
+            );
+            match details.get("direction").and_then(Value::as_str) {
+                Some("out") => format!("{actor} moved drawer {} out of {place}", event.entity_id),
+                Some("in") => format!("{actor} moved drawer {} into {place}", event.entity_id),
+                _ => format!("{actor} moved drawer {} ({place})", event.entity_id),
+            }
+        }
+        "drawer_corrected" | "drawer_correction_withdrawn" => {
+            let place = format!(
+                "{}/{}",
+                details.get("wing").and_then(Value::as_str).unwrap_or("unknown-wing"),
+                details.get("room").and_then(Value::as_str).unwrap_or("unknown-room")
+            );
+            let kind = details.get("kind").and_then(Value::as_str).unwrap_or("unknown-kind");
+            let targets = details
+                .get("targets")
+                .and_then(Value::as_array)
+                .map(|targets| {
+                    targets.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+                })
+                .unwrap_or_default();
+            let replacement = details.get("replacement").and_then(Value::as_str);
+            if event.event_type == "drawer_corrected" {
+                match replacement {
+                    Some(replacement) => format!(
+                        "{actor} marked {targets} in {place} {kind}; current account {replacement}"
+                    ),
+                    None => format!("{actor} marked {targets} in {place} {kind}"),
+                }
+            } else {
+                let withdraws = details.get("withdraws").and_then(Value::as_str).unwrap_or("?");
+                match replacement {
+                    Some(replacement) => format!(
+                        "{actor} withdrew {kind} correction {withdraws} of {targets} in {place}; {replacement} stays an ordinary drawer"
+                    ),
+                    None => format!(
+                        "{actor} withdrew {kind} correction {withdraws} of {targets} in {place}"
+                    ),
+                }
+            }
+        }
         "diary_written" => format!(
             "{actor} wrote diary entry on {}",
             details.get("topic").and_then(Value::as_str).unwrap_or("general")
@@ -6487,6 +8290,53 @@ fn insert_local_provenance(obj: &mut Value, result: &agentpalace_core::SearchRes
         provenance.apply_local_palace_id(palace_id);
         obj["provenance"] = provenance.to_value();
     }
+}
+
+/// One local search result as `agentpalace_search` returns it, before any correction member.
+fn local_search_result_json(result: &agentpalace_core::SearchResult, palace_id: &str) -> Value {
+    let mut obj = json!({
+        "drawer_id": result.drawer_id,
+        "wing": result.wing,
+        "room": result.room,
+        "similarity": round_similarity(result.score),
+        "text": result.content,
+        "source_file": result.source_file,
+    });
+    if result.stale {
+        obj["stale"] = json!(true);
+    }
+    if let Some(ref v) = result.view {
+        obj["view"] = json!(v);
+    }
+    insert_temporal_fields(&mut obj, result);
+    insert_local_provenance(&mut obj, result, palace_id);
+    obj
+}
+
+/// The result of a committed (or replayed) correction.
+fn correction_response(record: &CorrectionRecord, replayed: bool) -> Value {
+    correction_response_json(record, replayed)
+}
+
+/// The result of a committed (or replayed) withdrawal.
+fn withdrawal_response(record: &CorrectionRecord, replayed: bool) -> Value {
+    withdrawal_response_json(record, replayed)
+}
+
+/// A storage refusal of a correction or withdrawal as a tool result. Invalid input is a
+/// parameter error; every other refusal is data (`success: false` with a `reason`), and in
+/// every case nothing was stored.
+fn correction_rejection(rejection: CorrectionRejection, federated: bool) -> ToolResult<Value> {
+    let wording = RejectionWording {
+        targets_missing: if federated {
+            "these targets are not in the local palace, and no remote palace routed for writes to their wing holds them; nothing was stored"
+        } else {
+            "these targets do not exist; nothing was stored"
+        },
+        correction_not_found:
+            "no committed correction has this ID in the local palace; nothing was stored",
+    };
+    correction_rejection_json(rejection, wording).map_err(ToolError::InvalidParams)
 }
 
 fn insert_temporal_fields(obj: &mut Value, result: &agentpalace_core::SearchResult) {
@@ -6860,6 +8710,76 @@ fn observation_applies_to_runtime(
     model_matches && harness_matches
 }
 
+/// Active provisional observations an identity packet shows when the caller sets no
+/// `provisional_limit`.
+const DEFAULT_PROVISIONAL_PACKET_LIMIT: usize = 10;
+/// Largest `provisional_limit` an identity packet accepts.
+const MAX_PROVISIONAL_PACKET_LIMIT: usize = 50;
+/// Most ancestors the lineage walk in `held_routing_label` collects before it gives up. A
+/// longer lineage is refused, not treated as unlabelled.
+#[cfg(not(test))]
+const MAX_HELD_LINEAGE_DRAWERS: usize = 4096;
+/// The same limit in this crate's unit tests, small enough for a test to reach it through the
+/// tools with a short chain of corrections.
+#[cfg(test)]
+const MAX_HELD_LINEAGE_DRAWERS: usize = 8;
+/// Drawers fetched per lookup when `held_routing_label` reads the labels of a lineage.
+const HELD_LINEAGE_LOOKUP_CHUNK: usize = 256;
+
+/// What [`lineage_ancestors`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Lineage {
+    /// Every ancestor, nearest first. The start drawers are not included.
+    Complete(Vec<DrawerId>),
+    /// More than the limit: the search was not finished, so the absence of a label among the
+    /// drawers seen proves nothing. Callers must not route on it.
+    TooLong,
+}
+
+/// The drawers `start` descends from through corrections: `targets_of` gives the targets of
+/// the correction that introduced a drawer as its replacement (none for a drawer no correction
+/// introduced). Each drawer is visited once, so a cycle ends the walk. Collecting more than
+/// `limit` ancestors returns [`Lineage::TooLong`] instead of a partial list.
+fn lineage_ancestors<E>(
+    start: &[DrawerId],
+    limit: usize,
+    mut targets_of: impl FnMut(&DrawerId) -> std::result::Result<Vec<DrawerId>, E>,
+) -> std::result::Result<Lineage, E> {
+    let mut visited = start.iter().cloned().collect::<BTreeSet<_>>();
+    let mut ancestors = Vec::new();
+    let mut frontier = start.to_vec();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for id in &frontier {
+            for target in targets_of(id)? {
+                if visited.insert(target.clone()) {
+                    if ancestors.len() == limit {
+                        return Ok(Lineage::TooLong);
+                    }
+                    ancestors.push(target.clone());
+                    next.push(target);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(Lineage::Complete(ancestors))
+}
+
+/// A self-observation as tool responses and packets list it: the stored record plus its
+/// `effective_status` at `now` (`expired` for a provisional observation past its expiry), and
+/// for a provisional observation a `label` of `tentative` or `expired`.
+fn observation_view(observation: &SelfObservationRecord, now: OffsetDateTime) -> ToolResult<Value> {
+    let mut view = serde_json::to_value(observation)
+        .map_err(|error| ToolError::Internal(McpError::from(error)))?;
+    view["effective_status"] = Value::from(observation.effective_status_at(now));
+    if observation.status == SelfObservationStatus::Provisional {
+        view["label"] =
+            Value::from(if observation.is_expired_at(now) { "expired" } else { "tentative" });
+    }
+    Ok(view)
+}
+
 /// Converts a local `agentpalace_storage::TaskState` to the wire `CoordinationTaskState` used by
 /// `TransitionTaskRequest`, mirroring `wire_task_state` in `crates/agentpalace-server/src/lib.rs`
 /// (that copy converts the same two enums the other direction across the HTTP boundary; this
@@ -6952,6 +8872,8 @@ struct DiaryReadFilters {
     topic: Option<String>,
     entry_id: Option<DrawerId>,
     since: Option<OffsetDateTime>,
+    /// Inclusive upper bound on an entry's last update (filed or updated); `None` is unbounded.
+    until: Option<OffsetDateTime>,
     last_n: usize,
 }
 
@@ -6975,9 +8897,57 @@ impl DiaryReadFilters {
                     .unwrap_or_else(|| now - Duration::days(1)),
             )
         };
+        let until = if entry_id.is_some() {
+            None
+        } else {
+            optional_string(arguments, "until")?
+                .as_deref()
+                .map(|value| parse_rfc3339_argument("until", value))
+                .transpose()?
+        };
         let last_n = optional_usize(arguments, "last_n")?.unwrap_or(10);
-        Ok(Self { agent_name, wing, topic, entry_id, since, last_n })
+        Ok(Self { agent_name, wing, topic, entry_id, since, until, last_n })
     }
+}
+
+fn parse_rfc3339_argument(field: &str, value: &str) -> ToolResult<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339).map_err(|_| {
+        ToolError::InvalidParams(format!(
+            "invalid `{field}` timestamp `{value}`; expected ISO 8601 e.g. 2026-05-08T10:00:00Z"
+        ))
+    })
+}
+
+/// Diary recency: last update newest first, then filing time newest first, then entry id, so
+/// wake-up and `diary_read` list entries in the same, fully determined order.
+fn diary_recency_order(
+    left: &DrawerRecord,
+    right: &DrawerRecord,
+    updated_at: &impl Fn(&DrawerRecord) -> OffsetDateTime,
+) -> std::cmp::Ordering {
+    updated_at(right)
+        .cmp(&updated_at(left))
+        .then_with(|| right.filed_at.cmp(&left.filed_at))
+        .then_with(|| left.id.as_str().cmp(right.id.as_str()))
+}
+
+/// Default start of wake-up's 24-hour windows (diary and remote changes), truncated to the
+/// whole second. The fixed width keeps the response size, and so the budget's selection, the
+/// same across calls on an unchanged palace.
+fn wake_up_window_start() -> OffsetDateTime {
+    let start = OffsetDateTime::now_utc() - Duration::days(1);
+    start.replace_nanosecond(0).unwrap_or(start)
+}
+
+/// The wake-up diary window before the budget pass (see `wake_up_diary_payload`).
+#[derive(Debug)]
+struct WakeUpDiary {
+    /// The `diary` object with an empty `entries` array.
+    header: Value,
+    /// Rendered entries, newest first, at most the diary cap.
+    entries: Vec<Value>,
+    /// Last-update time of every selected entry, newest first.
+    updated: Vec<OffsetDateTime>,
 }
 
 fn parse_since_timestamp(value: &str) -> ToolResult<OffsetDateTime> {
@@ -7000,6 +8970,11 @@ fn diary_entry_matches(
     }
     if let Some(since) = filters.since {
         if updated_at < since {
+            return false;
+        }
+    }
+    if let Some(until) = filters.until {
+        if updated_at > until {
             return false;
         }
     }
@@ -7083,6 +9058,101 @@ fn generated_drawer_id(
     let suffix = hasher.finalize().to_hex().chars().take(16).collect::<String>();
     DrawerId::new(format!("{prefix}_{wing}_{room}_{suffix}"))
         .map_err(|error| ToolError::InvalidParams(error.to_string()))
+}
+
+/// The result object of `agentpalace_move_drawer` for a local move's `outcome` (issue #88). A
+/// diary destination is an invalid argument rather than a refusal.
+fn move_outcome_json(drawer_id: &DrawerId, outcome: MoveDrawerOutcome) -> ToolResult<Value> {
+    Ok(match outcome {
+        MoveDrawerOutcome::Moved { from_wing, from_room, wing, room, event_error } => {
+            let mut result = json!({
+                "success": true,
+                "moved": true,
+                "drawer_id": drawer_id.as_str(),
+                "wing": wing.as_str(),
+                "room": room.as_str(),
+                "from_wing": from_wing.as_str(),
+                "from_room": from_room.as_str(),
+            });
+            if let Some(error) = event_error {
+                tracing::warn!(%drawer_id, %error, "drawer moved but its change events were not recorded");
+                result["warning"] = json!(format!(
+                    "the drawer moved, but its drawer_moved change events could not be recorded: {error}"
+                ));
+            }
+            result
+        }
+        MoveDrawerOutcome::Unchanged { wing, room } => json!({
+            "success": true,
+            "moved": false,
+            "drawer_id": drawer_id.as_str(),
+            "wing": wing.as_str(),
+            "room": room.as_str(),
+            "from_wing": wing.as_str(),
+            "from_room": room.as_str(),
+        }),
+        MoveDrawerOutcome::Rejected(MoveRejection::NotFound) => json!({
+            "success": false,
+            "reason": "not_found",
+            "drawer_id": drawer_id.as_str(),
+            "message": "no such drawer in the local palace; nothing was stored",
+        }),
+        MoveDrawerOutcome::Rejected(MoveRejection::NotMovable { reason, ingest_mode }) => {
+            let message = match reason {
+                NotMovableReason::Diary => {
+                    "diary entries cannot be moved: their summaries are tied to their wing"
+                }
+                NotMovableReason::SourceBacked => {
+                    "mined or source-backed drawers cannot be moved: the next mining run would \
+                     recreate them in their old place"
+                }
+            };
+            json!({
+                "success": false,
+                "reason": "target_not_movable",
+                "drawer_id": drawer_id.as_str(),
+                "kind": reason.as_str(),
+                "ingest_mode": ingest_mode,
+                "message": format!("{message}; nothing was stored"),
+            })
+        }
+        MoveDrawerOutcome::Rejected(MoveRejection::InCorrection { correction_id }) => json!({
+            "success": false,
+            "reason": "drawer_in_correction",
+            "drawer_id": drawer_id.as_str(),
+            "correction_id": correction_id,
+            "message": "the drawer is a target or the replacement of a pending or live correction, \
+                        whose record names its wing and room; withdraw the correction first. \
+                        Nothing was stored",
+        }),
+        MoveDrawerOutcome::Rejected(MoveRejection::DiaryDestination) => {
+            return Err(ToolError::InvalidParams(format!(
+                "drawers cannot be moved into the `{DIARY_ROOM}` room or the \
+                 `{SHARED_AGENT_DIARY_WING}` wing, which hold diary entries only. Nothing was stored."
+            )));
+        }
+    })
+}
+
+/// Where a drawer correction or withdrawal is written (issue #156), or where a drawer move's
+/// source or destination wing writes (issue #88); see `McpRuntime::correction_route`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CorrectionRoute {
+    /// The local palace only.
+    Local,
+    /// The named remote palace only.
+    Remote(String),
+    /// The local palace, then the named remote through the durable outbox.
+    Both(String),
+}
+
+/// A record ID for a replicated withdrawal, chosen before the local write so the outbox
+/// intent can name it: `corr_` followed by 32 lowercase hex digits, the form storage
+/// generates, derived from the operation, the withdrawn correction and the current time.
+fn new_replicated_record_id(operation_id: &str, correction_id: &str) -> String {
+    let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let digest = blake3::hash(format!("{operation_id}\0{correction_id}\0{nanos}").as_bytes());
+    format!("corr_{}", &digest.to_hex()[..32])
 }
 
 fn replication_idempotency_key(
@@ -7318,6 +9388,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    mod mcp_profiles;
+    mod wake_up_budget;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -9636,18 +11709,25 @@ mod tests {
             latest.iter().any(|event| event["event_type"] == "diary_written"),
             "expected diary_written in latest changes: {payload}"
         );
+        // The drawer event belongs to the current project, so it is shown there and not
+        // repeated in latest changes (#146).
         assert!(
-            latest.iter().any(|event| event["summary"]
+            !latest.iter().any(|event| event["summary"]
                 .as_str()
                 .unwrap()
                 .contains("wakeup-agent added drawer")),
-            "expected drawer summary in latest changes: {payload}"
+            "project event must not be repeated in latest changes: {payload}"
+        );
+        assert_eq!(
+            payload["budget"]["sections"]["latest_changes"]["repeated_in_current_project"],
+            1
         );
 
         let project = payload["current_project"]["changes"].as_array().unwrap();
         assert_eq!(project.len(), 1);
         assert_eq!(project[0]["event_type"], "drawer_added");
         assert_eq!(project[0]["details"]["wing"], "wing_wakeup_project");
+        assert!(project[0]["summary"].as_str().unwrap().contains("wakeup-agent added drawer"));
     }
 
     #[tokio::test]
@@ -9954,6 +12034,7 @@ mod tests {
                 revision: 1,
                 created_at: now + Duration::minutes(2),
                 updated_at: now + Duration::minutes(2),
+                expires_at: None,
             };
             store.propose_self_observation(&shared).unwrap();
             store
@@ -10068,6 +12149,7 @@ mod tests {
                         "evidence":["diary:2026-08-16/broad-retrieval"],
                         "counterevidence":[],
                         "scope":"lineage",
+                        "provisional":false,
                         "author":"codex"
                     }),
                 ))
@@ -10235,6 +12317,784 @@ mod tests {
         ] {
             assert!(event_types.contains(&expected), "missing {expected} in {event_types:?}");
         }
+    }
+
+    async fn call_tool(harness: &TestHarness, id: i64, name: &str, arguments: Value) -> Value {
+        let response = harness.server.handle_request(tool_call(id, name, arguments)).await;
+        decode_tool_payload(&response)
+            .unwrap_or_else(|| panic!("{name} returned no payload: {response}"))
+    }
+
+    async fn create_lineage(harness: &TestHarness, id: i64, lineage_id: &str, set_default: bool) {
+        let created = call_tool(
+            harness,
+            id,
+            "agentpalace_lineage_set",
+            json!({
+                "lineage_id": lineage_id,
+                "display_name": lineage_id,
+                "description": "A lineage for provisional observation tests.",
+                "expected_revision": 0,
+                "set_default": set_default,
+                "actor": "test"
+            }),
+        )
+        .await;
+        assert_eq!(created["success"], true);
+    }
+
+    fn propose_arguments(lineage_id: &str, statement: &str) -> Value {
+        json!({
+            "lineage_id": lineage_id,
+            "statement": statement,
+            "behavioral_consequence": "Note memory failures and positive surprises as they happen.",
+            "confidence": 0.6,
+            "evidence": ["diary:2026-12-01/request"],
+            "counterevidence": ["diary:2026-11-20/no-effect"],
+            "author": "codex"
+        })
+    }
+
+    fn observation_ids(observations: &Value) -> Vec<String> {
+        observations
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|observation| observation["observation_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Insert a provisional observation straight into storage with a chosen proposal time, so
+    /// expiry can be exercised without waiting.
+    async fn seed_provisional(
+        harness: &TestHarness,
+        id: &str,
+        lineage_id: &str,
+        scope: SelfObservationScope,
+        proposed_at: OffsetDateTime,
+    ) {
+        let runtime = harness.server.runtime.lock().await;
+        runtime
+            .storage
+            .operational_store()
+            .propose_self_observation(&SelfObservationRecord {
+                observation_id: id.to_owned(),
+                lineage_id: lineage_id.to_owned(),
+                status: SelfObservationStatus::Provisional,
+                scope,
+                statement: format!("Seeded provisional observation {id}."),
+                behavioral_consequence: "Try it.".to_owned(),
+                confidence: 0.5,
+                author: "test".to_owned(),
+                model: (scope == SelfObservationScope::Engine).then(|| "gpt-5".to_owned()),
+                harness: None,
+                evidence: vec![format!("test:{id}")],
+                counterevidence: Vec::new(),
+                supersedes_observation_id: None,
+                revision: 1,
+                created_at: proposed_at,
+                updated_at: proposed_at,
+                expires_at: Some(proposed_at + PROVISIONAL_OBSERVATION_TTL),
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn proposed_observations_are_provisional_in_the_default_packet_and_wake_up() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7000, "codex-dion", true).await;
+
+        let before = OffsetDateTime::now_utc();
+        let proposed = call_tool(
+            &harness,
+            7001,
+            "agentpalace_self_observation_propose",
+            propose_arguments("codex-dion", "Keeping running notes on memory failures helps."),
+        )
+        .await;
+        let after = OffsetDateTime::now_utc();
+        assert_eq!(proposed["success"], true);
+        assert_eq!(proposed["active_from"], "next_packet");
+        let message = proposed["message"].as_str().unwrap();
+        assert!(message.contains("next identity packet"), "{message}");
+        assert!(message.contains("already running do not receive it"), "{message}");
+        let observation = &proposed["observation"];
+        assert_eq!(observation["status"], "provisional");
+        assert_eq!(observation["effective_status"], "provisional");
+        assert_eq!(observation["label"], "tentative");
+        let expires_at =
+            OffsetDateTime::parse(observation["expires_at"].as_str().unwrap(), &Rfc3339).unwrap();
+        assert!(expires_at >= before + Duration::days(14));
+        assert!(expires_at <= after + Duration::days(14));
+        let provisional_id = observation["observation_id"].as_str().unwrap().to_owned();
+
+        for packet in
+            [
+                call_tool(&harness, 7002, "agentpalace_identity_packet", json!({})).await,
+                call_tool(&harness, 7003, "agentpalace_wake_up", json!({"agent_name":"codex"}))
+                    .await["identity_packet"]
+                    .clone(),
+            ]
+        {
+            assert!(packet["promoted_observations"].as_array().unwrap().is_empty());
+            assert!(packet["candidates"].is_null());
+            let section = &packet["provisional_observations"];
+            assert_eq!(section["label"], "tentative");
+            assert_eq!(section["active_count"], 1);
+            assert_eq!(section["omitted_count"], 0);
+            assert_eq!(section["expired_without_review_count"], 0);
+            assert!(section.get("omitted_note").is_none());
+            assert!(section.get("expired_note").is_none());
+            assert!(section.get("expired_observations").is_none());
+            let shown = &section["observations"][0];
+            assert_eq!(shown["observation_id"], provisional_id.as_str());
+            assert_eq!(shown["label"], "tentative");
+            assert_eq!(shown["expires_at"], observation["expires_at"]);
+            assert_eq!(shown["evidence"], json!(["diary:2026-12-01/request"]));
+            assert_eq!(shown["counterevidence"], json!(["diary:2026-11-20/no-effect"]));
+            assert_eq!(shown["author"], "codex");
+        }
+
+        // `provisional: false` files a plain candidate, out of the default packet.
+        let mut candidate_arguments =
+            propose_arguments("codex-dion", "A candidate filed the old way.");
+        candidate_arguments["provisional"] = json!(false);
+        let candidate =
+            call_tool(&harness, 7004, "agentpalace_self_observation_propose", candidate_arguments)
+                .await;
+        assert_eq!(candidate["observation"]["status"], "candidate");
+        assert!(candidate["observation"]["expires_at"].is_null());
+        assert!(candidate["observation"].get("label").is_none());
+        assert!(candidate["active_from"].is_null());
+        assert!(candidate["message"].as_str().unwrap().contains("include_candidates"));
+        let candidate_id = candidate["observation"]["observation_id"].as_str().unwrap().to_owned();
+
+        let default_packet =
+            call_tool(&harness, 7005, "agentpalace_identity_packet", json!({})).await;
+        assert!(default_packet["candidates"].is_null());
+        assert_eq!(
+            observation_ids(&default_packet["provisional_observations"]["observations"]),
+            vec![provisional_id.clone()]
+        );
+        let review_packet = call_tool(
+            &harness,
+            7006,
+            "agentpalace_identity_packet",
+            json!({"include_candidates": true}),
+        )
+        .await;
+        assert_eq!(observation_ids(&review_packet["candidates"]), vec![candidate_id.clone()]);
+        assert_eq!(
+            observation_ids(&review_packet["provisional_observations"]["observations"]),
+            vec![provisional_id.clone()],
+            "provisional observations are in the packet with or without include_candidates"
+        );
+
+        // A stale revision is refused with the current one.
+        let stale = call_tool(
+            &harness,
+            7007,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": provisional_id,
+                "decision": "retire",
+                "expected_revision": 2,
+                "reviewer": "dion",
+                "reason": "stale"
+            }),
+        )
+        .await;
+        assert_eq!(stale["success"], false);
+        assert_eq!(stale["conflict"]["actual_revision"], 1);
+
+        // Retire removes it from the next packet.
+        let retired = call_tool(
+            &harness,
+            7008,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": provisional_id,
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The notes were noise."
+            }),
+        )
+        .await;
+        assert_eq!(retired["success"], true);
+        assert_eq!(retired["observation"]["status"], "retired");
+        assert_eq!(retired["observation"]["effective_status"], "retired");
+        let after_retire =
+            call_tool(&harness, 7009, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(after_retire["provisional_observations"]["active_count"], 0);
+        assert!(
+            after_retire["provisional_observations"]["observations"].as_array().unwrap().is_empty()
+        );
+        assert!(after_retire["promoted_observations"].as_array().unwrap().is_empty());
+
+        // Promote makes another one durable and drops its expiry.
+        let second = call_tool(
+            &harness,
+            7010,
+            "agentpalace_self_observation_propose",
+            propose_arguments("codex-dion", "Positive surprises are worth recording too."),
+        )
+        .await;
+        let second_id = second["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let promoted = call_tool(
+            &harness,
+            7011,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": second_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "It helped in two sessions."
+            }),
+        )
+        .await;
+        assert_eq!(promoted["observation"]["status"], "promoted");
+        assert_eq!(promoted["observation"]["effective_status"], "promoted");
+        assert!(promoted["observation"]["expires_at"].is_null());
+        assert!(promoted["observation"].get("label").is_none());
+        assert_eq!(promoted["observation"]["revision"], 2);
+        let after_promote = call_tool(&harness, 7012, "agentpalace_wake_up", json!({})).await;
+        let packet = &after_promote["identity_packet"];
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![second_id.clone()]);
+        assert!(packet["promoted_observations"][0]["expires_at"].is_null());
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+
+        // A second review of the same observation, from a reviewer that read revision 1, loses
+        // and is told the revision the first review produced.
+        let loser = call_tool(
+            &harness,
+            7013,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": second_id,
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "other-reviewer",
+                "reason": "concurrent judgment"
+            }),
+        )
+        .await;
+        assert_eq!(loser["success"], false);
+        assert_eq!(loser["conflict"]["actual_revision"], 2);
+
+        // A durable observation cannot be reviewed again, even at its current revision.
+        let refused = harness
+            .server
+            .handle_request(tool_call(
+                7014,
+                "agentpalace_self_observation_review",
+                json!({
+                    "observation_id": second_id,
+                    "decision": "retire",
+                    "expected_revision": 2,
+                    "reviewer": "dion",
+                    "reason": "not reviewable"
+                }),
+            ))
+            .await;
+        assert_eq!(refused["error"]["code"], ErrorCode::InvalidParams as i32);
+
+        // Active observations are compiled into the packet, never written into identity.txt.
+        let identity = call_tool(&harness, 7015, "agentpalace_identity_read", json!({})).await;
+        let identity_text = identity.to_string();
+        assert!(!identity_text.contains("Positive surprises"));
+        assert!(!identity_text.contains("running notes"));
+    }
+
+    #[tokio::test]
+    async fn expired_provisional_observations_leave_the_packet_and_stay_reviewable() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7100, "codex-dion", true).await;
+        let now = OffsetDateTime::now_utc();
+        // Proposed 20 days ago: expired 6 days ago.
+        for id in ["obs-expired-a", "obs-expired-b"] {
+            seed_provisional(
+                &harness,
+                id,
+                "codex-dion",
+                SelfObservationScope::Lineage,
+                now - Duration::days(20),
+            )
+            .await;
+        }
+        // Proposed 13 days ago: active for one more day.
+        seed_provisional(
+            &harness,
+            "obs-still-active",
+            "codex-dion",
+            SelfObservationScope::Lineage,
+            now - Duration::days(13),
+        )
+        .await;
+
+        let packet = call_tool(&harness, 7101, "agentpalace_identity_packet", json!({})).await;
+        let section = &packet["provisional_observations"];
+        assert_eq!(observation_ids(&section["observations"]), vec!["obs-still-active"]);
+        assert_eq!(section["active_count"], 1);
+        assert_eq!(section["expired_without_review_count"], 2);
+        let note = section["expired_note"].as_str().unwrap();
+        assert!(note.contains("2 provisional observation(s) expired without review"), "{note}");
+        assert!(note.contains("include_expired"), "{note}");
+        assert!(section.get("expired_observations").is_none());
+        let wake = call_tool(&harness, 7102, "agentpalace_wake_up", json!({})).await;
+        assert_eq!(
+            wake["identity_packet"]["provisional_observations"]["expired_without_review_count"],
+            2
+        );
+        assert_eq!(
+            observation_ids(&wake["identity_packet"]["provisional_observations"]["observations"]),
+            vec!["obs-still-active"]
+        );
+
+        let listing = call_tool(
+            &harness,
+            7103,
+            "agentpalace_identity_packet",
+            json!({"include_expired": true}),
+        )
+        .await;
+        let expired =
+            listing["provisional_observations"]["expired_observations"].as_array().unwrap();
+        assert_eq!(expired.len(), 2);
+        for entry in expired {
+            assert_eq!(entry["status"], "provisional", "expiry rewrites nothing");
+            assert_eq!(entry["effective_status"], "expired");
+            assert_eq!(entry["label"], "expired");
+        }
+        assert_eq!(
+            observation_ids(&listing["provisional_observations"]["observations"]),
+            vec!["obs-still-active"],
+            "listing expired observations does not make them active"
+        );
+
+        let promoted = call_tool(
+            &harness,
+            7104,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": "obs-expired-a",
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "Worth keeping even though the review was late."
+            }),
+        )
+        .await;
+        assert_eq!(promoted["success"], true);
+        assert_eq!(promoted["observation"]["status"], "promoted");
+        assert!(promoted["observation"]["expires_at"].is_null());
+
+        let retired = call_tool(
+            &harness,
+            7105,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": "obs-expired-b",
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "Lapsed experiment."
+            }),
+        )
+        .await;
+        assert_eq!(retired["observation"]["status"], "retired");
+
+        let after = call_tool(&harness, 7106, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&after["promoted_observations"]), vec!["obs-expired-a"]);
+        let section = &after["provisional_observations"];
+        assert_eq!(section["expired_without_review_count"], 0);
+        assert!(section.get("expired_note").is_none());
+        assert_eq!(observation_ids(&section["observations"]), vec!["obs-still-active"]);
+    }
+
+    #[tokio::test]
+    async fn packet_shows_at_most_ten_provisional_observations_newest_first() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7200, "codex-dion", true).await;
+        let base = OffsetDateTime::now_utc() - Duration::days(1);
+        for index in 0..12 {
+            seed_provisional(
+                &harness,
+                &format!("obs-cap-{index:02}"),
+                "codex-dion",
+                SelfObservationScope::Lineage,
+                base + Duration::minutes(index),
+            )
+            .await;
+        }
+
+        let packet = call_tool(&harness, 7201, "agentpalace_identity_packet", json!({})).await;
+        let section = &packet["provisional_observations"];
+        let expected = (2..12).rev().map(|index| format!("obs-cap-{index:02}")).collect::<Vec<_>>();
+        assert_eq!(observation_ids(&section["observations"]), expected);
+        assert_eq!(section["active_count"], 12);
+        assert_eq!(section["omitted_count"], 2);
+        let note = section["omitted_note"].as_str().unwrap();
+        assert!(note.contains("2 more active provisional observation(s)"), "{note}");
+        assert!(note.contains("agentpalace_identity_packet"), "{note}");
+        assert!(note.contains("provisional_limit"), "{note}");
+
+        let wake = call_tool(&harness, 7202, "agentpalace_wake_up", json!({})).await;
+        assert_eq!(
+            wake["identity_packet"]["provisional_observations"]["observations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(wake["identity_packet"]["provisional_observations"]["omitted_count"], 2);
+
+        let all = call_tool(
+            &harness,
+            7203,
+            "agentpalace_identity_packet",
+            json!({"provisional_limit": 50}),
+        )
+        .await;
+        assert_eq!(all["provisional_observations"]["observations"].as_array().unwrap().len(), 12);
+        assert_eq!(all["provisional_observations"]["omitted_count"], 0);
+        assert!(all["provisional_observations"].get("omitted_note").is_none());
+    }
+
+    #[tokio::test]
+    async fn provisional_observations_respect_lineage_binding_and_scope_filtering() {
+        let harness = test_harness_with_bound_lineage("codex-dion").await;
+        // The palace default is another lineage; the binding must still win.
+        create_lineage(&harness, 7300, "other-lineage", true).await;
+        create_lineage(&harness, 7301, "codex-dion", false).await;
+        let proposed_at = OffsetDateTime::now_utc() - Duration::hours(1);
+        for (id, lineage, scope) in [
+            ("obs-own-lineage", "codex-dion", SelfObservationScope::Lineage),
+            ("obs-own-engine", "codex-dion", SelfObservationScope::Engine),
+            ("obs-other-lineage", "other-lineage", SelfObservationScope::Lineage),
+            ("obs-other-engine", "other-lineage", SelfObservationScope::Engine),
+            ("obs-other-shared", "other-lineage", SelfObservationScope::Shared),
+        ] {
+            seed_provisional(&harness, id, lineage, scope, proposed_at).await;
+        }
+
+        let mut ids = observation_ids(
+            &call_tool(&harness, 7302, "agentpalace_identity_packet", json!({})).await["provisional_observations"]
+                ["observations"],
+        );
+        ids.sort();
+        assert_eq!(ids, vec!["obs-other-shared", "obs-own-lineage"]);
+
+        let mut ids = observation_ids(
+            &call_tool(&harness, 7303, "agentpalace_wake_up", json!({"model": "gpt-5"})).await["identity_packet"]
+                ["provisional_observations"]["observations"],
+        );
+        ids.sort();
+        assert_eq!(ids, vec!["obs-other-shared", "obs-own-engine", "obs-own-lineage"]);
+
+        let packet = call_tool(
+            &harness,
+            7304,
+            "agentpalace_identity_packet",
+            json!({"model": "other-model"}),
+        )
+        .await;
+        assert_eq!(packet["lineage"]["lineage_id"], "codex-dion");
+        assert_eq!(packet["provisional_observations"]["active_count"], 2);
+
+        // The model cannot pick another lineage's provisional observations.
+        let attempted = harness
+            .server
+            .handle_request(tool_call(
+                7305,
+                "agentpalace_identity_packet",
+                json!({"lineage_id": "other-lineage"}),
+            ))
+            .await;
+        assert_eq!(attempted["error"]["code"], ErrorCode::InvalidParams as i32);
+
+        // Expired counts are filtered the same way: another lineage's expired lineage-scoped
+        // observation is not this packet's concern.
+        seed_provisional(
+            &harness,
+            "obs-other-expired",
+            "other-lineage",
+            SelfObservationScope::Lineage,
+            OffsetDateTime::now_utc() - Duration::days(30),
+        )
+        .await;
+        seed_provisional(
+            &harness,
+            "obs-own-expired",
+            "codex-dion",
+            SelfObservationScope::Lineage,
+            OffsetDateTime::now_utc() - Duration::days(30),
+        )
+        .await;
+        let packet = call_tool(&harness, 7306, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(packet["provisional_observations"]["expired_without_review_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn provisional_replacements_supersede_on_promotion_only() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7400, "codex-dion", true).await;
+        let propose = |id: i64, statement: &'static str, supersedes: Option<String>| {
+            let mut arguments = propose_arguments("codex-dion", statement);
+            if let Some(supersedes) = supersedes {
+                arguments["supersedes_observation_id"] = json!(supersedes);
+            }
+            (id, arguments)
+        };
+        let review = |observation_id: &str, decision: &str, revision: i64| {
+            json!({
+                "observation_id": observation_id,
+                "decision": decision,
+                "expected_revision": revision,
+                "reviewer": "dion",
+                "reason": "test review"
+            })
+        };
+
+        // A durable observation.
+        let (id, arguments) = propose(7401, "Original durable wording.", None);
+        let durable =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let durable_id = durable["observation"]["observation_id"].as_str().unwrap().to_owned();
+        call_tool(
+            &harness,
+            7402,
+            "agentpalace_self_observation_review",
+            review(&durable_id, "promote", 1),
+        )
+        .await;
+
+        // A provisional replacement for it: both are in the packet until it is promoted.
+        let (id, arguments) = propose(7403, "Revised wording on trial.", Some(durable_id.clone()));
+        let trial =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        assert_eq!(trial["observation"]["status"], "provisional");
+        let trial_id = trial["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let packet = call_tool(&harness, 7404, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![durable_id.clone()]);
+        let shown = &packet["provisional_observations"]["observations"][0];
+        assert_eq!(shown["observation_id"], trial_id.as_str());
+        assert_eq!(shown["supersedes_observation_id"], durable_id.as_str());
+
+        // Retiring the trial leaves the durable observation in place.
+        call_tool(
+            &harness,
+            7405,
+            "agentpalace_self_observation_review",
+            review(&trial_id, "retire", 1),
+        )
+        .await;
+        let packet = call_tool(&harness, 7406, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![durable_id.clone()]);
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+
+        // A second trial replacement, promoted, supersedes the durable observation.
+        let (id, arguments) = propose(7407, "Better revised wording.", Some(durable_id.clone()));
+        let better =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let better_id = better["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let promoted = call_tool(
+            &harness,
+            7408,
+            "agentpalace_self_observation_review",
+            review(&better_id, "promote", 1),
+        )
+        .await;
+        assert_eq!(promoted["success"], true);
+        let packet = call_tool(&harness, 7409, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![better_id.clone()]);
+        // A superseded observation is not reviewable.
+        let refused = harness
+            .server
+            .handle_request(tool_call(
+                7411,
+                "agentpalace_self_observation_review",
+                review(&durable_id, "retire", 3),
+            ))
+            .await;
+        assert!(
+            refused["error"]["message"].as_str().unwrap().contains("is superseded"),
+            "{refused}"
+        );
+
+        // Replacement of a provisional observation by another provisional one.
+        let (id, arguments) = propose(7412, "First experiment.", None);
+        let first =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let first_id = first["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let (id, arguments) = propose(7413, "Refined experiment.", Some(first_id.clone()));
+        let refined =
+            call_tool(&harness, id, "agentpalace_self_observation_propose", arguments).await;
+        let refined_id = refined["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let packet = call_tool(&harness, 7414, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(packet["provisional_observations"]["active_count"], 2);
+        call_tool(
+            &harness,
+            7415,
+            "agentpalace_self_observation_review",
+            review(&refined_id, "promote", 1),
+        )
+        .await;
+        let packet = call_tool(&harness, 7416, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+        let mut durable_ids = observation_ids(&packet["promoted_observations"]);
+        durable_ids.sort();
+        let mut expected = vec![better_id, refined_id];
+        expected.sort();
+        assert_eq!(durable_ids, expected);
+
+        // Only promoted or provisional observations can be named for replacement.
+        let mut candidate_arguments = propose_arguments("codex-dion", "A plain candidate.");
+        candidate_arguments["provisional"] = json!(false);
+        let candidate =
+            call_tool(&harness, 7417, "agentpalace_self_observation_propose", candidate_arguments)
+                .await;
+        let candidate_id = candidate["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let mut arguments = propose_arguments("codex-dion", "Replaces a candidate.");
+        arguments["supersedes_observation_id"] = json!(candidate_id);
+        let refused = harness
+            .server
+            .handle_request(tool_call(7418, "agentpalace_self_observation_propose", arguments))
+            .await;
+        assert_eq!(refused["error"]["code"], ErrorCode::InvalidParams as i32);
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("must currently be promoted or provisional")
+        );
+    }
+
+    /// Every stored column of one observation and its review history, rendered for an exact
+    /// before/after comparison.
+    async fn observation_row_and_reviews(harness: &TestHarness, id: &str) -> Vec<String> {
+        let path = {
+            let runtime = harness.server.runtime.lock().await;
+            runtime.storage.operational_store().path().to_path_buf()
+        };
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let render = |sql: &str| -> Vec<String> {
+            let mut statement = conn.prepare(sql).unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([id], |row| {
+                    (0..columns)
+                        .map(|index| {
+                            row.get::<_, rusqlite::types::Value>(index)
+                                .map(|value| format!("{value:?}"))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map(|values| values.join("|"))
+                })
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        let mut rendered = render("SELECT * FROM self_observations WHERE observation_id = ?1");
+        rendered.extend(render(
+            "SELECT * FROM self_observation_reviews WHERE observation_id = ?1 ORDER BY review_id",
+        ));
+        rendered
+    }
+
+    #[tokio::test]
+    async fn promoting_a_replacement_of_a_retired_provisional_observation_succeeds() {
+        let harness = test_harness().await;
+        create_lineage(&harness, 7500, "codex-dion", true).await;
+        let first = call_tool(
+            &harness,
+            7501,
+            "agentpalace_self_observation_propose",
+            propose_arguments("codex-dion", "First experiment."),
+        )
+        .await;
+        let first_id = first["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let mut arguments = propose_arguments("codex-dion", "Revised experiment.");
+        arguments["supersedes_observation_id"] = json!(first_id);
+        let second =
+            call_tool(&harness, 7502, "agentpalace_self_observation_propose", arguments).await;
+        let second_id = second["observation"]["observation_id"].as_str().unwrap().to_owned();
+
+        let retired = call_tool(
+            &harness,
+            7503,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": first_id,
+                "decision": "retire",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The first wording did not help."
+            }),
+        )
+        .await;
+        assert_eq!(retired["observation"]["status"], "retired");
+        assert!(retired.get("supersession").is_none());
+        let before = observation_row_and_reviews(&harness, &first_id).await;
+        assert_eq!(before.len(), 2, "one row and one review: {before:?}");
+
+        let promoted = call_tool(
+            &harness,
+            7504,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": second_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "The revised wording helped."
+            }),
+        )
+        .await;
+        assert_eq!(promoted["success"], true, "{promoted}");
+        assert_eq!(promoted["observation"]["status"], "promoted");
+        assert_eq!(promoted["observation"]["supersedes_observation_id"], first_id.as_str());
+        assert_eq!(
+            promoted["supersession"],
+            json!({"observation_id": first_id, "outcome": "already_retired"})
+        );
+        assert_eq!(observation_row_and_reviews(&harness, &first_id).await, before);
+
+        let packet = call_tool(&harness, 7505, "agentpalace_identity_packet", json!({})).await;
+        assert_eq!(observation_ids(&packet["promoted_observations"]), vec![second_id.clone()]);
+        assert_eq!(packet["provisional_observations"]["active_count"], 0);
+        assert_eq!(packet["provisional_observations"]["expired_without_review_count"], 0);
+        assert!(observation_ids(&packet["provisional_observations"]["observations"]).is_empty());
+        assert!(packet["candidates"].is_null());
+        // B names A only as history; A itself is not listed anywhere in the packet.
+        let listed =
+            packet.to_string().matches(&format!("\"observation_id\":\"{first_id}\"")).count();
+        assert_eq!(listed, 0, "the retired predecessor is not listed");
+
+        // An ordinary supersession reports its outcome too.
+        let mut arguments = propose_arguments("codex-dion", "Third wording.");
+        arguments["supersedes_observation_id"] = json!(second_id);
+        let third =
+            call_tool(&harness, 7506, "agentpalace_self_observation_propose", arguments).await;
+        let third_id = third["observation"]["observation_id"].as_str().unwrap().to_owned();
+        let promoted_third = call_tool(
+            &harness,
+            7507,
+            "agentpalace_self_observation_review",
+            json!({
+                "observation_id": third_id,
+                "decision": "promote",
+                "expected_revision": 1,
+                "reviewer": "dion",
+                "reason": "Better again."
+            }),
+        )
+        .await;
+        assert_eq!(
+            promoted_third["supersession"],
+            json!({"observation_id": second_id, "outcome": "superseded"})
+        );
     }
 
     #[tokio::test]
@@ -11583,6 +14443,22 @@ mod tests {
         };
         fragment_for_maintenance(&storage, "first").await;
         let probe = maintenance_probe(&storage);
+        // Also count lease claims. The idle clock starts at `signal_activity`, which runs
+        // before each write, so on a loaded machine where one write outlasts `idle_secs`
+        // a pass can start mid-batch and finish without the fragments written after it.
+        // Passes are serialised by the lease, so the Nth release ends the Nth claim.
+        probe
+            .execute_batch(
+                "CREATE TABLE maintenance_claims (claimed INTEGER NOT NULL);
+                 INSERT INTO maintenance_claims VALUES (0);
+                 CREATE TRIGGER maintenance_probe_claim AFTER UPDATE ON maintenance_leases
+                 WHEN OLD.holder = '' AND NEW.holder != ''
+                 BEGIN UPDATE maintenance_claims SET claimed = claimed + 1; END;",
+            )
+            .unwrap();
+        let claimed_maintenance = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT claimed FROM maintenance_claims", [], |row| row.get(0)).unwrap()
+        };
         let server = harness.server.clone();
         let (client, stream) = tokio::io::duplex(8192);
         let (read, write) = tokio::io::split(stream);
@@ -11596,10 +14472,16 @@ mod tests {
             if round == 1 {
                 fragment_for_maintenance(&storage, "second").await;
             }
-            let baseline = completed_maintenance(&probe);
-            // Continuing read-only MCP traffic must not starve maintenance.
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                while completed_maintenance(&probe) == baseline {
+            // Wait for a pass that claimed the lease after every write above had committed:
+            // only that pass is guaranteed to see all the fragments. Consume the activity
+            // flag first, as the scheduler's window check would, so that pass cannot abort
+            // on a signal from a write that has already finished.
+            storage.take_activity_signal();
+            let claimed_before = claimed_maintenance(&probe);
+            // Continuing read-only MCP traffic must not starve maintenance. The timeout is a
+            // hang guard: a pass already running must finish before the awaited one starts.
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while completed_maintenance(&probe) <= claimed_before {
                     write
                         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
                         .await
@@ -11673,6 +14555,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_maintenance_stops_on_transport_error() {
+        use agentpalace_storage::MaintenanceLeaseStore;
         let harness = test_harness().await;
         let storage = {
             let mut runtime = harness.server.runtime.lock().await;
@@ -11690,8 +14573,20 @@ mod tests {
         .await
         .unwrap();
         assert!(result.is_err());
+        // The idle clock starts when storage opens, so when harness setup alone outlasts
+        // `idle_secs` (a loaded machine) a startup pass legitimately runs while the
+        // transport is still live. `serve_transport` joins the worker before returning, so
+        // such a pass is already finished and counted here. The guarantee under test is
+        // that nothing runs after the failed transport returns: sample now, then wait out
+        // more than one scheduling interval (idle_secs plus up to 10% jitter).
+        let completed = completed_maintenance(&probe);
         tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
-        assert_eq!(completed_maintenance(&probe), 0);
+        assert_eq!(completed_maintenance(&probe), completed, "scheduler survived transport error");
+        let lease = storage.operational_store().lease_status().unwrap();
+        assert!(
+            lease.as_ref().is_none_or(|(holder, _)| holder.is_empty()),
+            "maintenance pass in progress after transport error: {lease:?}"
+        );
     }
 
     #[tokio::test]
@@ -13807,6 +16702,9 @@ mod tests {
         assert_eq!(ToolName::CheckDuplicate.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::AddDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
         assert_eq!(ToolName::DeleteDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
+        assert_eq!(ToolName::MoveDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
+        assert_eq!(ToolName::CorrectDrawer.routing(), ToolRoutingCategory::RoutableDrawer);
+        assert_eq!(ToolName::GetDrawer.routing(), ToolRoutingCategory::LocalOnly);
 
         // RoutableKg tools
         assert_eq!(ToolName::KgQuery.routing(), ToolRoutingCategory::RoutableKg);
@@ -14166,7 +17064,16 @@ mod tests {
         /// [`RemoteError::UnknownOutcome`] so the MCP tool surface's structured unknown-outcome
         /// result can be asserted end to end.
         mutation_unknown_outcome: bool,
+        /// Run (once) by the next `has_capability` call, which then answers `None` (unknown).
+        /// Lets a test change the local palace at a known point inside a `write: both` tool
+        /// call: after the tool read the drawer and before it writes.
+        capability_hook: CapabilityHook,
     }
+
+    /// See `LibMockRemote::capability_hook`.
+    type CapabilityHook = std::sync::Arc<
+        std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+    >;
 
     /// Canned outcomes for `LibMockRemote::coordination_events`/`coordination_inbox`.
     #[derive(Clone, Copy, Default)]
@@ -14194,6 +17101,7 @@ mod tests {
                 coordination_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 coordination_fanout_outcome: LibMockFanoutOutcome::default(),
                 mutation_unknown_outcome: false,
+                capability_hook: CapabilityHook::default(),
             }
         }
     }
@@ -14216,6 +17124,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl agentpalace_remote::RemoteApi for LibMockRemote {
+        async fn has_capability(&self, _capability: &str) -> agentpalace_remote::Result<Option<bool>> {
+            let hook = self.capability_hook.lock().expect("capability hook lock").take();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+            Ok(None)
+        }
         async fn info(&self) -> agentpalace_remote::Result<agentpalace_federation::InfoResponse> {
             Err(agentpalace_remote::RemoteError::Unreachable {
                 remote: "mock".to_owned(),
@@ -14226,7 +17141,10 @@ mod tests {
             &self,
             _req: agentpalace_federation::DrawerSearchRequest,
         ) -> agentpalace_remote::Result<agentpalace_federation::DrawerSearchResponse> {
-            Ok(agentpalace_federation::DrawerSearchResponse { results: self.search_results.clone() })
+            Ok(agentpalace_federation::DrawerSearchResponse {
+                results: self.search_results.clone(),
+                retracted: Vec::new(),
+            })
         }
         async fn check_duplicate(
             &self,
@@ -14440,6 +17358,7 @@ mod tests {
             lease_queue_limit: Arc::new(Semaphore::new(8)),
             runtime: Arc::new(Mutex::new(runtime)),
             queue_limit: Arc::new(Semaphore::new(8)),
+            profile: McpProfile::Full,
         };
         seed_drawers(&server).await;
         TestHarness { _tempdir: tempdir, server }
@@ -14463,6 +17382,7 @@ mod tests {
             stale: false,
             date: None,
             ingest_mode: None,
+            ..Default::default()
         }];
         let mut remotes: BTreeMap<String, Arc<dyn agentpalace_remote::RemoteApi>> = BTreeMap::new();
         remotes.insert("hub".to_owned(), Arc::new(remote));
@@ -15406,6 +18326,8 @@ mod tests {
                         drawer_id: Some(pinned_id.as_str().to_owned()),
                         operation_id: None,
                         allow_near_duplicate: false,
+                        origin_palace_id: None,
+                        origin_filed_at: None,
                     },
                 },
             )
@@ -15486,6 +18408,8 @@ mod tests {
                         drawer_id: Some(pinned_id.as_str().to_owned()),
                         operation_id: None,
                         allow_near_duplicate: false,
+                        origin_palace_id: None,
+                        origin_filed_at: None,
                     },
                 },
             )
@@ -15951,7 +18875,8 @@ mod tests {
             coordination_default_wing: None,
         };
 
-        let harness = test_harness_with_federation(federation).await;
+        // The test claims the queued op itself, so no background worker may lease it first.
+        let harness = test_harness_with_manual_replication(federation).await;
 
         // Add a fact directly to the local KG. Using the tool would queue a
         // replication op for the add too; the point here is to inspect only the
@@ -16531,6 +19456,7 @@ mod tests {
             auth: Arc::new(auth::RemoteAuth::new(BTreeMap::new())),
             lease_queue_limit: Arc::new(Semaphore::new(queue_limit)),
             queue_limit: Arc::new(Semaphore::new(queue_limit)),
+            profile: McpProfile::Full,
         };
         seed_drawers(&server).await;
         seed_knowledge_graph(&server).await;
@@ -16569,4 +19495,13 @@ mod tests {
             search: agentpalace_config::SearchRuntimeConfig::defaults(),
         }
     }
+
+    /// Drawer correction tools and search (issue #156 PR 2): `src/tests/corrections.rs`.
+    mod corrections;
+
+    /// Palace graph ranking and snapshot reuse (issue #132): `src/tests/graph.rs`.
+    mod graph;
+
+    /// `agentpalace_move_drawer` (issue #88): `src/tests/move_drawer.rs`.
+    mod move_drawer;
 }

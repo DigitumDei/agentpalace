@@ -36,8 +36,9 @@ pub use record_provenance::{
     RECORD_PROVENANCE_FORMAT, RecordProvenance, RemoteRowFacts, SourceProvenance, remote_origin,
 };
 pub use search::{
-    DrawerRecord, Freshness, MINED_INGEST_MODES, RepositoryViewMetadata, SearchQuery,
-    SearchResult, compare_layer_drawers, is_mined_ingest_mode,
+    DrawerRecord, Freshness, MINED_INGEST_MODES, REPOSITORY_MINED_INGEST_MODES,
+    RepositoryViewMetadata, SearchQuery, SearchResult, compare_layer_drawers, is_mined_ingest_mode,
+    is_repository_mined_ingest_mode,
 };
 
 /// Version embedded in release binaries.
