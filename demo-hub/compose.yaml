@@ -5,7 +5,7 @@ services:
       context: ..
       dockerfile: demo-hub/Dockerfile
       target: engine
-    image: agentpalace-demo-engine:ba2bb3d
+    image: agentpalace-demo-engine:0970026
     environment:
       AGENTPALACE_CONFIG_DIR: /var/lib/agentpalace/config
       AGENTPALACE_PALACE_PATH: /var/lib/agentpalace/palace

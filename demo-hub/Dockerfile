@@ -4,8 +4,8 @@ FROM rust:1.93.0-trixie AS engine-builder
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev libdbus-1-dev pkg-config git && test -f /usr/include/google/protobuf/empty.proto && rm -rf /var/lib/apt/lists/*
 WORKDIR /engine
 RUN git clone --filter=blob:none https://github.com/DigitumDei/agentpalace.git . \
-    && git checkout ba2bb3d74845314d4f4031047101ad861dc49fb9 \
-    && test "$(git rev-parse HEAD)" = "ba2bb3d74845314d4f4031047101ad861dc49fb9"
+    && git checkout 09700262fa3b6f70e40a12903f75472a1111b386 \
+    && test "$(git rev-parse HEAD)" = "09700262fa3b6f70e40a12903f75472a1111b386"
 RUN cargo build --release --locked -p agentpalace-cli
 
 FROM rust:1.93.0-trixie AS gateway-builder
