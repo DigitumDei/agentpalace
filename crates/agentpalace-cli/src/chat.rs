@@ -295,10 +295,13 @@ pub(crate) fn wait_for_chat(
     let start_cursor = options.after.unwrap_or(0).max(0);
     let mut cursor = start_cursor;
     let mut buffered: Vec<Buffered> = Vec::new();
+    // Only the first read of a cursorless wait is a backlog; everything after it is live.
+    let mut backlog = start_cursor == 0;
     loop {
-        if poll_once(store, options, start_cursor == 0, &mut cursor, &mut buffered)? {
+        if poll_once(store, options, backlog, &mut cursor, &mut buffered)? {
             return Ok(delivery(cursor, &buffered));
         }
+        backlog = false;
         let remaining = match timeout {
             Some(limit) => match limit.checked_sub(started.elapsed()) {
                 Some(left) if !left.is_zero() => left,
@@ -316,8 +319,9 @@ pub(crate) fn wait_for_chat(
 
 /// Read everything after `cursor`; returns whether any new line wakes the agent.
 ///
-/// `open_rooms_only` is the no-cursor start: without it a first wait would replay every chat
-/// ever held. A resumed wait has a cursor that bounds it, so it also sees rooms that ended.
+/// `open_rooms_only` is the first read of a wait with no cursor: without it that read would
+/// replay every chat ever held. Every later read, and every read of a resumed wait, is bounded
+/// by a cursor and also reports rooms that ended, so a listener is always told.
 fn poll_once(
     store: &CoordinationStore,
     options: &WaitOptions<'_>,
@@ -717,6 +721,28 @@ mod tests {
 
         let woken = wait(&store, "claude", Some(opening.sequence), false);
         assert_eq!(woken["rooms"][0]["open"], false);
+    }
+
+    #[test]
+    fn a_cursorless_listener_is_told_when_a_room_ends_while_it_waits() {
+        let (_dir, store) = store();
+        let writer = store.clone();
+        let ender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let room = create_room(&writer, "dion", "demo", "Brief").unwrap();
+            close_room(&writer, &room.task_id, "dion").unwrap();
+        });
+        let woken = wait_for_chat(
+            &store,
+            &WaitOptions { agent: "claude", wing: Some("demo"), after: None, wake_all: false },
+            Duration::from_millis(5),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap();
+        ender.join().unwrap();
+        assert_eq!(woken["timed_out"], false);
+        assert_eq!(woken["rooms"][0]["open"], false);
+        assert_eq!(texts(&woken), ["dion ended the chat"]);
     }
 
     #[test]

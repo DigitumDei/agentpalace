@@ -222,11 +222,14 @@ $("start").addEventListener("submit", async (event) => {
 
 $("compose").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const text = $("text").value.trim();
-  if (!text || !view.room) return;
+  const room = view.room;
+  const draft = $("text").value;
+  const text = draft.trim();
+  if (!text || !room) return;
   try {
-    await api(`/api/rooms/${encodeURIComponent(view.room)}/messages`, { text });
-    $("text").value = "";
+    await api(`/api/rooms/${encodeURIComponent(room)}/messages`, { text });
+    // Clear only what was sent: the box may hold a newer draft, or belong to another room now.
+    if (view.room === room && $("text").value === draft) $("text").value = "";
     await pollMessages();
   } catch (error) { fail(error); }
 });

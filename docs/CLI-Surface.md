@@ -519,7 +519,8 @@ Model:
 - `--wing <WING>`: listen to one wing. Default: every wing.
 - `--after <CURSOR>`: resume after the `cursor` of the previous output; everything after it
   is delivered, including lines and the end notice of a room that has since ended. Default
-  (also `--after 0`): the start of every room that is still open.
+  (also `--after 0`): the start of every room that is open when the wait begins; rooms that
+  end while it waits are still reported.
 - `--timeout <SECONDS>`: stop waiting after this long. Default: wait indefinitely.
 - `--wake-all`: wake on every line from someone else.
 
