@@ -477,11 +477,12 @@ Behavior:
   testing.
 - Runs until interrupted; shuts down gracefully on Ctrl-C.
 
-### `chat serve|wait|send`
+### `chat serve|wait`
 
 Purpose:
 - A local chat between one person and the agents on this machine. `chat serve` hosts a web
-  page; agents take part with `chat wait` and `chat send`. The
+  page; agents listen with `chat wait` and reply with the `agentpalace_message_send` MCP
+  tool. There is no chat-specific send command. The
   [`agentpalace-chat` skill](../skills/agentpalace-chat/SKILL.md) tells a harness how to use
   them.
 
@@ -493,9 +494,12 @@ Model:
   `agentpalace_inbox_read` with `recipient: "agentpalace:chat"`, `agentpalace_coordination_events`).
 - A room is open while its task is `pending`. Ending it transitions the task to `cancelled`
   and then writes one last message of kind `chat_ended` (payload
-  `{"text": "<name> ended the chat"}`); an ended room accepts no further lines. Ending a room
-  again is safe and never writes a second notice.
-- All three subcommands read and write the local palace's `storage.sqlite3` directly. They
+  `{"text": "<name> ended the chat"}`); the page then accepts no further lines for it. Ending
+  a room again is safe and never writes a second notice.
+- An agent's reply is an `agentpalace_message_send` call with `task_id` set to the room,
+  `recipient: "agentpalace:chat"`, `kind: "chat"`, `payload: {"text": …}` and a fresh
+  `idempotency_key`. That tool does not check that the task is an open chat room.
+- Both subcommands read and write the local palace's `storage.sqlite3` directly. They
   never contact a configured remote, whatever the wing's coordination route is, and need no
   embedding model. They return the missing-palace error when the palace does not exist.
 
@@ -536,15 +540,6 @@ Model:
   `earlier_omitted` counts the rest.
 - On timeout it prints `{"cursor": <int>, "timed_out": true, "rooms": []}` and exits `0`.
   The cursor does not move past held-back lines, so they are read again on the next call.
-
-`chat send` flags:
-- `--agent <NAME>` (required): the sender's name.
-- `--room <ROOM>` (required): the room's task ID, as printed by `chat wait`.
-- `--text <TEXT>`: the message. Default: read from stdin.
-
-`chat send` behavior:
-- Prints `{"room": <task id>, "sequence": <int>}`. Exits `1` when the text is empty or over
-  64 KiB, the ID is not a chat room, or the room has ended.
 
 ### Deferred Commands
 

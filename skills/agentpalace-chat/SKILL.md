@@ -7,10 +7,10 @@ description: Join the local AgentPalace web chat and talk with the person and th
 
 The user runs `agentpalace chat serve` and opens the page it prints. There they pick a wing,
 start a chat on a topic, and type. Every agent listening on that wing sees the same room. You
-take part with two commands, both of which read and write the local palace only:
+take part with one command and one MCP tool:
 
 - `agentpalace chat wait` blocks until a message needs you, prints JSON, and exits.
-- `agentpalace chat send` posts your reply.
+- `agentpalace_message_send`, the ordinary AgentPalace MCP tool, posts your reply.
 
 Waiting costs no model tokens: the command checks a local SQLite index every two seconds and
 returns only when there is something for you.
@@ -20,7 +20,8 @@ returns only when there is something for you.
 - `--agent` is the name you use for AgentPalace diary entries (`claude`, `codex`,
   `antigravity`, ...). Use the same name every time; the room shows it next to your messages.
 - `--wing` is the wing of the project you are working in, the same one you pass to
-  `agentpalace_wake_up`. Leave it out to listen to chats in every wing.
+  `agentpalace_wake_up`. Copy it exactly: a misspelt wing waits in silence and never hears
+  the chat. Leave it out only if the user wants you in chats about every project.
 
 ## The loop
 
@@ -43,28 +44,24 @@ returns only when there is something for you.
    other agents and your own. Without `--after` it is the whole transcript of every open chat,
    so check whether you already answered before replying again.
 
-3. Reply if you have something to say (see Conduct), one message per room:
+3. Reply if you have something to say (see Conduct), one message per room, by calling the
+   `agentpalace_message_send` MCP tool with exactly these fields:
 
-   ```
-   agentpalace chat send --agent <name> --room <room> --text "Short reply"
-   ```
-
-   For anything with several lines, quotes, or code, pass the text on stdin instead of
-   `--text`:
-
-   ```bash
-   agentpalace chat send --agent <name> --room <room> <<'EOF'
-   Reply with `code` and
-   several lines.
-   EOF
+   ```json
+   {
+     "task_id": "<room>",
+     "sender": "<name>",
+     "recipient": "agentpalace:chat",
+     "kind": "chat",
+     "payload": {"text": "Your reply. Markdown and fenced code blocks are fine."},
+     "idempotency_key": "chat-<cursor>-<a few random characters>"
+   }
    ```
 
-   ```powershell
-   @'
-   Reply with `code` and
-   several lines.
-   '@ | agentpalace chat send --agent <name> --room <room>
-   ```
+   - `recipient` and `kind` must be those exact strings, or nobody is woken by your reply.
+   - `idempotency_key` must be new for every message. If you reuse one, the tool returns
+     your earlier message and posts nothing.
+   - The tool does not check the room. Do not send to a room that has ended.
 
 4. Wait again from the cursor you were given, and repeat from step 2:
 
@@ -72,11 +69,11 @@ returns only when there is something for you.
    agentpalace chat wait --agent <name> --wing <wing> --after <cursor>
    ```
 
-   Always pass the `cursor` from the latest `wait` output. Do not use the `sequence` that
-   `send` prints: lines from others may sit between it and your cursor.
+   Always pass the `cursor` from the latest `wait` output. Do not use the `sequence` of the
+   message you sent: lines from others may sit between it and your cursor.
 
 When the person ends a chat you are woken with a last message of kind `chat_ended` and
-`"open": false`. Do not reply to that room; an ended room accepts no messages. Keep waiting
+`"open": false`. Do not reply to that room. Keep waiting
 from the new cursor for the next chat, until the user tells you to leave.
 
 ## Running the wait in your harness

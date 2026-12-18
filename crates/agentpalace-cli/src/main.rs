@@ -421,15 +421,6 @@ enum ChatCommands {
         #[arg(long, help = "Wake on every message from others, not only the person and @mentions")]
         wake_all: bool,
     },
-    /// Post a message to a chat room as an agent.
-    Send {
-        #[arg(long, help = "This agent's name, e.g. claude")]
-        agent: String,
-        #[arg(long, help = "Room ID from `chat wait`")]
-        room: String,
-        #[arg(long, help = "Message text (default: read from stdin)")]
-        text: Option<String>,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -826,21 +817,6 @@ fn execute_chat(
             )
             .map(|delivery| format!("{delivery}\n")),
         )),
-        ChatCommands::Send { agent, room, text } => {
-            let text = match text {
-                Some(text) => text,
-                None => {
-                    let mut buffer = String::new();
-                    if let Err(err) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer) {
-                        return Ok(CliOutput::failure(1, format!("could not read stdin: {err}\n")));
-                    }
-                    buffer
-                }
-            };
-            Ok(finish(chat::post_message(&store, room.trim(), agent.trim(), &text).map(|message| {
-                format!("{}\n", serde_json::json!({ "room": message.task_id, "sequence": message.sequence }))
-            })))
-        }
     }
 }
 

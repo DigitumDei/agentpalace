@@ -22,8 +22,9 @@ This document defines the first Rust release surface for `agentpalace`.
 - `setup` — register the MCP server with detected AI coding tools
 - `maintain` — one-shot maintenance pass (compact, prune, optimize)
 - `serve` (HTTP MCP plus federation REST, or `--stdio`; see Federation below)
-- `chat` — `serve`, `wait`, `send`: a loopback-only web chat between one person and local
-  agents, stored as coordination tasks and messages in the local palace
+- `chat` — `serve`, `wait`: a loopback-only web chat between one person and local agents,
+  stored as coordination tasks and messages in the local palace; agents reply with
+  `agentpalace_message_send`
 
 Full flag reference: [CLI Surface](CLI-Surface.md).
 

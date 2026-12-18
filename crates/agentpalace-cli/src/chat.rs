@@ -3,7 +3,9 @@
 //! A chat room is an ordinary coordination task in the chosen wing whose title starts with
 //! [`CHAT_TITLE_PREFIX`]. Every chat message is a coordination message on that task with kind
 //! [`CHAT_KIND`], addressed to the shared room address [`CHAT_RECIPIENT`], so a single indexed
-//! inbox read finds new chat traffic for every room at once. Nothing here leaves the machine:
+//! inbox read finds new chat traffic for every room at once. Agents reply with the ordinary
+//! `agentpalace_message_send` MCP tool; there is deliberately no chat-specific send command.
+//! Nothing here leaves the machine:
 //! the web page is served on a loopback address only and reads and writes the local palace
 //! directly, never a configured remote.
 
@@ -39,7 +41,7 @@ pub(crate) const DEFAULT_CHAT_BIND: &str = "127.0.0.1:8766";
 /// How often `chat wait` re-reads the inbox index.
 pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-const ROOM_DESCRIPTION: &str = "Local chat room opened with `agentpalace chat`. This is a conversation, not claimable work: do not claim or transition it. Join with `agentpalace chat wait` and reply with `agentpalace chat send`.";
+const ROOM_DESCRIPTION: &str = "Local chat room opened with `agentpalace chat`. This is a conversation, not claimable work: do not claim or transition it. Join with `agentpalace chat wait` and reply with `agentpalace_message_send` (recipient `agentpalace:chat`, kind `chat`, payload `{\"text\": ...}`).";
 const MAX_TOPIC_CHARS: usize = 200;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_DELIVERED_PER_ROOM: usize = 100;
@@ -66,8 +68,15 @@ fn topic_of(title: &str) -> &str {
     title.strip_prefix(CHAT_TITLE_PREFIX).unwrap_or(title)
 }
 
+/// The text of a chat line. Agents write lines through the general MCP send tool, so a bare
+/// string payload is accepted as well as the documented `{"text": ...}`.
 fn message_text(message: &Message) -> &str {
-    message.payload.get("text").and_then(Value::as_str).unwrap_or_default()
+    message
+        .payload
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| message.payload.as_str())
+        .unwrap_or_default()
 }
 
 fn message_json(message: &Message) -> Value {
@@ -743,6 +752,29 @@ mod tests {
         assert_eq!(woken["timed_out"], false);
         assert_eq!(woken["rooms"][0]["open"], false);
         assert_eq!(texts(&woken), ["dion ended the chat"]);
+    }
+
+    #[test]
+    fn a_reply_sent_with_the_general_message_tool_shape_is_a_chat_line() {
+        let (_dir, store) = store();
+        let room = create_room(&store, "dion", "demo", "MCP").unwrap();
+        let opening = post_message(&store, &room.task_id, "dion", "hello").unwrap();
+        // The fields an agent passes to `agentpalace_message_send`.
+        for (key, payload) in [("k1", json!({ "text": "@claude from the tool" })), ("k2", json!("bare"))] {
+            store
+                .send_message(&NewMessage {
+                    task_id: room.task_id.clone(),
+                    sender: "codex".into(),
+                    recipient: CHAT_RECIPIENT.into(),
+                    kind: CHAT_KIND.into(),
+                    payload,
+                    idempotency_key: key.into(),
+                    envelope_version: 1,
+                })
+                .unwrap();
+        }
+        let woken = wait(&store, "claude", Some(opening.sequence), false);
+        assert_eq!(texts(&woken), ["@claude from the tool", "bare"]);
     }
 
     #[test]
