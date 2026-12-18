@@ -1148,6 +1148,37 @@ END;
         };
         Ok(InboxPage { messages: values, next_cursor })
     }
+    /// Read every message on one task after a sequence cursor, whoever it is addressed to.
+    ///
+    /// This is the transcript of a task, where [`Self::inbox`] is one recipient's view across
+    /// tasks. It applies no wing visibility, so it is for trusted local callers only: never
+    /// expose it to an HTTP-authenticated federation caller. `next_cursor` follows the inbox
+    /// convention and is `None` on the last page.
+    pub fn task_messages(
+        &self,
+        task_id: &str,
+        cursor: Option<CoordinationCursor>,
+        limit: usize,
+    ) -> Result<InboxPage> {
+        let conn = self.connection()?;
+        let requested = limit.clamp(1, 500);
+        let mut stmt = conn.prepare(
+            "SELECT message_id,sequence,task_id,sender,recipient,kind,payload_json,envelope_version,acknowledged_at,acknowledged_by,created_at,provenance_json FROM coordination_messages WHERE task_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![task_id, cursor.map_or(0, |c| c.0), (requested + 1) as i64],
+            message_row,
+        )?;
+        let mut values = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let has_more = values.len() > requested;
+        values.truncate(requested);
+        let next_cursor = if has_more {
+            values.last().map(|message| CoordinationCursor(message.sequence))
+        } else {
+            None
+        };
+        Ok(InboxPage { messages: values, next_cursor })
+    }
     /// Acknowledge a message. Replays by the same recipient are harmless.
     pub fn acknowledge_message(&self, id: &str, actor: &str) -> Result<Message> {
         let mut conn = self.connection()?;
@@ -3857,5 +3888,51 @@ CREATE INDEX IF NOT EXISTS idx_coordination_events_task ON coordination_events(t
             .inbox("worker", None, None, 100, false, CoordinationVisibility::Federated(None))
             .expect("federated inbox");
         assert!(!federated_inbox.messages.iter().any(|m| m.task_id == "task_unscoped"));
+    }
+    #[test]
+    fn task_messages_returns_one_task_transcript_across_recipients() {
+        let (_dir, s) = store();
+        let first = task(&s);
+        let other = s
+            .create_task(&NewTask {
+                title: "other".into(),
+                description: String::new(),
+                created_by: "manager".into(),
+                wing: "wing_test".into(),
+                idempotency_key: "create-2".into(),
+                parent_id: None,
+                dependencies: vec![],
+                budget: None,
+                expires_at: None,
+            })
+            .expect("other task");
+        let send = |task_id: &str, sender: &str, recipient: &str, key: &str| {
+            s.send_message(&NewMessage {
+                task_id: task_id.into(),
+                sender: sender.into(),
+                recipient: recipient.into(),
+                kind: "chat".into(),
+                payload: serde_json::json!({"text": key}),
+                idempotency_key: key.into(),
+                envelope_version: 1,
+            })
+            .expect("send")
+        };
+        let a = send(&first.task_id, "human", "room", "a");
+        send(&other.task_id, "human", "room", "elsewhere");
+        let b = send(&first.task_id, "agent", "human", "b");
+        let c = send(&first.task_id, "human", "agent", "c");
+
+        let page = s.task_messages(&first.task_id, None, 2).expect("first page");
+        assert_eq!(
+            page.messages.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![a.sequence, b.sequence]
+        );
+        assert_eq!(page.next_cursor, Some(CoordinationCursor(b.sequence)));
+
+        let rest = s.task_messages(&first.task_id, page.next_cursor, 2).expect("last page");
+        assert_eq!(rest.messages.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![c.sequence]);
+        assert_eq!(rest.next_cursor, None);
+        assert!(s.task_messages("task_missing", None, 10).expect("missing").messages.is_empty());
     }
 }

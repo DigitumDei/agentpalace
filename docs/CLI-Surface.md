@@ -477,6 +477,73 @@ Behavior:
   testing.
 - Runs until interrupted; shuts down gracefully on Ctrl-C.
 
+### `chat serve|wait|send`
+
+Purpose:
+- A local chat between one person and the agents on this machine. `chat serve` hosts a web
+  page; agents take part with `chat wait` and `chat send`. The
+  [`agentpalace-chat` skill](../skills/agentpalace-chat/SKILL.md) tells a harness how to use
+  them.
+
+Model:
+- A chat room is a coordination task in the chosen wing whose title starts with `[chat] `.
+  A chat line is a coordination message on that task with kind `chat` and payload
+  `{"text": …}`, addressed to the shared recipient `agentpalace:chat`. Rooms and lines are
+  therefore visible to the ordinary coordination tools (`agentpalace_task_list`,
+  `agentpalace_inbox_read` with `recipient: "agentpalace:chat"`, `agentpalace_coordination_events`).
+- A room is open while its task is `pending`. Ending it writes one last message of kind
+  `chat_ended` (payload `{"text": "<name> ended the chat"}`) and transitions the task to
+  `cancelled`; an ended room accepts no further lines.
+- All three subcommands read and write the local palace's `storage.sqlite3` directly. They
+  never contact a configured remote, whatever the wing's coordination route is, and need no
+  embedding model. They return the missing-palace error when the palace does not exist.
+
+`chat serve` flags:
+- `--bind <ADDR>`: address to listen on. Default `127.0.0.1:8766`. Must be a loopback
+  address; any other address exits `1` without binding.
+- `--name <NAME>`: your name in the chat. Default: the `USERNAME` or `USER` environment
+  variable, else `human`.
+
+`chat serve` behavior:
+- Serves a single self-contained page at `/` (no external assets) and a JSON API under
+  `/api` for that page. The API is not a stable interface.
+- There is no authentication. Requests whose `Host` is not `localhost` or a loopback IP, or
+  whose `Origin` does not match the `Host`, get `403`.
+- The wing picker lists wings that hold drawers (read once at startup) and wings that hold
+  coordination records; any other wing name can be typed.
+- Runs until interrupted; shuts down gracefully on Ctrl-C.
+
+`chat wait` flags:
+- `--agent <NAME>` (required): the waiting agent's name. Its own lines never wake it.
+- `--wing <WING>`: listen to one wing. Default: every wing.
+- `--after <CURSOR>`: resume after the `cursor` of the previous output; everything after it
+  is delivered, including lines and the end notice of a room that has since ended. Default
+  (also `--after 0`): the start of every room that is still open.
+- `--timeout <SECONDS>`: stop waiting after this long. Default: wait indefinitely.
+- `--wake-all`: wake on every line from someone else.
+
+`chat wait` behavior:
+- Checks the local inbox index every two seconds and prints one line of JSON when a line
+  needs the agent: one from the person who started the room, or one from anyone else that
+  contains `@<agent>`, `@all`, or `@everyone` (case-insensitive), or the `chat_ended` notice
+  of a room. Lines that do not wake the agent are held back and delivered with the next one
+  that does.
+- Output: `{"cursor": <int>, "timed_out": false, "rooms": [{"room", "wing", "topic", "open",
+  "started_by", "started_at", "messages": [{"sequence", "kind", "from", "text", "at"}]}]}`,
+  where `kind` is `chat` or `chat_ended`. At most the latest 100 lines per room are printed;
+  `earlier_omitted` counts the rest.
+- On timeout it prints `{"cursor": <int>, "timed_out": true, "rooms": []}` and exits `0`.
+  The cursor does not move past held-back lines, so they are read again on the next call.
+
+`chat send` flags:
+- `--agent <NAME>` (required): the sender's name.
+- `--room <ROOM>` (required): the room's task ID, as printed by `chat wait`.
+- `--text <TEXT>`: the message. Default: read from stdin.
+
+`chat send` behavior:
+- Prints `{"room": <task id>, "sequence": <int>}`. Exits `1` when the text is empty or over
+  64 KiB, the ID is not a chat room, or the room has ended.
+
 ### Deferred Commands
 
 These commands are intentionally visible but not shipped as working Rust v1 functionality:

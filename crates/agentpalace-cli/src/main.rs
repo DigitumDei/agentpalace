@@ -37,6 +37,7 @@ use agentpalace_storage::{
 use serde_yaml::Mapping;
 use tracing_subscriber::{EnvFilter, fmt};
 
+mod chat;
 mod migrate;
 mod setup;
 mod transport;
@@ -391,6 +392,44 @@ enum Commands {
         )]
         token_file: Option<PathBuf>,
     },
+    /// Chat with the agents on this machine in a local web page.
+    Chat {
+        #[command(subcommand)]
+        command: ChatCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ChatCommands {
+    /// Host the web chat on a loopback address. Reads and writes the local palace only.
+    Serve {
+        #[arg(long, default_value = chat::DEFAULT_CHAT_BIND, help = "Loopback address to bind")]
+        bind: SocketAddr,
+        #[arg(long, help = "Your name in the chat (default: your OS user name)")]
+        name: Option<String>,
+    },
+    /// Block until a chat message needs this agent, then print it as JSON and exit.
+    Wait {
+        #[arg(long, help = "This agent's name, e.g. claude")]
+        agent: String,
+        #[arg(long, help = "Listen to one wing only (default: every wing)")]
+        wing: Option<String>,
+        #[arg(long, help = "Cursor printed by the previous wait (default: start of open chats)")]
+        after: Option<i64>,
+        #[arg(long, value_name = "SECONDS", help = "Give up after this long (default: wait forever)")]
+        timeout: Option<u64>,
+        #[arg(long, help = "Wake on every message from others, not only the person and @mentions")]
+        wake_all: bool,
+    },
+    /// Post a message to a chat room as an agent.
+    Send {
+        #[arg(long, help = "This agent's name, e.g. claude")]
+        agent: String,
+        #[arg(long, help = "Room ID from `chat wait`")]
+        room: String,
+        #[arg(long, help = "Message text (default: read from stdin)")]
+        text: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -720,6 +759,87 @@ where
             } else {
                 execute_serve(bind, token_file, cli.palace.as_deref(), context, provider_factory)
             }
+        }
+        Commands::Chat { command } => execute_chat(command, cli.palace.as_deref(), context),
+    }
+}
+
+fn execute_chat(
+    command: ChatCommands,
+    palace_override: Option<&Path>,
+    context: &CliContext,
+) -> Result<CliOutput, clap::Error> {
+    let config = load_runtime_config(palace_override, context).map_err(config_error)?;
+    if !palace_exists(&config.palace_path) {
+        return Ok(no_palace_error(&config.palace_path));
+    }
+    let store =
+        agentpalace_storage::CoordinationStore::new(StorageLayout::new(&config.palace_path).sqlite_path);
+    store.ensure_schema().map_err(storage_error)?;
+    let finish = |result: Result<String, String>| match result {
+        Ok(text) => CliOutput::success(text),
+        Err(message) => CliOutput::failure(1, format!("{message}\n")),
+    };
+    match command {
+        ChatCommands::Serve { bind, name } => {
+            if let Err(message) = chat::require_loopback(bind) {
+                return Ok(CliOutput::failure(1, format!("{message}\n")));
+            }
+            let human = name
+                .or_else(|| env::var("USERNAME").ok())
+                .or_else(|| env::var("USER").ok())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "human".to_owned());
+            let runtime = build_runtime(&config).map_err(runtime_error)?;
+            // Wings that hold drawers go in the wing picker. Best effort: without them the
+            // picker still lists wings that hold chats, and any wing name can be typed.
+            let drawer_wings = runtime
+                .block_on(async {
+                    let engine =
+                        StorageEngine::open(&config.palace_path, config.embedding_profile).await?;
+                    engine.drawer_store().count_by_wing_room(&DrawerFilter::default(), false).await
+                })
+                .map(|wings| wings.into_keys().map(|wing| wing.to_string()).collect())
+                .unwrap_or_default();
+            eprintln!("  Palace: {}", config.palace_path.display());
+            eprintln!("  You:    {human}");
+            let state = chat::ChatState::new(store, human, drawer_wings);
+            Ok(finish(
+                runtime
+                    .block_on(chat::serve(state, bind))
+                    .map(|()| String::new())
+                    .map_err(|err| format!("chat server error: {err}")),
+            ))
+        }
+        ChatCommands::Wait { agent, wing, after, timeout, wake_all } => Ok(finish(
+            chat::wait_for_chat(
+                &store,
+                &chat::WaitOptions {
+                    agent: agent.trim(),
+                    wing: wing.as_deref(),
+                    after,
+                    wake_all,
+                },
+                chat::WAIT_POLL_INTERVAL,
+                timeout.map(std::time::Duration::from_secs),
+            )
+            .map(|delivery| format!("{delivery}\n")),
+        )),
+        ChatCommands::Send { agent, room, text } => {
+            let text = match text {
+                Some(text) => text,
+                None => {
+                    let mut buffer = String::new();
+                    if let Err(err) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer) {
+                        return Ok(CliOutput::failure(1, format!("could not read stdin: {err}\n")));
+                    }
+                    buffer
+                }
+            };
+            Ok(finish(chat::post_message(&store, room.trim(), agent.trim(), &text).map(|message| {
+                format!("{}\n", serde_json::json!({ "room": message.task_id, "sequence": message.sequence }))
+            })))
         }
     }
 }

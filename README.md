@@ -82,7 +82,7 @@ and `search` use the same executable. See [HTTP MCP setup](docs/Federation.md#ht
 
 | Crate | Purpose |
 |---|---|
-| `agentpalace-cli` | Command-line interface (`init`, `mine`, `project`, `prune`, `search`, `status`, `wake-up`, `setup`, `maintain`, `serve`) |
+| `agentpalace-cli` | Command-line interface (`init`, `mine`, `project`, `prune`, `search`, `status`, `wake-up`, `setup`, `maintain`, `serve`, `chat`) |
 | `agentpalace-mcp` | MCP dispatcher library, linked into the single `agentpalace` executable |
 | `agentpalace-core` | Core types and traits |
 | `agentpalace-storage` | Palace persistence layer |
