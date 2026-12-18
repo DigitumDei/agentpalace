@@ -491,9 +491,10 @@ Model:
   `{"text": …}`, addressed to the shared recipient `agentpalace:chat`. Rooms and lines are
   therefore visible to the ordinary coordination tools (`agentpalace_task_list`,
   `agentpalace_inbox_read` with `recipient: "agentpalace:chat"`, `agentpalace_coordination_events`).
-- A room is open while its task is `pending`. Ending it writes one last message of kind
-  `chat_ended` (payload `{"text": "<name> ended the chat"}`) and transitions the task to
-  `cancelled`; an ended room accepts no further lines.
+- A room is open while its task is `pending`. Ending it transitions the task to `cancelled`
+  and then writes one last message of kind `chat_ended` (payload
+  `{"text": "<name> ended the chat"}`); an ended room accepts no further lines. Ending a room
+  again is safe and never writes a second notice.
 - All three subcommands read and write the local palace's `storage.sqlite3` directly. They
   never contact a configured remote, whatever the wing's coordination route is, and need no
   embedding model. They return the missing-palace error when the palace does not exist.

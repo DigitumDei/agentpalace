@@ -174,26 +174,36 @@ fn send_line(
 
 /// End a room. Ending an already ended room is a no-op.
 ///
-/// A [`CHAT_ENDED_KIND`] notice is written to the room first, so agents blocked in
-/// `chat wait` are woken and told, instead of waiting on a room that will never speak again.
+/// The task is cancelled first and a [`CHAT_ENDED_KIND`] notice is written second, so agents
+/// blocked in `chat wait` are woken and told, and are never told about an ending that then
+/// failed. The notice carries a per-room idempotency key: calling this again, including after
+/// a failure between the two writes, completes the notice without ever writing a second one.
 pub(crate) fn close_room(store: &CoordinationStore, room: &str, actor: &str) -> Result<Task, String> {
-    let mut announced = false;
     for _ in 0..3 {
-        let task = require_room(store, room)?;
-        if task.state != TaskState::Pending {
-            return Ok(task);
+        let mut task = require_room(store, room)?;
+        if task.state == TaskState::Pending {
+            match store
+                .transition_task(&task.task_id, actor, task.revision, TaskState::Cancelled, None)
+                .map_err(storage)?
+            {
+                RevisionedWrite::Applied(ended) => task = ended,
+                RevisionedWrite::Conflict { .. } => continue,
+            }
         }
-        if !announced {
-            send_line(store, &task.task_id, actor, CHAT_ENDED_KIND, &format!("{actor} ended the chat"))?;
-            announced = true;
+        if task.state == TaskState::Cancelled {
+            store
+                .send_message(&NewMessage {
+                    task_id: task.task_id.clone(),
+                    sender: actor.into(),
+                    recipient: CHAT_RECIPIENT.into(),
+                    kind: CHAT_ENDED_KIND.into(),
+                    payload: json!({ "text": format!("{actor} ended the chat") }),
+                    idempotency_key: format!("chat-ended-{}", task.task_id),
+                    envelope_version: 1,
+                })
+                .map_err(storage)?;
         }
-        match store
-            .transition_task(&task.task_id, actor, task.revision, TaskState::Cancelled, None)
-            .map_err(storage)?
-        {
-            RevisionedWrite::Applied(task) => return Ok(task),
-            RevisionedWrite::Conflict { .. } => {}
-        }
+        return Ok(task);
     }
     Err(format!("chat room `{room}` kept changing; try again"))
 }
@@ -385,8 +395,8 @@ fn delivery(cursor: i64, buffered: &[Buffered]) -> Value {
         .map(|(room, messages)| {
             let omitted = messages.len().saturating_sub(MAX_DELIVERED_PER_ROOM);
             let mut value = room_json(room);
-            // The end notice is written just before the task is cancelled, so a waiter can read
-            // the notice while the task still says pending. The notice is the authority.
+            // A room cached as open earlier in this wait may have ended since; the notice is
+            // the authority.
             if messages.iter().any(|message| message.kind == CHAT_ENDED_KIND) {
                 value["open"] = json!(false);
             }
@@ -666,6 +676,14 @@ mod tests {
 
         assert_eq!(wait(&store, "claude", None, false)["timed_out"], true);
         assert_eq!(wait(&store, "claude", Some(0), false)["timed_out"], true);
+        let notices = store
+            .task_messages(&ended.task_id, None, 100)
+            .unwrap()
+            .messages
+            .into_iter()
+            .filter(|message| message.kind == CHAT_ENDED_KIND)
+            .count();
+        assert_eq!(notices, 1, "ending twice must not announce twice");
         assert!(post_message(&store, &ended.task_id, "claude", "late").unwrap_err().contains("ended"));
         assert_eq!(list_rooms(&store, Some("demo")).unwrap().len(), 1);
         assert_eq!(list_rooms(&store, None).unwrap().len(), 2);
@@ -690,11 +708,11 @@ mod tests {
     }
 
     #[test]
-    fn end_notice_read_before_the_task_is_cancelled_still_reports_the_room_closed() {
+    fn a_delivery_holding_the_end_notice_reports_the_room_closed_whatever_the_task_says() {
         let (_dir, store) = store();
         let room = create_room(&store, "dion", "demo", "Race").unwrap();
         let opening = post_message(&store, &room.task_id, "dion", "hello").unwrap();
-        // What a waiter sees between the two writes of `close_room`.
+        // A notice on a task that still says pending: the notice wins.
         send_line(&store, &room.task_id, "dion", CHAT_ENDED_KIND, "dion ended the chat").unwrap();
 
         let woken = wait(&store, "claude", Some(opening.sequence), false);
