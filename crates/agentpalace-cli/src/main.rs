@@ -771,6 +771,16 @@ fn execute_chat(
         Ok(text) => CliOutput::success(text),
         Err(message) => CliOutput::failure(1, format!("{message}\n")),
     };
+    let drawer_wings = |runtime: &tokio::runtime::Runtime| -> Option<Vec<String>> {
+        runtime
+            .block_on(async {
+                let engine =
+                    StorageEngine::open(&config.palace_path, config.embedding_profile).await?;
+                engine.drawer_store().count_by_wing_room(&DrawerFilter::default(), false).await
+            })
+            .ok()
+            .map(|wings| wings.into_keys().map(|wing| wing.to_string()).collect())
+    };
     match command {
         ChatCommands::Serve { bind, name } => {
             if let Err(message) = chat::require_loopback(bind) {
@@ -785,14 +795,7 @@ fn execute_chat(
             let runtime = build_runtime(&config).map_err(runtime_error)?;
             // Wings that hold drawers go in the wing picker. Best effort: without them the
             // picker still lists wings that hold chats, and any wing name can be typed.
-            let drawer_wings = runtime
-                .block_on(async {
-                    let engine =
-                        StorageEngine::open(&config.palace_path, config.embedding_profile).await?;
-                    engine.drawer_store().count_by_wing_room(&DrawerFilter::default(), false).await
-                })
-                .map(|wings| wings.into_keys().map(|wing| wing.to_string()).collect())
-                .unwrap_or_default();
+            let drawer_wings = drawer_wings(&runtime).unwrap_or_default();
             eprintln!("  Palace: {}", config.palace_path.display());
             eprintln!("  You:    {human}");
             let state = chat::ChatState::new(store, human, drawer_wings);
@@ -803,12 +806,58 @@ fn execute_chat(
                     .map_err(|err| format!("chat server error: {err}")),
             ))
         }
-        ChatCommands::Wait { agent, wing, after, timeout, wake_all } => Ok(finish(
+        ChatCommands::Wait { agent, wing, after, timeout, wake_all } => {
+            // Wings with coordination records are a cheap lookup and settle most names. Only
+            // a name matching none of them costs a drawer-store read, and if that read fails
+            // the wait goes ahead on the name as given rather than refusing a wing that may
+            // well exist.
+            let wings = match wing.as_deref() {
+                None => None,
+                Some(wing) => {
+                    let mut known: BTreeSet<String> =
+                        store.list_wings().map_err(storage_error)?.into_iter().collect();
+                    let mut found = chat::listening_wings(wing, &known);
+                    if found.is_err() {
+                        let runtime = build_runtime(&config).map_err(runtime_error)?;
+                        found = match drawer_wings(&runtime) {
+                            Some(wings) => {
+                                known.extend(wings);
+                                chat::listening_wings(wing, &known)
+                            }
+                            None => Ok(Vec::new()),
+                        };
+                    }
+                    let mut wings = match found {
+                        Ok(wings) => wings,
+                        Err(message) => return Ok(CliOutput::failure(1, format!("{message}\n"))),
+                    };
+                    let given = match WingId::normalized(wing) {
+                        Ok(given) => given.to_string(),
+                        Err(err) => return Ok(CliOutput::failure(1, format!("{err}\n"))),
+                    };
+                    let others = wings
+                        .iter()
+                        .filter(|name| **name != given)
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>();
+                    if !others.is_empty() {
+                        eprintln!(
+                            "  Note: --wing `{given}` also listens to {}: the names differ only in punctuation.",
+                            others.join(", ")
+                        );
+                    }
+                    if !wings.contains(&given) {
+                        wings.push(given);
+                    }
+                    Some(wings)
+                }
+            };
+            Ok(finish(
             chat::wait_for_chat(
                 &store,
                 &chat::WaitOptions {
                     agent: agent.trim(),
-                    wing: wing.as_deref(),
+                    wings: wings.as_deref(),
                     after,
                     wake_all,
                 },
@@ -816,7 +865,8 @@ fn execute_chat(
                 timeout.map(std::time::Duration::from_secs),
             )
             .map(|delivery| format!("{delivery}\n")),
-        )),
+            ))
+        }
     }
 }
 

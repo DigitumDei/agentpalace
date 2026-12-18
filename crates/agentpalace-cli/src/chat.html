@@ -140,7 +140,7 @@ function renderBody(text) {
 function addMessage(message) {
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  if (message.kind === "chat_ended") {
+  if (message.kind !== "chat") {
     log.append(el("div", "note", message.text + " · " + new Date(message.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
     log.scrollTop = log.scrollHeight;
     return;

@@ -32,6 +32,9 @@ use time::format_description::well_known::Rfc3339;
 pub(crate) const CHAT_RECIPIENT: &str = "agentpalace:chat";
 /// Message kind of a chat line.
 pub(crate) const CHAT_KIND: &str = "chat";
+/// Message kind of the notice written when a room is opened, so listening agents hear of a
+/// room before anyone has spoken in it.
+pub(crate) const CHAT_STARTED_KIND: &str = "chat_started";
 /// Message kind of the notice written when a room is ended, so listening agents find out.
 pub(crate) const CHAT_ENDED_KIND: &str = "chat_ended";
 /// Title prefix that marks a coordination task as a chat room.
@@ -58,6 +61,11 @@ fn unique_key(prefix: &str) -> String {
 
 fn storage(error: agentpalace_storage::StorageError) -> String {
     error.to_string()
+}
+
+/// Kinds the chat reads: lines, and the notices that open and end a room.
+fn is_chat_kind(kind: &str) -> bool {
+    kind == CHAT_KIND || kind == CHAT_STARTED_KIND || kind == CHAT_ENDED_KIND
 }
 
 fn is_chat_room(task: &Task) -> bool {
@@ -117,7 +125,7 @@ pub(crate) fn create_room(
     if wing.trim().is_empty() {
         return Err("a chat needs a wing".into());
     }
-    store
+    let room = store
         .create_task(&NewTask {
             title: format!("{CHAT_TITLE_PREFIX}{topic}"),
             description: ROOM_DESCRIPTION.into(),
@@ -129,7 +137,31 @@ pub(crate) fn create_room(
             budget: None,
             expires_at: None,
         })
-        .map_err(storage)
+        .map_err(storage)?;
+    send_line(store, &room.task_id, human, CHAT_STARTED_KIND, &format!("{human} started \"{topic}\""))?;
+    Ok(room)
+}
+
+/// The wings a wait on `wing` should listen to: every known wing whose name differs from it
+/// only in punctuation or case, `wing` itself included when it is known.
+///
+/// Agents get wing names wrong (`wing_sunsapart` for `wing_suns_apart`), and both spellings
+/// can come to exist in one palace. A wait on the wrong one blocks in silence, and a blocked
+/// command cannot warn anyone, so near-identical names are listened to as one wing. A name
+/// that matches nothing in `known` is refused before waiting. `known` is every wing that holds
+/// drawers or coordination records.
+pub(crate) fn listening_wings(wing: &str, known: &BTreeSet<String>) -> Result<Vec<String>, String> {
+    let wing = agentpalace_core::WingId::normalized(wing).map_err(|err| err.to_string())?.to_string();
+    let squash = |name: &str| {
+        name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>()
+    };
+    let alike = known.iter().filter(|name| squash(name) == squash(&wing)).cloned().collect::<Vec<_>>();
+    if alike.is_empty() {
+        return Err(format!(
+            "this palace has no wing `{wing}`, so a wait on it would never hear a chat. Run `agentpalace status` to see the wings that exist, then pass the exact wing, or leave out --wing to listen to every wing. (A wing with nothing in it yet can be listened to once a chat has been started there.)"
+        ));
+    }
+    Ok(alike)
 }
 
 fn require_room(store: &CoordinationStore, room: &str) -> Result<Task, String> {
@@ -254,9 +286,17 @@ pub(crate) fn list_rooms(store: &CoordinationStore, wing: Option<&str>) -> Resul
 }
 
 /// Whether `text` calls on `agent` by `@name`, or on every agent with `@all` / `@everyone`.
+///
+/// An agent named `claude-suns_apart` is one session of `claude`: `@claude` calls on every
+/// such session, `@claude-suns_apart` on that one only.
 fn mentions(text: &str, agent: &str) -> bool {
     let text = text.to_lowercase();
-    [format!("@{}", agent.to_lowercase()), "@all".to_owned(), "@everyone".to_owned()].iter().any(
+    let agent = agent.to_lowercase();
+    let mut needles = vec![format!("@{agent}"), "@all".to_owned(), "@everyone".to_owned()];
+    if let Some((harness, _session)) = agent.split_once('-') {
+        needles.push(format!("@{harness}"));
+    }
+    needles.iter().any(
         |needle| {
             text.match_indices(needle.as_str()).any(|(at, _)| {
                 text[at + needle.len()..]
@@ -272,8 +312,9 @@ fn mentions(text: &str, agent: &str) -> bool {
 pub(crate) struct WaitOptions<'a> {
     /// This agent's name; its own lines never wake it.
     pub agent: &'a str,
-    /// Listen to one wing only, or to every wing when `None`.
-    pub wing: Option<&'a str>,
+    /// Listen to these wings only (normalized names, see [`listening_wings`]), or to every
+    /// wing when `None`.
+    pub wings: Option<&'a [String]>,
     /// Cursor from the previous delivery. `None` starts from the beginning of open rooms;
     /// with a cursor, everything after it is delivered, including a room's end notice.
     pub after: Option<i64>,
@@ -345,7 +386,11 @@ fn poll_once(
             .inbox(
                 CHAT_RECIPIENT,
                 Some(CoordinationCursor(*cursor)),
-                options.wing,
+                // The index can narrow to one wing; several are filtered per room below.
+                match options.wings {
+                    Some([only]) => Some(only.as_str()),
+                    _ => None,
+                },
                 INBOX_PAGE,
                 false,
                 CoordinationVisibility::Trusted,
@@ -354,7 +399,7 @@ fn poll_once(
         for message in page.messages {
             *cursor = message.sequence;
             let ended = message.kind == CHAT_ENDED_KIND;
-            if message.kind != CHAT_KIND && !ended {
+            if !is_chat_kind(&message.kind) {
                 continue;
             }
             let room = match rooms.get(&message.task_id) {
@@ -365,6 +410,7 @@ fn poll_once(
                         .map_err(storage)?
                         .filter(|task| {
                             is_chat_room(task)
+                                && options.wings.is_none_or(|wings| wings.contains(&task.wing))
                                 && (!open_rooms_only || task.state == TaskState::Pending)
                         });
                     rooms.insert(message.task_id.clone(), found.clone());
@@ -549,7 +595,7 @@ async fn api_messages(
         for message in page
             .messages
             .iter()
-            .filter(|message| message.kind == CHAT_KIND || message.kind == CHAT_ENDED_KIND)
+            .filter(|message| is_chat_kind(&message.kind))
         {
             messages.push(message_json(message));
         }
@@ -608,7 +654,7 @@ mod tests {
     fn wait(store: &CoordinationStore, agent: &str, after: Option<i64>, wake_all: bool) -> Value {
         wait_for_chat(
             store,
-            &WaitOptions { agent, wing: Some("demo"), after, wake_all },
+            &WaitOptions { agent, wings: Some(&["wing_demo".to_owned()]), after, wake_all },
             Duration::from_millis(5),
             Some(Duration::from_millis(30)),
         )
@@ -621,6 +667,7 @@ mod tests {
             .unwrap()
             .iter()
             .flat_map(|room| room["messages"].as_array().unwrap().iter())
+            .filter(|message| message["kind"] != CHAT_STARTED_KIND)
             .map(|message| message["text"].as_str().unwrap().to_owned())
             .collect()
     }
@@ -675,6 +722,56 @@ mod tests {
         assert!(mentions("@ALL please weigh in", "codex"));
         assert!(!mentions("mail codex@example.test", "codex"));
         assert!(!mentions("@codex-mini only", "codex"));
+    }
+
+    #[test]
+    fn a_harness_mention_reaches_each_of_its_sessions() {
+        assert!(mentions("@claude thoughts?", "claude-suns_apart"));
+        assert!(mentions("@Claude-Suns_Apart only you", "claude-suns_apart"));
+        assert!(!mentions("@claude-agentpalace only you", "claude-suns_apart"));
+        assert!(!mentions("@codex thoughts?", "claude-suns_apart"));
+    }
+
+    #[test]
+    fn a_new_room_is_announced_before_anyone_speaks() {
+        let (_dir, store) = store();
+        let room = create_room(&store, "dion", "demo", "Quiet start").unwrap();
+        let woken = wait(&store, "claude", None, false);
+        assert_eq!(woken["timed_out"], false);
+        assert_eq!(woken["rooms"][0]["room"], room.task_id.as_str());
+        assert_eq!(woken["rooms"][0]["messages"][0]["kind"], CHAT_STARTED_KIND);
+        assert_eq!(woken["rooms"][0]["messages"][0]["text"], "dion started \"Quiet start\"");
+    }
+
+    #[test]
+    fn wing_names_that_differ_only_in_punctuation_are_listened_to_as_one() {
+        let known: BTreeSet<String> = ["wing_suns_apart", "wing_sunsapart", "wing_demo"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(listening_wings("demo", &known).unwrap(), ["wing_demo"]);
+        assert_eq!(listening_wings("wing_dem_o", &known).unwrap(), ["wing_demo"]);
+        assert_eq!(
+            listening_wings("wing_sunsapart", &known).unwrap(),
+            ["wing_suns_apart", "wing_sunsapart"]
+        );
+        let unknown = listening_wings("wing_nowhere", &known).unwrap_err();
+        assert!(unknown.contains("no wing `wing_nowhere`"), "{unknown}");
+
+        // A wait on either spelling hears a chat in the other, and nothing from elsewhere.
+        let (_dir, store) = store();
+        let room = create_room(&store, "dion", "suns_apart", "PR 26").unwrap();
+        create_room(&store, "dion", "demo", "Elsewhere").unwrap();
+        let wings = listening_wings("wing_sunsapart", &known).unwrap();
+        let woken = wait_for_chat(
+            &store,
+            &WaitOptions { agent: "codex", wings: Some(&wings), after: None, wake_all: false },
+            Duration::from_millis(5),
+            Some(Duration::from_millis(30)),
+        )
+        .unwrap();
+        assert_eq!(woken["rooms"].as_array().unwrap().len(), 1);
+        assert_eq!(woken["rooms"][0]["room"], room.task_id.as_str());
     }
 
     #[test]
@@ -741,17 +838,30 @@ mod tests {
             let room = create_room(&writer, "dion", "demo", "Brief").unwrap();
             close_room(&writer, &room.task_id, "dion").unwrap();
         });
-        let woken = wait_for_chat(
-            &store,
-            &WaitOptions { agent: "claude", wing: Some("demo"), after: None, wake_all: false },
-            Duration::from_millis(5),
-            Some(Duration::from_secs(20)),
-        )
-        .unwrap();
+        // The start notice may wake the listener before the room has ended; keep listening
+        // from each cursor, as an agent would, until the end notice arrives.
+        let mut after = None;
+        let woken = loop {
+            let woken = wait_for_chat(
+                &store,
+                &WaitOptions {
+                    agent: "claude",
+                    wings: Some(&["wing_demo".to_owned()]),
+                    after,
+                    wake_all: false,
+                },
+                Duration::from_millis(5),
+                Some(Duration::from_secs(20)),
+            )
+            .unwrap();
+            assert_eq!(woken["timed_out"], false);
+            if texts(&woken).contains(&"dion ended the chat".to_owned()) {
+                break woken;
+            }
+            after = woken["cursor"].as_i64();
+        };
         ender.join().unwrap();
-        assert_eq!(woken["timed_out"], false);
         assert_eq!(woken["rooms"][0]["open"], false);
-        assert_eq!(texts(&woken), ["dion ended the chat"]);
     }
 
     #[test]
@@ -849,8 +959,9 @@ mod tests {
                 .json()
                 .await
                 .unwrap();
-            assert_eq!(transcript["messages"][0]["from"], "dion");
-            assert_eq!(transcript["messages"][1]["text"], "hello dion");
+            assert_eq!(transcript["messages"][0]["kind"], CHAT_STARTED_KIND);
+            assert_eq!(transcript["messages"][1]["text"], "hello agents");
+            assert_eq!(transcript["messages"][2]["text"], "hello dion");
 
             let forged = http
                 .post(format!("{base}/api/rooms/{id}/messages"))

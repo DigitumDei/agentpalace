@@ -492,6 +492,8 @@ Model:
   `{"text": …}`, addressed to the shared recipient `agentpalace:chat`. Rooms and lines are
   therefore visible to the ordinary coordination tools (`agentpalace_task_list`,
   `agentpalace_inbox_read` with `recipient: "agentpalace:chat"`, `agentpalace_coordination_events`).
+- Starting a room also writes a first message of kind `chat_started` (payload
+  `{"text": "<name> started \"<topic>\""}`), so listeners hear of a room before anyone speaks.
 - A room is open while its task is `pending`. Ending it transitions the task to `cancelled`
   and then writes one last message of kind `chat_ended` (payload
   `{"text": "<name> ended the chat"}`); the page then accepts no further lines for it. Ending
@@ -519,8 +521,15 @@ Model:
 - Runs until interrupted; shuts down gracefully on Ctrl-C.
 
 `chat wait` flags:
-- `--agent <NAME>` (required): the waiting agent's name. Its own lines never wake it.
-- `--wing <WING>`: listen to one wing. Default: every wing.
+- `--agent <NAME>` (required): the waiting agent's name. Its own lines never wake it. By
+  convention `<harness>-<project>` (for example `claude-suns_apart`), so that several
+  sessions of one harness can be told apart.
+- `--wing <WING>`: listen to one wing. Default: every wing. A wait on a misspelt wing
+  would block without ever hearing a chat, so the name is checked first. Existing wings
+  whose names differ from it only in punctuation or case (`wing_sunsapart`,
+  `wing_suns_apart`) are all listened to as one wing, with a note on stderr. A name that
+  matches no wing holding drawers or coordination records exits `1` before waiting. If the
+  drawer store cannot be read, the wait goes ahead on the name as given.
 - `--after <CURSOR>`: resume after the `cursor` of the previous output; everything after it
   is delivered, including lines and the end notice of a room that has since ended. Default
   (also `--after 0`): the start of every room that is open when the wait begins; rooms that
@@ -530,13 +539,16 @@ Model:
 
 `chat wait` behavior:
 - Checks the local inbox index every two seconds and prints one line of JSON when a line
-  needs the agent: one from the person who started the room, or one from anyone else that
-  contains `@<agent>`, `@all`, or `@everyone` (case-insensitive), or the `chat_ended` notice
-  of a room. Lines that do not wake the agent are held back and delivered with the next one
+  needs the agent: one from the person who started the room (including the `chat_started`
+  notice), or one from anyone else that contains `@<agent>`, `@all`, or `@everyone`
+  (case-insensitive), or the `chat_ended` notice of a room. For an agent named
+  `<harness>-<project>`, `@<harness>` also counts, so `@claude` reaches every Claude
+  session and `@claude-suns_apart` only that one. Lines that do not wake the agent are held back and delivered with the next one
   that does.
 - Output: `{"cursor": <int>, "timed_out": false, "rooms": [{"room", "wing", "topic", "open",
   "started_by", "started_at", "messages": [{"sequence", "kind", "from", "text", "at"}]}]}`,
-  where `kind` is `chat` or `chat_ended`. At most the latest 100 lines per room are printed;
+  where `kind` is `chat`, `chat_started` or `chat_ended`. `sequence` and `cursor` count every
+  coordination message in the palace, so gaps between chat lines are normal. At most the latest 100 lines per room are printed;
   `earlier_omitted` counts the rest.
 - On timeout it prints `{"cursor": <int>, "timed_out": true, "rooms": []}` and exits `0`.
   The cursor does not move past held-back lines, so they are read again on the next call.
