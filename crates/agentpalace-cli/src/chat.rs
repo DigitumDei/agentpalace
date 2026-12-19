@@ -328,6 +328,9 @@ pub(crate) fn read_cursor_file(path: &Path) -> Result<Option<i64>, String> {
 /// and renamed into place, so a wait killed part-way leaves the previous cursor whole.
 pub(crate) fn write_cursor_file(path: &Path, cursor: i64) -> Result<(), String> {
     let failed = |err: std::io::Error| format!("cannot save cursor file `{}`: {err}", path.display());
+    if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder).map_err(failed)?;
+    }
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
@@ -789,13 +792,13 @@ mod tests {
     #[test]
     fn a_cursor_file_starts_empty_and_keeps_the_latest_cursor() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("claude.cursor");
+        let path = dir.path().join("not-yet").join("claude.cursor");
         assert_eq!(read_cursor_file(&path).unwrap(), None);
         write_cursor_file(&path, 42).unwrap();
         assert_eq!(read_cursor_file(&path).unwrap(), Some(42));
         write_cursor_file(&path, 57).unwrap();
         assert_eq!(read_cursor_file(&path).unwrap(), Some(57));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file left");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temporary file left");
         std::fs::write(&path, "not a number").unwrap();
         assert!(read_cursor_file(&path).unwrap_err().contains("does not hold a cursor"));
     }

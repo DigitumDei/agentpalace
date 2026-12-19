@@ -268,7 +268,7 @@ function renderMentions() {
 }
 
 async function updateMentions() {
-  const query = mentionQuery();
+  let query = mentionQuery();
   if (!query || !view.wing) { hideMentions(); return; }
   if (mention.wing !== view.wing || Date.now() - mention.fetched > 10000) {
     try {
@@ -276,8 +276,9 @@ async function updateMentions() {
       const names = (await api(`/api/mentions?wing=${encodeURIComponent(wing)}`)).names;
       Object.assign(mention, { names, wing, fetched: Date.now() });
     } catch (error) { hideMentions(); return; }
-    // The box may have changed while the names were fetched.
-    if (!mentionQuery()) { hideMentions(); return; }
+    // The box may have changed while the names were fetched: use what it holds now.
+    query = mentionQuery();
+    if (!query) { hideMentions(); return; }
   }
   mention.start = query.start;
   mention.shown = mention.names.filter((name) => name.toLowerCase().startsWith(query.prefix)).slice(0, 8);
