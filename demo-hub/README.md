@@ -1,6 +1,6 @@
 # Local demo hub
 
-This example runs a Google-backed authorization gateway and a pinned AgentPalace engine on one computer. The engine source is fixed at commit `ba2bb3d74845314d4f4031047101ad861dc49fb9` in [Dockerfile](Dockerfile); the gateway is built from this checkout. Only `127.0.0.1:8080` is published. The engine's REST and MCP ports stay on the Compose network. The engine uses real local embeddings by default. First boot downloads model assets into the persistent `palace_data` volume; no note content is sent to an embedding API.
+This example runs a Google-backed authorization gateway and a pinned AgentPalace engine on one computer. The engine source is fixed at commit `09700262fa3b6f70e40a12903f75472a1111b386` in [Dockerfile](Dockerfile); the gateway is built from this checkout. Only `127.0.0.1:8080` is published. The engine's REST and MCP ports stay on the Compose network. The engine uses real local embeddings by default. First boot downloads model assets into the persistent `palace_data` volume; no note content is sent to an embedding API.
 
 ## Prepare
 
@@ -22,6 +22,8 @@ curl --fail http://localhost:8080/v1/health
 On Windows PowerShell, the preparation commands are `Copy-Item .env.example .env`, `New-Item -ItemType Directory -Force secrets`, and `notepad secrets/google-client-secret`; then use the same `docker compose up --build --wait -d` command. The browser on the Windows host must reach `http://localhost:8080`.
 
 The build fetches the pinned engine commit and locked Rust dependencies. The first engine start downloads a real embedding model, so it needs outbound access and may take several minutes. Its cache lives under `palace_data` and survives container restarts; after a successful first start, set `AGENTPALACE_EMBED_ALLOW_DOWNLOADS=0` in `.env` to require offline starts. Set `AGENTPALACE_STUB_EMBEDDINGS=1` only for offline auth/packaging tests: its placeholder vectors do not give representative search relevance. Do not mix stub and real embeddings in the same palace; reset this demo's volumes before switching modes. Run `docker compose ps` to inspect health and `docker compose logs -f gateway engine` for startup diagnostics. The first boot creates three named volumes: `palace_data` (engine config and data), `engine_tokens` (private owner-scoped engine credentials), and `hub_state` (access policy, identity bindings, audit). The gateway creates the admin entry **only if** the policy file is absent. Existing policy and role edits are never overwritten by a restart.
+
+**Updating a demo that ran an earlier engine pin.** The pinned engine is AgentPalace 0.3. On its first start it migrates an existing `palace_data` volume in place, and running an earlier engine image on that volume afterwards is not supported: see [downgrading a palace that 0.3 has written to](../docs/Release-Scope.md#03--downgrading-a-palace-that-03-has-written-to). The update does not change the access policy, identity bindings or engine tokens. To keep a way back, archive the three volumes before the first start with the new pin, or reset the demo with `docker compose down --volumes`.
 
 ```sh
 docker compose stop                   # keep containers and volumes
