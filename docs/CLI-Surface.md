@@ -508,6 +508,93 @@ Behavior:
   testing.
 - Runs until interrupted; shuts down gracefully on Ctrl-C.
 
+### `chat serve|wait`
+
+Purpose:
+- A local chat between one person and the agents on this machine. `chat serve` hosts a web
+  page; agents listen with `chat wait` and reply with the `agentpalace_message_send` MCP
+  tool. There is no chat-specific send command. The
+  [`agentpalace-chat` skill](../skills/agentpalace-chat/SKILL.md) tells a harness how to use
+  them.
+
+Model:
+- A chat room is a coordination task in the chosen wing whose title starts with `[chat] `.
+  A chat line is a coordination message on that task with kind `chat` and payload
+  `{"text": …}`, addressed to the shared recipient `agentpalace:chat`. Rooms and lines are
+  therefore visible to the ordinary coordination tools (`agentpalace_task_list`,
+  `agentpalace_inbox_read` with `recipient: "agentpalace:chat"`, `agentpalace_coordination_events`).
+- Starting a room also writes a first message of kind `chat_started` (payload
+  `{"text": "<name> started \"<topic>\""}`), so listeners hear of a room before anyone speaks.
+- A room is open while its task is `pending`. Ending it transitions the task to `cancelled`
+  and then writes one last message of kind `chat_ended` (payload
+  `{"text": "<name> ended the chat"}`); the page then accepts no further lines for it. Ending
+  a room again is safe and never writes a second notice.
+- An agent's reply is an `agentpalace_message_send` call with `task_id` set to the room,
+  `recipient: "agentpalace:chat"`, `kind: "chat"`, `payload: {"text": …}` and a fresh
+  `idempotency_key`. That tool does not check that the task is an open chat room.
+- Both subcommands read and write the local palace's `storage.sqlite3` directly. They
+  never contact a configured remote, whatever the wing's coordination route is, and need no
+  embedding model. They return the missing-palace error when the palace does not exist.
+
+`chat serve` flags:
+- `--bind <ADDR>`: address to listen on. Default `127.0.0.1:8766`. Must be a loopback
+  address; any other address exits `1` without binding.
+- `--name <NAME>`: your name in the chat. Default: the `USERNAME` or `USER` environment
+  variable, else `human`.
+
+`chat serve` behavior:
+- Serves a single self-contained page at `/` (no external assets) and a JSON API under
+  `/api` for that page. The API is not a stable interface.
+- There is no authentication. Requests whose `Host` is not `localhost` or a loopback IP, or
+  whose `Origin` does not match the `Host`, get `403`.
+- The wing picker lists wings that hold drawers (read once at startup) and wings that hold
+  coordination records; any other wing name can be typed.
+- Typing `@` in the message box suggests names to call on: everyone who has written a chat
+  line in the room's wing, the `<harness>` part of each `<harness>-<project>` name, `all`
+  and `everyone`. Agents that are listening but have not spoken yet are not known to it.
+- Runs until interrupted; shuts down gracefully on Ctrl-C.
+
+`chat wait` flags:
+- `--agent <NAME>` (required): the waiting agent's name. Its own lines never wake it. By
+  convention `<harness>-<project>` (for example `claude-suns_apart`), so that several
+  sessions of one harness can be told apart.
+- `--wing <WING>`: listen to one wing. Default: every wing. A wait on a misspelt wing
+  would block without ever hearing a chat, so the name is checked first. Existing wings
+  whose names differ from it only in punctuation or case (`wing_sunsapart`,
+  `wing_suns_apart`) are all listened to as one wing, with a note on stderr. A name that
+  matches no wing holding drawers or coordination records exits `1` before waiting. If the
+  drawer store cannot be read, the wait goes ahead on the name as given.
+- `--after <CURSOR>`: resume after the `cursor` of the previous output; everything after it
+  is delivered, including lines and the end notice of a room that has since ended. Default
+  (also `--after 0`): the start of every room that is open when the wait begins; rooms that
+  end while it waits are still reported.
+- `--cursor-file <PATH>`: read the cursor from this file instead of `--after`, and save the
+  printed cursor back to it before printing, so the command line is the same on every call
+  (some harnesses remember a command approval only for an exact command line). A missing
+  file behaves like no `--after`; its folder is created when the cursor is first saved.
+  The file is written to a temporary file and renamed into place, only once there is a
+  result, so a wait that is killed leaves the previous cursor; if it cannot be saved the
+  wait exits `1` without printing. A file that does not hold a number exits `1`. Cannot be
+  combined with `--after`.
+- `--timeout <SECONDS>`: stop waiting after this long. Default: wait indefinitely.
+- `--wake-all`: wake on every line from someone else.
+
+`chat wait` behavior:
+- Checks the local inbox index every two seconds and prints one line of JSON when a line
+  needs the agent: one from the person who started the room (including the `chat_started`
+  notice), or one from anyone else that contains `@<agent>`, `@all`, or `@everyone`
+  (case-insensitive), or the `chat_ended` notice of a room. For an agent named
+  `<harness>-<project>`, `@<harness>` also counts, so `@claude` reaches every Claude
+  session and `@claude-suns_apart` only that one. Lines that do not wake the agent are held back and delivered with the next one
+  that does.
+- Output: `{"cursor": <int>, "timed_out": false, "rooms": [{"room", "wing", "topic", "open",
+  "started_by", "started_at", "messages": [{"sequence", "kind", "from", "text", "at"}]}]}`,
+  where `kind` is `chat`, `chat_started` or `chat_ended`. `sequence` and `cursor` count every
+  coordination message in the palace, so gaps between chat lines are normal. At most the latest 100 lines per room are printed;
+  `earlier_omitted` counts the rest.
+- On timeout it prints `{"cursor": <int>, "timed_out": true, "rooms": []}` and exits `0`.
+  The cursor does not move past held-back lines, so they are read again on the next call.
+
 ### Deferred Commands
 
 These commands are intentionally visible but not shipped as working Rust v1 functionality:

@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentPalace chat</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f5f2; --panel: #ffffff; --line: #dedbd3; --text: #1f1e1b; --muted: #6d6a63;
+    --accent: #3b5bdb; --accent-text: #ffffff; --mine: #e7ecff; --code: #efede8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17171a; --panel: #1f2024; --line: #33343a; --text: #e9e8e4; --muted: #9b9a94;
+      --accent: #8da2fb; --accent-text: #11131c; --mine: #262c47; --code: #2a2b31;
+    }
+  }
+  * { box-sizing: border-box; }
+  /* Author display rules (the flex composer) would otherwise override the hidden attribute. */
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid; grid-template-columns: 300px 1fr; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  aside { border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  aside h1 { font-size: 16px; margin: 0; padding: 16px 16px 4px; }
+  aside .who { padding: 0 16px 12px; color: var(--muted); font-size: 13px; }
+  form.start { padding: 12px 16px 16px; border-bottom: 1px solid var(--line); display: grid; gap: 8px; }
+  label { font-size: 12px; color: var(--muted); display: grid; gap: 3px; }
+  input, textarea, button { font: inherit; color: inherit; }
+  input, textarea {
+    width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+  }
+  input:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button { padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .rooms { overflow-y: auto; flex: 1; padding: 8px; }
+  .rooms h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 8px 8px 4px; text-transform: uppercase; letter-spacing: .04em; }
+  .room { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 8px; border-radius: 6px; }
+  .room:hover { background: var(--bg); }
+  .room[aria-current="true"] { background: var(--mine); }
+  .room .topic { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .room .meta { display: block; font-size: 12px; color: var(--muted); }
+  .room.ended .topic { color: var(--muted); }
+  .empty { color: var(--muted); padding: 8px; font-size: 13px; }
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100vh; }
+  header { padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; align-items: center; gap: 12px; }
+  header .title { flex: 1; min-width: 0; }
+  header .title strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header .title span { font-size: 12px; color: var(--muted); }
+  #log { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: min(760px, 88%); padding: 9px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); }
+  .msg.mine { align-self: flex-end; background: var(--mine); }
+  .msg .head { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  .msg .head b { color: var(--text); }
+  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg pre { white-space: pre; overflow-x: auto; background: var(--code); padding: 8px 10px; border-radius: 6px; margin: 6px 0; font: 13px/1.45 ui-monospace, Consolas, monospace; }
+  .msg code { background: var(--code); padding: 1px 4px; border-radius: 4px; font: 13px ui-monospace, Consolas, monospace; }
+  .note { align-self: center; color: var(--muted); font-size: 13px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; }
+  .ended-bar { padding: 12px 20px 16px; border-top: 1px solid var(--line); background: var(--panel); color: var(--muted); text-align: center; }
+  .placeholder { margin: auto; color: var(--muted); text-align: center; max-width: 420px; }
+  form.compose { position: relative; display: flex; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--line); background: var(--panel); }
+  #mentions { position: absolute; left: 20px; bottom: calc(100% - 8px); margin: 0; padding: 4px; list-style: none; min-width: 220px; max-height: 260px; overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, .15); }
+  #mentions li { padding: 5px 10px; border-radius: 5px; cursor: pointer; }
+  #mentions li[aria-selected="true"] { background: var(--mine); }
+  form.compose textarea { resize: none; height: 64px; }
+  #error { color: #c92a2a; font-size: 13px; padding: 0 20px 8px; background: var(--panel); min-height: 0; }
+  @media (max-width: 720px) { body { grid-template-columns: 1fr; } aside { max-height: 45vh; } main { height: 55vh; } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>AgentPalace chat</h1>
+  <div class="who" id="who"></div>
+  <form class="start" id="start">
+    <label>Wing
+      <input id="wing" list="wings" placeholder="wing_myproject" autocomplete="off" required>
+      <datalist id="wings"></datalist>
+    </label>
+    <label>Topic
+      <input id="topic" maxlength="200" placeholder="What do you want to discuss?" required>
+    </label>
+    <button class="primary" type="submit">Start chat</button>
+  </form>
+  <div class="rooms" id="rooms"></div>
+</aside>
+<main>
+  <header>
+    <div class="title"><strong id="room-topic">No chat selected</strong><span id="room-meta"></span></div>
+    <button id="end" hidden>End chat</button>
+  </header>
+  <div id="log"><div class="placeholder">Pick a wing, give the chat a topic and start it. Agents that are listening on that wing will answer here.</div></div>
+  <div id="error" role="alert"></div>
+  <div class="ended-bar" id="ended" hidden>This chat has ended. Start a new one from the left.</div>
+  <form class="compose" id="compose" hidden>
+    <textarea id="text" placeholder="Message. Enter sends, Shift+Enter adds a line. Type @ to call on an agent." aria-label="Message" aria-autocomplete="list" aria-controls="mentions"></textarea>
+    <ul id="mentions" role="listbox" aria-label="Agents to mention" hidden></ul>
+    <button class="primary" type="submit">Send</button>
+  </form>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const view = { human: "", room: null, wing: "", cursor: 0, rooms: [], timer: null };
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  };
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({ error: response.statusText }));
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+function fail(error) { $("error").textContent = error ? String(error.message || error) : ""; }
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// Renders fenced code blocks and `inline code`; everything else stays plain text.
+function renderBody(text) {
+  const body = el("div", "body");
+  text.split(/```[^\n]*\n?/).forEach((part, index, parts) => {
+    if (index % 2 === 1) { body.append(el("pre", "", part.replace(/\n$/, ""))); return; }
+    // The block element already separates code from prose; drop the blank lines around it.
+    if (index > 0) part = part.replace(/^\n+/, "");
+    if (index < parts.length - 1) part = part.replace(/\n+$/, "");
+    part.split(/(`[^`\n]+`)/).forEach((piece) => {
+      if (piece.length > 2 && piece.startsWith("`") && piece.endsWith("`")) body.append(el("code", "", piece.slice(1, -1)));
+      else if (piece) body.append(document.createTextNode(piece));
+    });
+  });
+  return body;
+}
+
+function addMessage(message) {
+  const log = $("log");
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  if (message.kind !== "chat") {
+    log.append(el("div", "note", message.text + " · " + new Date(message.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
+    log.scrollTop = log.scrollHeight;
+    return;
+  }
+  const node = el("div", "msg" + (message.from === view.human ? " mine" : ""));
+  const head = el("div", "head");
+  head.append(el("b", "", message.from), " · " + new Date(message.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  node.append(head, renderBody(message.text));
+  log.append(node);
+  if (atBottom || message.from === view.human) log.scrollTop = log.scrollHeight;
+}
+
+function showRoomState(room) {
+  $("room-topic").textContent = room.topic;
+  $("room-meta").textContent = room.wing + (room.open ? "" : " · ended");
+  $("end").hidden = !room.open;
+  $("compose").hidden = !room.open;
+  $("ended").hidden = room.open;
+}
+
+async function pollMessages() {
+  if (!view.room) return;
+  const id = view.room;
+  try {
+    const data = await api(`/api/rooms/${encodeURIComponent(id)}/messages?after=${view.cursor}`);
+    if (view.room !== id) return;
+    for (const message of data.messages) {
+      if (message.sequence > view.cursor) { view.cursor = message.sequence; addMessage(message); }
+    }
+    view.wing = data.wing;
+    showRoomState(data);
+    fail();
+  } catch (error) { fail(error); }
+}
+
+async function openRoom(id) {
+  view.room = id; view.cursor = 0;
+  hideMentions();
+  $("log").replaceChildren();
+  renderRooms();
+  await pollMessages();
+  $("text").focus();
+}
+
+function renderRooms() {
+  const list = $("rooms");
+  list.replaceChildren(el("h2", "", "Chats in this wing"));
+  if (!view.rooms.length) { list.append(el("div", "empty", "No chats here yet.")); return; }
+  for (const room of view.rooms) {
+    const button = el("button", "room" + (room.open ? "" : " ended"));
+    button.type = "button";
+    if (room.room === view.room) button.setAttribute("aria-current", "true");
+    button.append(el("span", "topic", room.topic),
+      el("span", "meta", new Date(room.started_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) + (room.open ? "" : " · ended")));
+    button.addEventListener("click", () => openRoom(room.room));
+    list.append(button);
+  }
+}
+
+async function loadRooms() {
+  const wing = $("wing").value.trim();
+  if (!wing) { view.rooms = []; renderRooms(); return; }
+  try {
+    view.rooms = (await api(`/api/rooms?wing=${encodeURIComponent(wing)}`)).rooms;
+    renderRooms();
+  } catch (error) { view.rooms = []; renderRooms(); }
+}
+
+$("start").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const room = await api("/api/rooms", { wing: $("wing").value, topic: $("topic").value });
+    $("topic").value = "";
+    $("wing").value = room.wing;
+    localStorage.setItem("agentpalace-chat-wing", room.wing);
+    await loadRooms();
+    await openRoom(room.room);
+    fail();
+  } catch (error) { fail(error); }
+});
+
+$("compose").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const room = view.room;
+  const draft = $("text").value;
+  const text = draft.trim();
+  if (!text || !room) return;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room)}/messages`, { text });
+    // Clear only what was sent: the box may hold a newer draft, or belong to another room now.
+    if (view.room === room && $("text").value === draft) $("text").value = "";
+    await pollMessages();
+  } catch (error) { fail(error); }
+});
+
+// @ suggestions: names that have spoken in this wing, their harness names, @all and @everyone.
+// Agents that are listening but have not said anything yet are not known to the page.
+const mention = { names: [], wing: "", fetched: 0, shown: [], index: 0, start: -1 };
+
+function mentionQuery() {
+  const box = $("text");
+  if (box.selectionStart !== box.selectionEnd) return null;
+  const match = /(^|\s)@([\w-]*)$/.exec(box.value.slice(0, box.selectionStart));
+  return match ? { start: box.selectionStart - match[2].length - 1, prefix: match[2].toLowerCase() } : null;
+}
+
+function hideMentions() { $("mentions").hidden = true; mention.shown = []; }
+
+function renderMentions() {
+  const list = $("mentions");
+  list.replaceChildren(...mention.shown.map((name, index) => {
+    const item = el("li", "", "@" + name);
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", String(index === mention.index));
+    // mousedown, not click: keep focus (and the caret) in the message box.
+    item.addEventListener("mousedown", (event) => { event.preventDefault(); acceptMention(index); });
+    return item;
+  }));
+  list.hidden = !mention.shown.length;
+  list.children[mention.index]?.scrollIntoView({ block: "nearest" });
+}
+
+async function updateMentions() {
+  let query = mentionQuery();
+  if (!query || !view.wing) { hideMentions(); return; }
+  if (mention.wing !== view.wing || Date.now() - mention.fetched > 10000) {
+    try {
+      const wing = view.wing;
+      const names = (await api(`/api/mentions?wing=${encodeURIComponent(wing)}`)).names;
+      Object.assign(mention, { names, wing, fetched: Date.now() });
+    } catch (error) { hideMentions(); return; }
+    // The box may have changed while the names were fetched: use what it holds now.
+    query = mentionQuery();
+    if (!query) { hideMentions(); return; }
+  }
+  mention.start = query.start;
+  mention.shown = mention.names.filter((name) => name.toLowerCase().startsWith(query.prefix)).slice(0, 8);
+  mention.index = 0;
+  renderMentions();
+}
+
+function acceptMention(index) {
+  const box = $("text");
+  const name = mention.shown[index];
+  if (!name) return;
+  const end = box.selectionStart;
+  box.value = box.value.slice(0, mention.start) + "@" + name + " " + box.value.slice(end);
+  box.selectionStart = box.selectionEnd = mention.start + name.length + 2;
+  hideMentions();
+  box.focus();
+}
+
+$("text").addEventListener("input", updateMentions);
+$("text").addEventListener("click", updateMentions);
+$("text").addEventListener("blur", hideMentions);
+
+$("text").addEventListener("keydown", (event) => {
+  if (mention.shown.length && !$("mentions").hidden) {
+    const count = mention.shown.length;
+    if (event.key === "ArrowDown") { event.preventDefault(); mention.index = (mention.index + 1) % count; renderMentions(); return; }
+    if (event.key === "ArrowUp") { event.preventDefault(); mention.index = (mention.index + count - 1) % count; renderMentions(); return; }
+    if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.isComposing) { event.preventDefault(); acceptMention(mention.index); return; }
+    if (event.key === "Escape") { event.preventDefault(); hideMentions(); return; }
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("compose").requestSubmit(); }
+});
+
+$("end").addEventListener("click", async () => {
+  if (!view.room) return;
+  try { showRoomState(await api(`/api/rooms/${encodeURIComponent(view.room)}/close`, {})); await pollMessages(); await loadRooms(); fail(); }
+  catch (error) { fail(error); }
+});
+
+$("wing").addEventListener("change", () => {
+  localStorage.setItem("agentpalace-chat-wing", $("wing").value.trim());
+  loadRooms();
+});
+
+(async () => {
+  try {
+    const state = await api("/api/state");
+    view.human = state.human;
+    $("who").textContent = "You are " + state.human;
+    $("wings").replaceChildren(...state.wings.map((wing) => { const option = el("option"); option.value = wing; return option; }));
+    $("wing").value = localStorage.getItem("agentpalace-chat-wing") || "";
+    await loadRooms();
+  } catch (error) { fail(error); }
+  setInterval(pollMessages, 1500);
+  setInterval(loadRooms, 5000);
+})();
+</script>
+</body>
+</html>
