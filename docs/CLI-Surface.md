@@ -518,6 +518,9 @@ Model:
   whose `Origin` does not match the `Host`, get `403`.
 - The wing picker lists wings that hold drawers (read once at startup) and wings that hold
   coordination records; any other wing name can be typed.
+- Typing `@` in the message box suggests names to call on: everyone who has written a chat
+  line in the room's wing, the `<harness>` part of each `<harness>-<project>` name, `all`
+  and `everyone`. Agents that are listening but have not spoken yet are not known to it.
 - Runs until interrupted; shuts down gracefully on Ctrl-C.
 
 `chat wait` flags:

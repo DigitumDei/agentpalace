@@ -62,7 +62,10 @@
   .note { align-self: center; color: var(--muted); font-size: 13px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; }
   .ended-bar { padding: 12px 20px 16px; border-top: 1px solid var(--line); background: var(--panel); color: var(--muted); text-align: center; }
   .placeholder { margin: auto; color: var(--muted); text-align: center; max-width: 420px; }
-  form.compose { display: flex; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--line); background: var(--panel); }
+  form.compose { position: relative; display: flex; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--line); background: var(--panel); }
+  #mentions { position: absolute; left: 20px; bottom: calc(100% - 8px); margin: 0; padding: 4px; list-style: none; min-width: 220px; max-height: 260px; overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, .15); }
+  #mentions li { padding: 5px 10px; border-radius: 5px; cursor: pointer; }
+  #mentions li[aria-selected="true"] { background: var(--mine); }
   form.compose textarea { resize: none; height: 64px; }
   #error { color: #c92a2a; font-size: 13px; padding: 0 20px 8px; background: var(--panel); min-height: 0; }
   @media (max-width: 720px) { body { grid-template-columns: 1fr; } aside { max-height: 45vh; } main { height: 55vh; } }
@@ -93,14 +96,15 @@
   <div id="error" role="alert"></div>
   <div class="ended-bar" id="ended" hidden>This chat has ended. Start a new one from the left.</div>
   <form class="compose" id="compose" hidden>
-    <textarea id="text" placeholder="Message. Enter sends, Shift+Enter adds a line. Use @name to call on one agent." aria-label="Message"></textarea>
+    <textarea id="text" placeholder="Message. Enter sends, Shift+Enter adds a line. Type @ to call on an agent." aria-label="Message" aria-autocomplete="list" aria-controls="mentions"></textarea>
+    <ul id="mentions" role="listbox" aria-label="Agents to mention" hidden></ul>
     <button class="primary" type="submit">Send</button>
   </form>
 </main>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const view = { human: "", room: null, cursor: 0, rooms: [], timer: null };
+const view = { human: "", room: null, wing: "", cursor: 0, rooms: [], timer: null };
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -170,6 +174,7 @@ async function pollMessages() {
     for (const message of data.messages) {
       if (message.sequence > view.cursor) { view.cursor = message.sequence; addMessage(message); }
     }
+    view.wing = data.wing;
     showRoomState(data);
     fail();
   } catch (error) { fail(error); }
@@ -177,6 +182,7 @@ async function pollMessages() {
 
 async function openRoom(id) {
   view.room = id; view.cursor = 0;
+  hideMentions();
   $("log").replaceChildren();
   renderRooms();
   await pollMessages();
@@ -234,7 +240,74 @@ $("compose").addEventListener("submit", async (event) => {
   } catch (error) { fail(error); }
 });
 
+// @ suggestions: names that have spoken in this wing, their harness names, @all and @everyone.
+// Agents that are listening but have not said anything yet are not known to the page.
+const mention = { names: [], wing: "", fetched: 0, shown: [], index: 0, start: -1 };
+
+function mentionQuery() {
+  const box = $("text");
+  if (box.selectionStart !== box.selectionEnd) return null;
+  const match = /(^|\s)@([\w-]*)$/.exec(box.value.slice(0, box.selectionStart));
+  return match ? { start: box.selectionStart - match[2].length - 1, prefix: match[2].toLowerCase() } : null;
+}
+
+function hideMentions() { $("mentions").hidden = true; mention.shown = []; }
+
+function renderMentions() {
+  const list = $("mentions");
+  list.replaceChildren(...mention.shown.map((name, index) => {
+    const item = el("li", "", "@" + name);
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", String(index === mention.index));
+    // mousedown, not click: keep focus (and the caret) in the message box.
+    item.addEventListener("mousedown", (event) => { event.preventDefault(); acceptMention(index); });
+    return item;
+  }));
+  list.hidden = !mention.shown.length;
+  list.children[mention.index]?.scrollIntoView({ block: "nearest" });
+}
+
+async function updateMentions() {
+  const query = mentionQuery();
+  if (!query || !view.wing) { hideMentions(); return; }
+  if (mention.wing !== view.wing || Date.now() - mention.fetched > 10000) {
+    try {
+      const wing = view.wing;
+      const names = (await api(`/api/mentions?wing=${encodeURIComponent(wing)}`)).names;
+      Object.assign(mention, { names, wing, fetched: Date.now() });
+    } catch (error) { hideMentions(); return; }
+    // The box may have changed while the names were fetched.
+    if (!mentionQuery()) { hideMentions(); return; }
+  }
+  mention.start = query.start;
+  mention.shown = mention.names.filter((name) => name.toLowerCase().startsWith(query.prefix)).slice(0, 8);
+  mention.index = 0;
+  renderMentions();
+}
+
+function acceptMention(index) {
+  const box = $("text");
+  const name = mention.shown[index];
+  if (!name) return;
+  const end = box.selectionStart;
+  box.value = box.value.slice(0, mention.start) + "@" + name + " " + box.value.slice(end);
+  box.selectionStart = box.selectionEnd = mention.start + name.length + 2;
+  hideMentions();
+  box.focus();
+}
+
+$("text").addEventListener("input", updateMentions);
+$("text").addEventListener("click", updateMentions);
+$("text").addEventListener("blur", hideMentions);
+
 $("text").addEventListener("keydown", (event) => {
+  if (mention.shown.length && !$("mentions").hidden) {
+    const count = mention.shown.length;
+    if (event.key === "ArrowDown") { event.preventDefault(); mention.index = (mention.index + 1) % count; renderMentions(); return; }
+    if (event.key === "ArrowUp") { event.preventDefault(); mention.index = (mention.index + count - 1) % count; renderMentions(); return; }
+    if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.isComposing) { event.preventDefault(); acceptMention(mention.index); return; }
+    if (event.key === "Escape") { event.preventDefault(); hideMentions(); return; }
+  }
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("compose").requestSubmit(); }
 });
 

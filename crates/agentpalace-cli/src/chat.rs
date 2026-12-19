@@ -338,6 +338,36 @@ pub(crate) fn write_cursor_file(path: &Path, cursor: i64) -> Result<(), String> 
     })
 }
 
+/// What the page offers after `@` in a wing: every name that has written a chat line there
+/// (except `exclude`, the person), then the harness part of each `<harness>-<project>` name,
+/// then `all` and `everyone`. Agents that are listening but have not spoken are not known.
+pub(crate) fn mention_names(store: &CoordinationStore, wing: &str, exclude: &str) -> Result<Vec<String>, String> {
+    let mut speakers = BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let page = store
+            .inbox(CHAT_RECIPIENT, cursor, Some(wing), INBOX_PAGE, false, CoordinationVisibility::Trusted)
+            .map_err(storage)?;
+        for message in &page.messages {
+            if message.kind == CHAT_KIND && message.sender != exclude {
+                speakers.insert(message.sender.clone());
+            }
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let harnesses: BTreeSet<String> = speakers
+        .iter()
+        .filter_map(|name| name.split_once('-').map(|(harness, _)| harness.to_owned()))
+        .filter(|harness| !speakers.contains(harness))
+        .collect();
+    let mut names: Vec<String> = speakers.into_iter().chain(harnesses).collect();
+    names.extend(["all".to_owned(), "everyone".to_owned()]);
+    Ok(names)
+}
+
 /// What `chat wait` listens for.
 pub(crate) struct WaitOptions<'a> {
     /// This agent's name; its own lines never wake it.
@@ -539,6 +569,7 @@ pub(crate) fn router(state: ChatState) -> Router {
         .route("/api/rooms", get(api_rooms).post(api_create_room))
         .route("/api/rooms/{room}/messages", get(api_messages).post(api_post_message))
         .route("/api/rooms/{room}/close", post(api_close_room))
+        .route("/api/mentions", get(api_mentions))
         .layer(axum::middleware::from_fn(local_requests_only))
         .with_state(Arc::new(state))
 }
@@ -589,6 +620,15 @@ async fn api_rooms(
     let wing = query.get("wing").map(String::as_str).filter(|wing| !wing.trim().is_empty());
     let rooms = list_rooms(&state.store, wing).map_err(bad_request)?;
     Ok(Json(json!({ "rooms": rooms })))
+}
+
+async fn api_mentions(
+    State(state): State<Arc<ChatState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let wing = query.get("wing").map(String::as_str).unwrap_or_default();
+    let names = mention_names(&state.store, wing, &state.human).map_err(bad_request)?;
+    Ok(Json(json!({ "names": names })))
 }
 
 fn field<'a>(body: &'a Value, name: &str) -> &'a str {
@@ -758,6 +798,22 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file left");
         std::fs::write(&path, "not a number").unwrap();
         assert!(read_cursor_file(&path).unwrap_err().contains("does not hold a cursor"));
+    }
+
+    #[test]
+    fn the_page_suggests_speakers_their_harnesses_and_everyone() {
+        let (_dir, store) = store();
+        let room = create_room(&store, "dion", "demo", "Names").unwrap();
+        post_message(&store, &room.task_id, "dion", "hi").unwrap();
+        post_message(&store, &room.task_id, "claude-agentpalace", "hello").unwrap();
+        post_message(&store, &room.task_id, "antigravity-suns_apart", "hey").unwrap();
+        post_message(&store, &room.task_id, "codex", "yo").unwrap();
+        let elsewhere = create_room(&store, "dion", "other", "Elsewhere").unwrap();
+        post_message(&store, &elsewhere.task_id, "gemini", "not in demo").unwrap();
+        assert_eq!(
+            mention_names(&store, "wing_demo", "dion").unwrap(),
+            ["antigravity-suns_apart", "claude-agentpalace", "codex", "antigravity", "claude", "all", "everyone"]
+        );
     }
 
     #[test]
