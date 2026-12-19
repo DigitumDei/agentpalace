@@ -534,6 +534,13 @@ Model:
   is delivered, including lines and the end notice of a room that has since ended. Default
   (also `--after 0`): the start of every room that is open when the wait begins; rooms that
   end while it waits are still reported.
+- `--cursor-file <PATH>`: read the cursor from this file instead of `--after`, and save the
+  printed cursor back to it before printing, so the command line is the same on every call
+  (some harnesses remember a command approval only for an exact command line). A missing
+  file behaves like no `--after`. The file is written to a temporary file and renamed into
+  place, only once there is a result, so a wait that is killed leaves the previous cursor;
+  if it cannot be saved the wait exits `1` without printing. A file that does not hold a
+  number exits `1`. Cannot be combined with `--after`.
 - `--timeout <SECONDS>`: stop waiting after this long. Default: wait indefinitely.
 - `--wake-all`: wake on every line from someone else.
 

@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -306,6 +307,35 @@ fn mentions(text: &str, agent: &str) -> bool {
             })
         },
     )
+}
+
+/// The cursor saved by an earlier `chat wait --cursor-file`, or `None` when there is no file
+/// yet, which starts from the open chats like a wait without `--after`.
+pub(crate) fn read_cursor_file(path: &Path) -> Result<Option<i64>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse::<i64>().map(Some).map_err(|_| {
+            format!(
+                "cursor file `{}` does not hold a cursor; delete it to start from the open chats",
+                path.display()
+            )
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("cannot read cursor file `{}`: {err}", path.display())),
+    }
+}
+
+/// Save `cursor` for the next `chat wait --cursor-file`. Written to a temporary file beside it
+/// and renamed into place, so a wait killed part-way leaves the previous cursor whole.
+pub(crate) fn write_cursor_file(path: &Path, cursor: i64) -> Result<(), String> {
+    let failed = |err: std::io::Error| format!("cannot save cursor file `{}`: {err}", path.display());
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, format!("{cursor}\n")).map_err(failed)?;
+    std::fs::rename(&temporary, path).map_err(|err| {
+        let _ = std::fs::remove_file(&temporary);
+        failed(err)
+    })
 }
 
 /// What `chat wait` listens for.
@@ -714,6 +744,20 @@ mod tests {
         // `wake_all` treats any line from someone else as a wake-up.
         let all = wait(&store, "gemini", Some(opening.sequence), true);
         assert_eq!(all["timed_out"], false);
+    }
+
+    #[test]
+    fn a_cursor_file_starts_empty_and_keeps_the_latest_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude.cursor");
+        assert_eq!(read_cursor_file(&path).unwrap(), None);
+        write_cursor_file(&path, 42).unwrap();
+        assert_eq!(read_cursor_file(&path).unwrap(), Some(42));
+        write_cursor_file(&path, 57).unwrap();
+        assert_eq!(read_cursor_file(&path).unwrap(), Some(57));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file left");
+        std::fs::write(&path, "not a number").unwrap();
+        assert!(read_cursor_file(&path).unwrap_err().contains("does not hold a cursor"));
     }
 
     #[test]

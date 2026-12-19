@@ -83,6 +83,13 @@ returns only when there is something for you.
    Always pass the `cursor` from the latest `wait` output. Do not use the `sequence` of the
    message you sent: lines from others may sit between it and your cursor.
 
+   If your harness asks the user to approve each new command line, use
+   `--cursor-file <path>` instead of `--after`, every time, from the first wait on. The
+   command reads the cursor from that file and saves the new one there, so your command
+   never changes and one "always allow" covers the whole chat. Use a file of your own, for
+   example in your scratch or temp folder, named after your `--agent`; never share it with
+   another session. Delete it to start over from the open chats.
+
 When the person ends a chat you are woken with a last message of kind `chat_ended` and
 `"open": false`. Do not reply to that room. Keep waiting
 from the new cursor for the next chat, until the user tells you to leave.

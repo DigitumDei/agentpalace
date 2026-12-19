@@ -416,6 +416,13 @@ enum ChatCommands {
         wing: Option<String>,
         #[arg(long, help = "Cursor printed by the previous wait (default: start of open chats)")]
         after: Option<i64>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "after",
+            help = "Read the cursor from this file and save the new one there, so the command stays the same every time (a missing file starts from the open chats)"
+        )]
+        cursor_file: Option<PathBuf>,
         #[arg(long, value_name = "SECONDS", help = "Give up after this long (default: wait forever)")]
         timeout: Option<u64>,
         #[arg(long, help = "Wake on every message from others, not only the person and @mentions")]
@@ -806,7 +813,14 @@ fn execute_chat(
                     .map_err(|err| format!("chat server error: {err}")),
             ))
         }
-        ChatCommands::Wait { agent, wing, after, timeout, wake_all } => {
+        ChatCommands::Wait { agent, wing, after, cursor_file, timeout, wake_all } => {
+            let after = match cursor_file.as_deref() {
+                None => after,
+                Some(path) => match chat::read_cursor_file(path) {
+                    Ok(saved) => saved,
+                    Err(message) => return Ok(CliOutput::failure(1, format!("{message}\n"))),
+                },
+            };
             // Wings with coordination records are a cheap lookup and settle most names. Only
             // a name matching none of them costs a drawer-store read, and if that read fails
             // the wait goes ahead on the name as given rather than refusing a wing that may
@@ -864,7 +878,15 @@ fn execute_chat(
                 chat::WAIT_POLL_INTERVAL,
                 timeout.map(std::time::Duration::from_secs),
             )
-            .map(|delivery| format!("{delivery}\n")),
+            .and_then(|delivery| {
+                // Saved before printing: if the save fails the old cursor stays, and the same
+                // lines are delivered again by the next wait rather than lost.
+                if let Some(path) = cursor_file.as_deref() {
+                    let cursor = delivery["cursor"].as_i64().unwrap_or_default();
+                    chat::write_cursor_file(path, cursor)?;
+                }
+                Ok(format!("{delivery}\n"))
+            }),
             ))
         }
     }
