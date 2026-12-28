@@ -851,7 +851,12 @@ fn execute_chat(
             let drawer_wings = drawer_wings(&runtime).unwrap_or_default();
             eprintln!("  Palace: {}", config.palace_path.display());
             eprintln!("  You:    {human}");
-            let state = chat::ChatState::new(store, human, drawer_wings);
+            let state = chat::ChatState::new(
+                store,
+                human,
+                drawer_wings,
+                chat::listeners_dir(&config.palace_path),
+            );
             Ok(finish(
                 runtime
                     .block_on(chat::serve(state, bind))
@@ -912,6 +917,7 @@ fn execute_chat(
                     Some(wings)
                 }
             };
+            let listeners = chat::listeners_dir(&config.palace_path);
             Ok(finish(
             chat::wait_for_chat(
                 &store,
@@ -920,6 +926,7 @@ fn execute_chat(
                     wings: wings.as_deref(),
                     after,
                     wake_all,
+                    listeners_dir: Some(&listeners),
                 },
                 chat::WAIT_POLL_INTERVAL,
                 timeout.map(std::time::Duration::from_secs),
