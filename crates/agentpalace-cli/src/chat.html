@@ -39,11 +39,17 @@
   button:disabled { opacity: .5; cursor: default; }
   .rooms { overflow-y: auto; flex: 1; padding: 8px; }
   .rooms h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 8px 8px 4px; text-transform: uppercase; letter-spacing: .04em; }
+  .filters { padding: 10px 16px; border-bottom: 1px solid var(--line); display: grid; gap: 6px; }
+  .toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  .toggle input { width: auto; padding: 0; margin: 0; }
   .room { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 8px; border-radius: 6px; }
   .room:hover { background: var(--bg); }
   .room[aria-current="true"] { background: var(--mine); }
   .room .topic { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .room .meta { display: block; font-size: 12px; color: var(--muted); }
+  .room .meta { display: block; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .room .listeners { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .room .listeners .dot { width: 7px; height: 7px; border-radius: 50%; background: #2b8a3e; flex: 0 0 auto; }
+  .room .listeners.none .dot { display: none; }
   .room.ended .topic { color: var(--muted); }
   .empty { color: var(--muted); padding: 8px; font-size: 13px; }
   main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100vh; }
@@ -85,6 +91,10 @@
     </label>
     <button class="primary" type="submit">Start chat</button>
   </form>
+  <div class="filters">
+    <input id="filter-wing" list="wings" placeholder="Filter by wing (all)" autocomplete="off" aria-label="Filter by wing">
+    <label class="toggle"><input type="checkbox" id="show-closed"> Show closed</label>
+  </div>
   <div class="rooms" id="rooms"></div>
 </aside>
 <main>
@@ -92,7 +102,7 @@
     <div class="title"><strong id="room-topic">No chat selected</strong><span id="room-meta"></span></div>
     <button id="end" hidden>End chat</button>
   </header>
-  <div id="log"><div class="placeholder">Pick a wing, give the chat a topic and start it. Agents that are listening on that wing will answer here.</div></div>
+  <div id="log"><div class="placeholder">Select an open chat on the left, or start a new one. Active listeners appear on each open chat.</div></div>
   <div id="error" role="alert"></div>
   <div class="ended-bar" id="ended" hidden>This chat has ended. Start a new one from the left.</div>
   <form class="compose" id="compose" hidden>
@@ -157,9 +167,15 @@ function addMessage(message) {
   if (atBottom || message.from === view.human) log.scrollTop = log.scrollHeight;
 }
 
+function listenerSummary(room) {
+  const names = Array.isArray(room.listeners) ? room.listeners : [];
+  if (!names.length) return "no listeners";
+  return "listening: " + names.join(", ");
+}
+
 function showRoomState(room) {
   $("room-topic").textContent = room.topic;
-  $("room-meta").textContent = room.wing + (room.open ? "" : " · ended");
+  $("room-meta").textContent = room.wing + " · " + (room.open ? listenerSummary(room) : "ended");
   $("end").hidden = !room.open;
   $("compose").hidden = !room.open;
   $("ended").hidden = room.open;
@@ -191,24 +207,43 @@ async function openRoom(id) {
 
 function renderRooms() {
   const list = $("rooms");
-  list.replaceChildren(el("h2", "", "Chats in this wing"));
-  if (!view.rooms.length) { list.append(el("div", "empty", "No chats here yet.")); return; }
+  const showClosed = $("show-closed").checked;
+  const wingFilter = $("filter-wing").value.trim();
+  list.replaceChildren(el("h2", "", showClosed ? "All chats" : "Open chats"));
+  if (!view.rooms.length) {
+    const msg = wingFilter ? "No chats matching this wing." : (showClosed ? "No chats yet." : "No open chats.");
+    list.append(el("div", "empty", msg));
+    return;
+  }
   for (const room of view.rooms) {
     const button = el("button", "room" + (room.open ? "" : " ended"));
     button.type = "button";
     if (room.room === view.room) button.setAttribute("aria-current", "true");
-    button.append(el("span", "topic", room.topic),
-      el("span", "meta", new Date(room.started_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) + (room.open ? "" : " · ended")));
+    const lastAt = room.last_message_at || room.started_at;
+    const parts = [room.wing];
+    if (room.last_sender) parts.push(room.last_sender);
+    parts.push(new Date(lastAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }));
+    if (!room.open) parts.push("ended");
+    button.append(el("span", "topic", room.topic), el("span", "meta", parts.join(" · ")));
+    if (room.open) {
+      const names = Array.isArray(room.listeners) ? room.listeners : [];
+      const row = el("span", "listeners" + (names.length ? "" : " none"));
+      row.append(el("span", "dot", ""), document.createTextNode(names.length ? "Listening: " + names.join(", ") : "No listeners"));
+      button.append(row);
+    }
     button.addEventListener("click", () => openRoom(room.room));
     list.append(button);
   }
 }
 
 async function loadRooms() {
-  const wing = $("wing").value.trim();
-  if (!wing) { view.rooms = []; renderRooms(); return; }
+  const params = new URLSearchParams();
+  const wing = $("filter-wing").value.trim();
+  if (wing) params.set("wing", wing);
+  if ($("show-closed").checked) params.set("include_closed", "1");
+  const query = params.toString();
   try {
-    view.rooms = (await api(`/api/rooms?wing=${encodeURIComponent(wing)}`)).rooms;
+    view.rooms = (await api(query ? `/api/rooms?${query}` : "/api/rooms")).rooms;
     renderRooms();
   } catch (error) { view.rooms = []; renderRooms(); }
 }
@@ -320,8 +355,11 @@ $("end").addEventListener("click", async () => {
 
 $("wing").addEventListener("change", () => {
   localStorage.setItem("agentpalace-chat-wing", $("wing").value.trim());
-  loadRooms();
 });
+
+$("filter-wing").addEventListener("input", () => { loadRooms(); });
+$("filter-wing").addEventListener("change", () => { loadRooms(); });
+$("show-closed").addEventListener("change", () => { loadRooms(); });
 
 (async () => {
   try {

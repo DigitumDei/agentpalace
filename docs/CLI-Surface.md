@@ -547,11 +547,15 @@ Model:
   `/api` for that page. The API is not a stable interface.
 - There is no authentication. Requests whose `Host` is not `localhost` or a loopback IP, or
   whose `Origin` does not match the `Host`, get `403`.
+- The default view lists every open chat across all wings, newest activity first, with its
+  wing, last speaker, last message time, and active listeners. Closed chats are hidden
+  behind the "Show closed" toggle, and the wing box is an optional filter (separate from the
+  wing field used to start a new chat).
 - The wing picker lists wings that hold drawers (read once at startup) and wings that hold
   coordination records; any other wing name can be typed.
 - Typing `@` in the message box suggests names to call on: everyone who has written a chat
-  line in the room's wing, the `<harness>` part of each `<harness>-<project>` name, `all`
-  and `everyone`. Agents that are listening but have not spoken yet are not known to it.
+  line in the room's wing or is currently listening to it, the `<harness>` part of each
+  `<harness>-<project>` name, `all` and `everyone`.
 - Runs until interrupted; shuts down gracefully on Ctrl-C.
 
 `chat wait` flags:
@@ -587,6 +591,10 @@ Model:
   `<harness>-<project>`, `@<harness>` also counts, so `@claude` reaches every Claude
   session and `@claude-suns_apart` only that one. Lines that do not wake the agent are held back and delivered with the next one
   that does.
+- Writes a best-effort local presence heartbeat file under `<palace>/chat-listeners/` on
+  start, every 10 seconds while waiting, and right before returning a delivery. `chat serve`
+  treats listeners seen within 90 seconds as active (covering the brief gap between wake,
+  reply, and re-wait) and removes files older than 360 seconds when reading.
 - Output: `{"cursor": <int>, "timed_out": false, "rooms": [{"room", "wing", "topic", "open",
   "started_by", "started_at", "messages": [{"sequence", "kind", "from", "text", "at"}]}]}`,
   where `kind` is `chat`, `chat_started` or `chat_ended`. `sequence` and `cursor` count every

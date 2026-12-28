@@ -45,6 +45,14 @@ pub(crate) const DEFAULT_CHAT_BIND: &str = "127.0.0.1:8766";
 /// How often `chat wait` re-reads the inbox index.
 pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How often `chat wait` refreshes its local presence heartbeat file.
+pub(crate) const LISTENER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a listener stays visible after its last heartbeat (covers the brief wake, reply,
+/// and re-wait gap).
+pub(crate) const LISTENER_TTL: Duration = Duration::from_secs(90);
+/// Heartbeat files older than this are removed when reading active listeners.
+const LISTENER_STALE_SWEEP: Duration = Duration::from_secs(360);
+
 const ROOM_DESCRIPTION: &str = "Local chat room opened with `agentpalace chat`. This is a conversation, not claimable work: do not claim or transition it. Join with `agentpalace chat wait` and reply with `agentpalace_message_send` (recipient `agentpalace:chat`, kind `chat`, payload `{\"text\": ...}`).";
 const MAX_TOPIC_CHARS: usize = 200;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -250,10 +258,163 @@ pub(crate) fn close_room(store: &CoordinationStore, room: &str, actor: &str) -> 
     Err(format!("chat room `{room}` kept changing; try again"))
 }
 
-/// Chat rooms, newest first, optionally limited to one wing.
-pub(crate) fn list_rooms(store: &CoordinationStore, wing: Option<&str>) -> Result<Vec<Value>, String> {
+/// One active `chat wait` listener recorded under `<palace>/chat-listeners/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListenerRecord {
+    pub agent: String,
+    pub wings: Option<Vec<String>>,
+    pub wake_all: bool,
+    pub updated_at: u64,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Directory under the local palace holding ephemeral `chat wait` heartbeat files.
+pub(crate) fn listeners_dir(palace_path: &Path) -> PathBuf {
+    palace_path.join("chat-listeners")
+}
+
+/// Deterministic filename for `(agent, wings)` so restarts overwrite the same file.
+fn listener_file_path(dir: &Path, agent: &str, wings: Option<&[String]>) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(agent.as_bytes());
+    feed(&[0x1f]);
+    match wings {
+        None => feed(&[0xff]),
+        Some(list) => {
+            let mut sorted = list.to_vec();
+            sorted.sort();
+            for wing in sorted {
+                feed(wing.as_bytes());
+                feed(&[0x1f]);
+            }
+        }
+    }
+    dir.join(format!("listener-{hash:016x}.json"))
+}
+
+fn write_listener_heartbeat_at(
+    dir: &Path,
+    agent: &str,
+    wings: Option<&[String]>,
+    wake_all: bool,
+    updated_at: u64,
+) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = listener_file_path(dir, agent, wings);
+    let body = json!({
+        "agent": agent,
+        "wings": wings,
+        "wake_all": wake_all,
+        "updated_at": updated_at,
+    })
+    .to_string();
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    if std::fs::write(&temporary, body).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return;
+    }
+    if std::fs::rename(&temporary, &path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+/// Best-effort atomic heartbeat update for an active `chat wait` listener.
+pub(crate) fn write_listener_heartbeat(
+    dir: &Path,
+    agent: &str,
+    wings: Option<&[String]>,
+    wake_all: bool,
+) {
+    write_listener_heartbeat_at(dir, agent, wings, wake_all, now_epoch_secs());
+}
+
+fn parse_listener_record(text: &str) -> Option<ListenerRecord> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let agent = value.get("agent")?.as_str()?.trim();
+    if agent.is_empty() {
+        return None;
+    }
+    let wings = match value.get("wings") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        ),
+        Some(_) => return None,
+    };
+    let wake_all = value.get("wake_all").and_then(Value::as_bool).unwrap_or(false);
+    let updated_at = value.get("updated_at")?.as_u64()?;
+    Some(ListenerRecord { agent: agent.to_owned(), wings, wake_all, updated_at })
+}
+
+/// Read all active listeners within [`LISTENER_TTL`], removing files older than the stale sweep
+/// window on a best-effort basis.
+pub(crate) fn active_listeners(dir: &Path, now_secs: u64) -> Vec<ListenerRecord> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(record) = parse_listener_record(&text) else {
+            continue;
+        };
+        let age = now_secs.saturating_sub(record.updated_at);
+        if age <= LISTENER_TTL.as_secs() {
+            records.push(record);
+        } else if age > LISTENER_STALE_SWEEP.as_secs() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    records
+}
+
+/// Sorted unique agent names listening to `wing` (including wildcard listeners with no `--wing`).
+pub(crate) fn listeners_for_wing(listeners: &[ListenerRecord], wing: &str) -> Vec<String> {
+    let names: BTreeSet<String> = listeners
+        .iter()
+        .filter(|listener| {
+            listener
+                .wings
+                .as_ref()
+                .is_none_or(|wings| wings.iter().any(|candidate| candidate == wing))
+        })
+        .map(|listener| listener.agent.clone())
+        .collect();
+    names.into_iter().collect()
+}
+
+/// Chat rooms ordered by newest activity first, optionally limited to one wing and/or open rooms.
+pub(crate) fn list_rooms_with_activity(
+    store: &CoordinationStore,
+    listeners_dir: Option<&Path>,
+    wing: Option<&str>,
+    include_closed: bool,
+) -> Result<Vec<Value>, String> {
     let filter = TaskListFilter { wing: wing.map(str::to_owned), ..TaskListFilter::default() };
-    let mut rooms = Vec::new();
+    let mut tasks = Vec::new();
     let mut cursor = None;
     loop {
         let page = store
@@ -265,16 +426,11 @@ pub(crate) fn list_rooms(store: &CoordinationStore, wing: Option<&str>) -> Resul
                 CoordinationVisibility::Trusted,
             )
             .map_err(storage)?;
-        for task in &page.tasks {
-            if task.title.starts_with(CHAT_TITLE_PREFIX) {
-                rooms.push(json!({
-                    "room": task.task_id,
-                    "wing": task.wing,
-                    "topic": topic_of(&task.title),
-                    "open": task.state == TaskState::Pending,
-                    "started_by": task.created_by,
-                    "started_at": task.created_at,
-                }));
+        for task in page.tasks {
+            if task.title.starts_with(CHAT_TITLE_PREFIX)
+                && (include_closed || task.state == TaskState::Pending)
+            {
+                tasks.push(task);
             }
         }
         match page.next_cursor.and_then(|next| next.parse::<i64>().ok()) {
@@ -282,8 +438,90 @@ pub(crate) fn list_rooms(store: &CoordinationStore, wing: Option<&str>) -> Resul
             None => break,
         }
     }
-    rooms.reverse();
-    Ok(rooms)
+
+    let mut latest_by_room: HashMap<String, (i64, time::OffsetDateTime, String)> = HashMap::new();
+    let mut inbox_cursor = None;
+    loop {
+        let page = store
+            .inbox(
+                CHAT_RECIPIENT,
+                inbox_cursor,
+                wing,
+                INBOX_PAGE,
+                false,
+                CoordinationVisibility::Trusted,
+            )
+            .map_err(storage)?;
+        for message in page.messages {
+            if !is_chat_kind(&message.kind) {
+                continue;
+            }
+            let replace = latest_by_room
+                .get(&message.task_id)
+                .is_none_or(|(seq, _, _)| message.sequence > *seq);
+            if replace {
+                latest_by_room.insert(
+                    message.task_id,
+                    (message.sequence, message.created_at, message.sender),
+                );
+            }
+        }
+        match page.next_cursor {
+            Some(next) => inbox_cursor = Some(next),
+            None => break,
+        }
+    }
+
+    let active = listeners_dir
+        .map(|dir| active_listeners(dir, now_epoch_secs()))
+        .unwrap_or_default();
+
+    let mut rows = tasks
+        .into_iter()
+        .map(|task| {
+            let open = task.state == TaskState::Pending;
+            let created_dt = time::OffsetDateTime::parse(&task.created_at, &Rfc3339)
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+            let (last_at, last_message_at, last_sender) = match latest_by_room.get(&task.task_id) {
+                Some((_, at, sender)) => {
+                    (*at, at.format(&Rfc3339).unwrap_or_else(|_| task.created_at.clone()), sender.as_str())
+                }
+                None => (created_dt, task.created_at.clone(), task.created_by.as_str()),
+            };
+            let listeners = if open {
+                listeners_for_wing(&active, &task.wing)
+            } else {
+                Vec::new()
+            };
+            let value = json!({
+                "room": task.task_id,
+                "wing": task.wing,
+                "topic": topic_of(&task.title),
+                "open": open,
+                "started_by": task.created_by,
+                "started_at": task.created_at,
+                "last_message_at": last_message_at,
+                "last_sender": last_sender,
+                "listeners": listeners,
+            });
+            (last_at, created_dt, task.task_id, value)
+        })
+        .collect::<Vec<_>>();
+
+    rows.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    Ok(rows.into_iter().map(|(_, _, _, value)| value).collect())
+}
+
+/// Chat rooms, newest activity first, optionally limited to one wing.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn list_rooms(store: &CoordinationStore, wing: Option<&str>) -> Result<Vec<Value>, String> {
+    list_rooms_with_activity(store, None, wing, true)
 }
 
 /// Whether `text` calls on `agent` by `@name`, or on every agent with `@all` / `@everyone`.
@@ -342,9 +580,14 @@ pub(crate) fn write_cursor_file(path: &Path, cursor: i64) -> Result<(), String> 
 }
 
 /// What the page offers after `@` in a wing: every name that has written a chat line there
-/// (except `exclude`, the person), then the harness part of each `<harness>-<project>` name,
-/// then `all` and `everyone`. Agents that are listening but have not spoken are not known.
-pub(crate) fn mention_names(store: &CoordinationStore, wing: &str, exclude: &str) -> Result<Vec<String>, String> {
+/// or is currently listening to it (except `exclude`, the person), then the harness part of
+/// each `<harness>-<project>` name, then `all` and `everyone`.
+pub(crate) fn mention_names(
+    store: &CoordinationStore,
+    listeners_dir: Option<&Path>,
+    wing: &str,
+    exclude: &str,
+) -> Result<Vec<String>, String> {
     let mut speakers = BTreeSet::new();
     let mut cursor = None;
     loop {
@@ -359,6 +602,14 @@ pub(crate) fn mention_names(store: &CoordinationStore, wing: &str, exclude: &str
         match page.next_cursor {
             Some(next) => cursor = Some(next),
             None => break,
+        }
+    }
+    if let Some(dir) = listeners_dir {
+        let active = active_listeners(dir, now_epoch_secs());
+        for listener in listeners_for_wing(&active, wing) {
+            if listener != exclude {
+                speakers.insert(listener);
+            }
         }
     }
     let harnesses: BTreeSet<String> = speakers
@@ -383,6 +634,8 @@ pub(crate) struct WaitOptions<'a> {
     pub after: Option<i64>,
     /// Wake on every line from someone else, not only the room's owner and `@mentions`.
     pub wake_all: bool,
+    /// Directory for ephemeral presence heartbeat files, if presence reporting is enabled.
+    pub listeners_dir: Option<&'a Path>,
 }
 
 struct Buffered {
@@ -408,10 +661,23 @@ pub(crate) fn wait_for_chat(
     let start_cursor = options.after.unwrap_or(0).max(0);
     let mut cursor = start_cursor;
     let mut buffered: Vec<Buffered> = Vec::new();
+    if let Some(dir) = options.listeners_dir {
+        write_listener_heartbeat(dir, options.agent, options.wings, options.wake_all);
+    }
+    let mut last_heartbeat = Instant::now();
     // Only the first read of a cursorless wait is a backlog; everything after it is live.
     let mut backlog = start_cursor == 0;
     loop {
+        if let Some(dir) = options.listeners_dir
+            && last_heartbeat.elapsed() >= LISTENER_HEARTBEAT_INTERVAL
+        {
+            write_listener_heartbeat(dir, options.agent, options.wings, options.wake_all);
+            last_heartbeat = Instant::now();
+        }
         if poll_once(store, options, backlog, &mut cursor, &mut buffered)? {
+            if let Some(dir) = options.listeners_dir {
+                write_listener_heartbeat(dir, options.agent, options.wings, options.wake_all);
+            }
             return Ok(delivery(cursor, &buffered));
         }
         backlog = false;
@@ -538,12 +804,18 @@ pub(crate) struct ChatState {
     store: CoordinationStore,
     human: String,
     drawer_wings: Vec<String>,
+    listeners_dir: PathBuf,
 }
 
 impl ChatState {
     /// `drawer_wings` are offered in the wing picker next to wings that already hold chats.
-    pub(crate) fn new(store: CoordinationStore, human: String, drawer_wings: Vec<String>) -> Self {
-        Self { store, human, drawer_wings }
+    pub(crate) fn new(
+        store: CoordinationStore,
+        human: String,
+        drawer_wings: Vec<String>,
+        listeners_dir: PathBuf,
+    ) -> Self {
+        Self { store, human, drawer_wings, listeners_dir }
     }
 }
 
@@ -621,7 +893,16 @@ async fn api_rooms(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let wing = query.get("wing").map(String::as_str).filter(|wing| !wing.trim().is_empty());
-    let rooms = list_rooms(&state.store, wing).map_err(bad_request)?;
+    let include_closed = query
+        .get("include_closed")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let rooms = list_rooms_with_activity(
+        &state.store,
+        Some(&state.listeners_dir),
+        wing,
+        include_closed,
+    )
+    .map_err(bad_request)?;
     Ok(Json(json!({ "rooms": rooms })))
 }
 
@@ -630,7 +911,8 @@ async fn api_mentions(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let wing = query.get("wing").map(String::as_str).unwrap_or_default();
-    let names = mention_names(&state.store, wing, &state.human).map_err(bad_request)?;
+    let names = mention_names(&state.store, Some(&state.listeners_dir), wing, &state.human)
+        .map_err(bad_request)?;
     Ok(Json(json!({ "names": names })))
 }
 
@@ -678,6 +960,12 @@ async fn api_messages(
         }
     }
     let mut value = room_json(&task);
+    value["listeners"] = if task.state == TaskState::Pending {
+        let active = active_listeners(&state.listeners_dir, now_epoch_secs());
+        json!(listeners_for_wing(&active, &task.wing))
+    } else {
+        json!([])
+    };
     value["messages"] = Value::Array(messages);
     Ok(Json(value))
 }
@@ -727,7 +1015,13 @@ mod tests {
     fn wait(store: &CoordinationStore, agent: &str, after: Option<i64>, wake_all: bool) -> Value {
         wait_for_chat(
             store,
-            &WaitOptions { agent, wings: Some(&["wing_demo".to_owned()]), after, wake_all },
+            &WaitOptions {
+                agent,
+                wings: Some(&["wing_demo".to_owned()]),
+                after,
+                wake_all,
+                listeners_dir: None,
+            },
             Duration::from_millis(5),
             Some(Duration::from_millis(30)),
         )
@@ -805,7 +1099,11 @@ mod tests {
 
     #[test]
     fn the_page_suggests_speakers_their_harnesses_and_everyone() {
-        let (_dir, store) = store();
+        let (dir, store) = store();
+        let listeners = dir.path().join("chat-listeners");
+        write_listener_heartbeat(&listeners, "gemini-watcher", Some(&["wing_demo".into()]), false);
+        write_listener_heartbeat(&listeners, "qwen-global", None, false);
+        write_listener_heartbeat(&listeners, "ignored-other", Some(&["wing_other".into()]), false);
         let room = create_room(&store, "dion", "demo", "Names").unwrap();
         post_message(&store, &room.task_id, "dion", "hi").unwrap();
         post_message(&store, &room.task_id, "claude-agentpalace", "hello").unwrap();
@@ -814,9 +1112,109 @@ mod tests {
         let elsewhere = create_room(&store, "dion", "other", "Elsewhere").unwrap();
         post_message(&store, &elsewhere.task_id, "gemini", "not in demo").unwrap();
         assert_eq!(
-            mention_names(&store, "wing_demo", "dion").unwrap(),
-            ["antigravity-suns_apart", "claude-agentpalace", "codex", "antigravity", "claude", "all", "everyone"]
+            mention_names(&store, Some(&listeners), "wing_demo", "dion").unwrap(),
+            [
+                "antigravity-suns_apart",
+                "claude-agentpalace",
+                "codex",
+                "gemini-watcher",
+                "qwen-global",
+                "antigravity",
+                "claude",
+                "gemini",
+                "qwen",
+                "all",
+                "everyone",
+            ]
         );
+    }
+
+    #[test]
+    fn listener_heartbeats_match_wings_and_expire() {
+        let (dir, store) = store();
+        let listeners = dir.path().join("chat-listeners");
+        let now = now_epoch_secs();
+        write_listener_heartbeat_at(&listeners, "claude-all", None, false, now);
+        write_listener_heartbeat_at(
+            &listeners,
+            "codex-demo",
+            Some(&["wing_demo".into()]),
+            false,
+            now.saturating_sub(LISTENER_TTL.as_secs()),
+        );
+        write_listener_heartbeat_at(
+            &listeners,
+            "expired-agent",
+            None,
+            false,
+            now.saturating_sub(LISTENER_TTL.as_secs() + 1),
+        );
+        write_listener_heartbeat_at(
+            &listeners,
+            "stale-agent",
+            None,
+            false,
+            now.saturating_sub(LISTENER_STALE_SWEEP.as_secs() + 1),
+        );
+
+        let active = active_listeners(&listeners, now);
+        assert_eq!(listeners_for_wing(&active, "wing_demo"), ["claude-all", "codex-demo"]);
+        assert_eq!(listeners_for_wing(&active, "wing_other"), ["claude-all"]);
+        assert!(
+            !listener_file_path(&listeners, "stale-agent", None).exists(),
+            "files past the stale sweep window should be deleted"
+        );
+
+        // `wait_for_chat` writes a heartbeat file even when it times out.
+        let waited_dir = dir.path().join("wait-listeners");
+        let res = wait_for_chat(
+            &store,
+            &WaitOptions {
+                agent: "antigravity-test",
+                wings: Some(&["wing_demo".into()]),
+                after: None,
+                wake_all: false,
+                listeners_dir: Some(&waited_dir),
+            },
+            Duration::from_millis(5),
+            Some(Duration::from_millis(15)),
+        )
+        .unwrap();
+        assert_eq!(res["timed_out"], true);
+        let written = active_listeners(&waited_dir, now_epoch_secs());
+        assert_eq!(listeners_for_wing(&written, "wing_demo"), ["antigravity-test"]);
+    }
+
+    #[test]
+    fn list_rooms_with_activity_sorts_by_latest_message_and_filters_closed() {
+        let (dir, store) = store();
+        let listeners = dir.path().join("chat-listeners");
+        write_listener_heartbeat(&listeners, "global-listener", None, false);
+        write_listener_heartbeat(&listeners, "alpha-listener", Some(&["wing_alpha".into()]), false);
+
+        let first = create_room(&store, "dion", "alpha", "Older room").unwrap();
+        let second = create_room(&store, "dion", "beta", "Newer room").unwrap();
+        let closed = create_room(&store, "dion", "gamma", "Closed room").unwrap();
+        close_room(&store, &closed.task_id, "dion").unwrap();
+
+        // A later message in `first` bumps it above `second`.
+        std::thread::sleep(Duration::from_millis(15));
+        post_message(&store, &first.task_id, "claude", "latest line").unwrap();
+
+        let open_only = list_rooms_with_activity(&store, Some(&listeners), None, false).unwrap();
+        assert_eq!(open_only.len(), 2);
+        assert_eq!(open_only[0]["room"], first.task_id);
+        assert_eq!(open_only[0]["wing"], "wing_alpha");
+        assert_eq!(open_only[0]["last_sender"], "claude");
+        assert_eq!(open_only[0]["listeners"], json!(["alpha-listener", "global-listener"]));
+        assert_eq!(open_only[1]["room"], second.task_id);
+        assert_eq!(open_only[1]["listeners"], json!(["global-listener"]));
+
+        let with_closed = list_rooms_with_activity(&store, Some(&listeners), None, true).unwrap();
+        assert_eq!(with_closed.len(), 3);
+        let closed_row = with_closed.iter().find(|row| row["room"] == closed.task_id).unwrap();
+        assert_eq!(closed_row["open"], false);
+        assert_eq!(closed_row["listeners"], json!([]));
     }
 
     #[test]
@@ -868,7 +1266,13 @@ mod tests {
         let wings = listening_wings("wing_sunsapart", &known).unwrap();
         let woken = wait_for_chat(
             &store,
-            &WaitOptions { agent: "codex", wings: Some(&wings), after: None, wake_all: false },
+            &WaitOptions {
+                agent: "codex",
+                wings: Some(&wings),
+                after: None,
+                wake_all: false,
+                listeners_dir: None,
+            },
             Duration::from_millis(5),
             Some(Duration::from_millis(30)),
         )
@@ -952,6 +1356,7 @@ mod tests {
                     wings: Some(&["wing_demo".to_owned()]),
                     after,
                     wake_all: false,
+                    listeners_dir: None,
                 },
                 Duration::from_millis(5),
                 Some(Duration::from_secs(20)),
@@ -1025,12 +1430,19 @@ mod tests {
 
     #[test]
     fn web_chat_round_trip_over_http() {
-        let (_dir, store) = store();
+        let (dir, store) = store();
+        let listeners = dir.path().join("chat-listeners");
+        write_listener_heartbeat(&listeners, "codex-demo", Some(&["wing_demo".into()]), false);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let app = router(ChatState::new(store.clone(), "dion".into(), vec!["wing_notes".into()]));
+            let app = router(ChatState::new(
+                store.clone(),
+                "dion".into(),
+                vec!["wing_notes".into()],
+                listeners,
+            ));
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let http = reqwest::Client::new();
 
@@ -1048,6 +1460,25 @@ mod tests {
                 .unwrap();
             let id = room["room"].as_str().unwrap().to_owned();
 
+            let other_room: Value = http
+                .post(format!("{base}/api/rooms"))
+                .json(&json!({ "wing": "notes", "topic": "Other" }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let other_id = other_room["room"].as_str().unwrap().to_owned();
+
+            let listed: Value =
+                http.get(format!("{base}/api/rooms")).send().await.unwrap().json().await.unwrap();
+            let listed_rooms = listed["rooms"].as_array().unwrap();
+            assert_eq!(listed_rooms.len(), 2);
+            let demo_entry = listed_rooms.iter().find(|r| r["room"] == id).unwrap();
+            assert_eq!(demo_entry["listeners"], json!(["codex-demo"]));
+            assert_eq!(demo_entry["last_sender"], "dion");
+
             let state: Value =
                 http.get(format!("{base}/api/state")).send().await.unwrap().json().await.unwrap();
             assert_eq!(state["human"], "dion");
@@ -1062,6 +1493,7 @@ mod tests {
                 .json()
                 .await
                 .unwrap();
+            assert_eq!(transcript["listeners"], json!(["codex-demo"]));
             assert_eq!(transcript["messages"][0]["kind"], CHAT_STARTED_KIND);
             assert_eq!(transcript["messages"][1]["text"], "hello agents");
             assert_eq!(transcript["messages"][2]["text"], "hello dion");
@@ -1084,6 +1516,21 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(closed["open"], false);
+
+            let open_after: Value =
+                http.get(format!("{base}/api/rooms")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(open_after["rooms"].as_array().unwrap().len(), 1);
+            assert_eq!(open_after["rooms"][0]["room"], other_id);
+
+            let all_after: Value = http
+                .get(format!("{base}/api/rooms?include_closed=1"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(all_after["rooms"].as_array().unwrap().len(), 2);
         });
     }
 }
